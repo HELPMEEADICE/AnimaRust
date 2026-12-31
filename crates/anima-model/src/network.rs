@@ -1,0 +1,358 @@
+use anima_loader::{Lora, Weights};
+use anima_tensor::{Backend, Op};
+use anyhow::{Context, Result, ensure};
+
+use std::{cell::RefCell, collections::HashMap, path::PathBuf};
+
+#[derive(Clone)]
+pub(crate) struct Matrix<T> {
+    pub(crate) data: T,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+}
+pub(crate) type Mat<B> = Matrix<<B as Backend>::Buf>;
+impl<T> Matrix<T> {
+    pub(crate) fn len(&self) -> usize {
+        self.rows * self.cols
+    }
+}
+struct Delta<T> {
+    up: T,
+    down: T,
+    scale: f32,
+    rank: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct Trace(pub Option<PathBuf>);
+impl Trace {
+    pub fn save(&self, key: &str, vals: &[f32]) -> Result<()> {
+        if let Some(path) = &self.0 {
+            std::fs::create_dir_all(path)?;
+            std::fs::write(path.join(format!("{key}.bin")), bytemuck::cast_slice(vals))?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Network<B: Backend> {
+    pub gpu: B,
+    pub dit: Weights,
+    pub text: Option<Weights>,
+    pub vae: Option<Weights>,
+    cache: RefCell<HashMap<String, B::Buf>>,
+    adapters: HashMap<String, Vec<Delta<B::Buf>>>,
+    pub trace: Trace,
+    pub stream: bool,
+}
+impl<B: Backend> Network<B> {
+    pub fn new(
+        gpu: B,
+        dit: Weights,
+        text: Option<Weights>,
+        vae: Option<Weights>,
+        stream: bool,
+    ) -> Result<Self> {
+        let net = Self {
+            gpu,
+            dit,
+            text,
+            vae,
+            cache: RefCell::default(),
+            adapters: HashMap::new(),
+            trace: Trace::default(),
+            stream,
+        };
+        ensure!(
+            matches!(net.dit.blocks("blocks."), 28 | 40 | 52)
+                && net.dit.shape("x_embedder.proj.1.weight") == Some(&[2048, 68]),
+            "expected an Anima 28/40/52-block checkpoint with 2048 hidden channels"
+        );
+        ensure!(
+            net.te().shape("model.embed_tokens.weight") == Some(&[151936, 1024])
+                && net.te().blocks("model.layers.") == 28,
+            "expected Qwen3 0.6B text encoder"
+        );
+        ensure!(
+            net.dit.shape("llm_adapter.embed.weight") == Some(&[32128, 1024]),
+            "missing Anima language adapter"
+        );
+        ensure!(
+            net.decoder().shape("conv2.weight") == Some(&[16, 16, 1, 1, 1]),
+            "expected Qwen Image VAE"
+        );
+        Ok(net)
+    }
+    pub fn te(&self) -> &Weights {
+        self.text.as_ref().unwrap_or(&self.dit)
+    }
+    pub fn decoder(&self) -> &Weights {
+        self.vae.as_ref().unwrap_or(&self.dit)
+    }
+    pub fn source(&self, name: &str) -> &Weights {
+        if name.starts_with("model.") {
+            self.te()
+        } else if name.starts_with("decoder.") || name.starts_with("conv2.") {
+            self.decoder()
+        } else {
+            &self.dit
+        }
+    }
+    pub fn set_loras(&mut self, loras: Vec<Lora>) -> Result<()> {
+        let mut adapters: HashMap<String, Vec<Delta<B::Buf>>> = HashMap::new();
+        for lora in loras {
+            ensure!(
+                lora.errors.is_empty() && !lora.layers.is_empty(),
+                "invalid LoRA {:?}",
+                lora.errors
+            );
+            for l in lora.layers {
+                if l.scale == 0. {
+                    continue;
+                }
+                ensure!(
+                    self.source(&l.name).shape(&l.name) == Some(&[l.output, l.input])
+                        && l.scale.is_finite(),
+                    "incompatible LoRA target {}",
+                    l.name
+                );
+                adapters.entry(l.name).or_default().push(Delta {
+                    up: self.gpu.weight(&l.up)?,
+                    down: self.gpu.weight(&l.down)?,
+                    scale: l.scale,
+                    rank: l.rank,
+                });
+            }
+        }
+        self.adapters = adapters;
+        Ok(())
+    }
+    pub fn clear_cache(&self) {
+        self.cache.borrow_mut().clear();
+    }
+    pub fn cached(&self, name: &str, load: impl FnOnce() -> Result<B::Buf>) -> Result<B::Buf> {
+        if let Some(v) = self.cache.borrow().get(name) {
+            return Ok(v.clone());
+        }
+        let v = load().with_context(|| format!("loading {name}"))?;
+        if !self.stream {
+            self.cache.borrow_mut().insert(name.to_owned(), v.clone());
+        }
+        Ok(v)
+    }
+    pub fn tensor(&self, data: &[f32], cols: usize) -> Result<Mat<B>> {
+        ensure!(
+            cols > 0 && data.len().is_multiple_of(cols),
+            "bad tensor width {cols}"
+        );
+        Ok(Matrix {
+            data: self.gpu.upload(data)?,
+            rows: data.len() / cols,
+            cols,
+        })
+    }
+    pub fn op(&self, op: Op, args: &[&B::Buf], rows: usize, cols: usize) -> Result<Mat<B>> {
+        let len = rows.checked_mul(cols).context("tensor overflow")?;
+        let data = self
+            .gpu
+            .run(op, args, len)
+            .with_context(|| format!("running {op:?}"))?;
+        Ok(Matrix { data, rows, cols })
+    }
+    pub fn read(&self, x: &Mat<B>) -> Result<Vec<f32>> {
+        self.gpu.read(&x.data, x.len())
+    }
+    pub fn dump(&self, name: &str, x: &Mat<B>) -> Result<()> {
+        if self.trace.0.is_some() {
+            self.trace.save(name, &self.read(x)?)?;
+        }
+        Ok(())
+    }
+    pub fn unary(&self, op: Op, x: &Mat<B>) -> Result<Mat<B>> {
+        self.op(op, &[&x.data], x.rows, x.cols)
+    }
+    pub fn add(&self, x: &Mat<B>, y: &Mat<B>) -> Result<Mat<B>> {
+        ensure!(
+            x.cols == y.cols && x.rows == y.rows,
+            "invalid residual shape"
+        );
+        self.op(
+            Op::Add {
+                width: x.len(),
+                alpha: 1.,
+            },
+            &[&x.data, &y.data],
+            x.rows,
+            x.cols,
+        )
+    }
+    pub fn vector(&self, name: &str, len: usize) -> Result<B::Buf> {
+        self.cached(name, || {
+            let v = self.source(name).f32(name)?;
+            ensure!(v.len() == len, "wrong size for {name}");
+            self.gpu.upload(&v)
+        })
+    }
+    pub fn norm(&self, x: &Mat<B>, name: &str) -> Result<Mat<B>> {
+        let width = self
+            .source(name)
+            .shape(name)
+            .and_then(|s| s.first())
+            .copied()
+            .with_context(|| format!("missing norm {name}"))?;
+        ensure!(
+            width > 0 && x.cols.is_multiple_of(width),
+            "invalid norm width {width}"
+        );
+        let w = self.vector(name, width)?;
+        let eps = if name.ends_with(".gamma") {
+            1e-24
+        } else {
+            1e-6
+        };
+        self.op(Op::Rms { width, eps }, &[&x.data, &w], x.rows, x.cols)
+    }
+    pub fn gemm(&self, x: &Mat<B>, w: &B::Buf, n: usize) -> Result<Mat<B>> {
+        self.op(
+            Op::Gemm {
+                m: x.rows,
+                n,
+                k: x.cols,
+            },
+            &[&x.data, w],
+            x.rows,
+            n,
+        )
+    }
+    pub fn bias(&self, x: Mat<B>, prefix: &str) -> Result<Mat<B>> {
+        let name = format!("{prefix}.bias");
+        if self.source(&name).shape(&name).is_none() {
+            return Ok(x);
+        }
+        let b = self.vector(&name, x.cols)?;
+        self.op(
+            Op::Add {
+                width: x.cols,
+                alpha: 1.,
+            },
+            &[&x.data, &b],
+            x.rows,
+            x.cols,
+        )
+    }
+    pub fn linear(&self, x: &Mat<B>, prefix: &str) -> Result<Mat<B>> {
+        let name = format!("{prefix}.weight");
+        let src = self.source(&name);
+        let &[n, k] = src
+            .shape(&name)
+            .with_context(|| format!("missing matrix {name}"))?
+        else {
+            anyhow::bail!("invalid matrix {name}")
+        };
+        ensure!(x.cols == k, "{name}: expected {k} features, got {}", x.cols);
+        let result = if let Some(int8) = src.int8(&name)? {
+            let w = self.cached(&name, || {
+                let packed = int8
+                    .data
+                    .chunks_exact(2)
+                    .map(|c| half::f16::from_le_bytes([c[0], c[1]]))
+                    .collect::<Vec<_>>();
+                self.gpu.weight(&packed)
+            })?;
+            let scales = self.cached(&format!("{name}:scale"), || self.gpu.upload(&int8.scales))?;
+            self.op(
+                Op::Int8 {
+                    m: x.rows,
+                    n,
+                    k,
+                    group: int8.group,
+                },
+                &[&x.data, &w, &scales],
+                x.rows,
+                n,
+            )?
+        } else {
+            let w = self.cached(&name, || self.gpu.weight(&src.f16(&name)?))?;
+            self.gemm(x, &w, n)?
+        };
+        let mut y = self.bias(result, prefix)?;
+        if let Some(layers) = self.adapters.get(&name) {
+            for l in layers {
+                let delta = self.gemm(&self.gemm(x, &l.down, l.rank)?, &l.up, n)?;
+                y = self.op(
+                    Op::Add {
+                        width: y.len(),
+                        alpha: l.scale,
+                    },
+                    &[&y.data, &delta.data],
+                    x.rows,
+                    n,
+                )?;
+            }
+        }
+        Ok(y)
+    }
+    pub fn rotate(&self, x: &Mat<B>, freqs: &Mat<B>) -> Result<Mat<B>> {
+        ensure!(
+            x.rows == freqs.rows && x.cols.is_multiple_of(freqs.cols),
+            "invalid RoPE dimensions"
+        );
+        self.op(
+            Op::Rope {
+                heads: x.cols / freqs.cols,
+                dim: freqs.cols,
+            },
+            &[&x.data, &freqs.data],
+            x.rows,
+            x.cols,
+        )
+    }
+    pub fn attention(
+        &self,
+        x: &Mat<B>,
+        ctx: &Mat<B>,
+        name: &str,
+        rot: Option<(&Mat<B>, &Mat<B>)>,
+        trace: bool,
+    ) -> Result<Mat<B>> {
+        let dit = name.starts_with("blocks.");
+        let dim = if name.starts_with("llm_adapter.") {
+            64
+        } else {
+            128
+        };
+        let project = |input, which| -> Result<Mat<B>> {
+            let p = self.linear(input, &format!("{name}.{which}_proj"))?;
+            self.norm(&p, &format!("{name}.{which}_norm.weight"))
+        };
+        let mut q = project(x, "q")?;
+        let mut k = project(ctx, "k")?;
+        let v = self.linear(ctx, &format!("{name}.v_proj"))?;
+        if let Some((qr, kr)) = rot {
+            q = self.rotate(&q, qr)?;
+            k = self.rotate(&k, kr)?;
+        }
+        if trace {
+            self.dump("rope", &q)?;
+        }
+        ensure!(
+            q.cols.is_multiple_of(dim) && k.cols.is_multiple_of(dim) && k.cols == v.cols,
+            "invalid attention projections"
+        );
+        let op = Op::Attention {
+            q: q.rows,
+            k: k.rows,
+            heads: q.cols / dim,
+            kv: k.cols / dim,
+            dim,
+            causal: name.starts_with("model."),
+        };
+        let result = self.op(op, &[&q.data, &k.data, &v.data], q.rows, q.cols)?;
+        let proj = if dit { "output_proj" } else { "o_proj" };
+        let out = self.linear(&result, &format!("{name}.{proj}"))?;
+        if trace {
+            self.dump("attn", &out)?;
+        }
+        Ok(out)
+    }
+}
