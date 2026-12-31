@@ -1,6 +1,12 @@
 # AnimaRust 开发接续记录
 
-## 检查点
+## 第二轮检查点
+
+- 接续时 HEAD 为 3952a39。原始阈值不动。e1b8493 和 59f7db8 修正 CPU 噪声、网格和更新次序。固定真实速度场后 Euler A 每步一致，DPM++ 2M 的 CUDA 末步相对 RMSE 约 2.44e-7。见 docs/solver-replay.md。
+- CUDA 与 Vulkan 短提示 Qwen 对齐实验完成，Euler A 原失败样例通过，DPM++ 2M 自由运行仍超限。正在核查适配器与 DiT 的高精度 SDPA。实验在 artifacts/round2，参考条件不可替代原生计算。
+- Forge 实机基准见 docs/forge-benchmark.md。接下来重跑双后端同参数、扩展种子和原始验收集、检查打包。稳定发布仍须满足 ROADMAP.md。
+
+## 上轮检查点
 
 - 本记录更新前的 Git HEAD 是 `644ea65`。引擎代码基线 `f05503a`，压缩 FP8 与 LoRA 验收 `81622e8`，社区微调 `aef2196`，文档 `c8ab207`，Windows 打包脚本 `969dcb2`。记录本身提交后的 HEAD 见 `git log -1`。工作目录 K:/oss/AnimaRust。版本为 0.1.0-dev，尚未创建稳定标签。
 - 本机 Windows x86_64 GNU Rust 1.97，RTX 4080 SUPER 32760 MiB，CUDA 12.6，驱动 621.14，Intel UHD 770。Forge 位于 G:/sd-webui-forge-neo-aki-v1/sd-webui-forge-classic，保持只读。仅开发对照可用 G:/sd-webui-forge-neo-aki-v1/python/python.exe -B。正式运行不需要 Python。不要提交图片、权重与转储。
