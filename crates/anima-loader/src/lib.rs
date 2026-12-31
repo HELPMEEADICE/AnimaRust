@@ -40,6 +40,7 @@ fn canonical(name: &str) -> String {
         "first_stage_model.",
         "vae.",
         "text_encoders.qwen3_06b.",
+        "text_encoders.llm.",
         "text_encoder.",
         "cond_stage_model.",
         "transformer.",
@@ -221,6 +222,10 @@ impl Weights {
         })
     }
 
+    pub fn bf16_bytes(&self,name:&str)->Result<Option<&[u8]>> {
+        if self.tensor(name)?.dtype==Dtype::BF16 {Ok(Some(self.raw(name)?))} else {Ok(None)}
+    }
+
     pub fn f16(&self, name: &str) -> Result<Vec<f16>> {
         let mut dst = Vec::new();
         self.fill_f16(name, &mut dst)?;
@@ -266,6 +271,7 @@ impl Weights {
     /// Infer architecture from tensor names and measured dimensions, never the filename.
     pub fn inspect(&self) -> Value {
         let mut dtypes = BTreeMap::<String, usize>::new();
+        let mut quantization = BTreeMap::<String, usize>::new();
         let mut params = 0usize;
         for (name, t) in &self.tensors {
             let name_dtype = match t.block {
@@ -273,6 +279,31 @@ impl Weights {
                 Some(b) => b.name().to_owned(),
             };
             *dtypes.entry(name_dtype).or_default() += 1;
+            if name.ends_with(".comfy_quant") {
+                // These small JSON tensors describe the packed weight layout.
+                // Never parse arbitrary unbounded tensor payloads as metadata.
+                let tag = if t.bytes.len() <= 65536 {
+                    serde_json::from_slice::<Value>(&self.data[t.bytes.clone()]).ok()
+                } else {
+                    None
+                };
+                let mut format = tag
+                    .as_ref()
+                    .and_then(|q| q.get("format"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned();
+                if let Some(tag) = tag {
+                    let param = |key: &str| tag.get(key).or_else(|| tag["params"].get(key));
+                    if param("convrot").and_then(Value::as_bool) == Some(true) {
+                        let group = param("convrot_groupsize")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(256);
+                        format.push_str(&format!("+ConvRot({group})"));
+                    }
+                }
+                *quantization.entry(format).or_default() += 1;
+            }
             if !name.ends_with(".comfy_quant") && !name.ends_with("_scale") {
                 params += t.shape.iter().product::<usize>();
             }
@@ -297,7 +328,8 @@ impl Weights {
                 json!({"type":"Anima/Cosmos", "version":version, "blocks":depth,
                 "hidden":hidden, "head_dim":head_dim, "heads":heads(hidden,head_dim),
                 "context_dim":dim("blocks.0.cross_attn.k_proj.weight",1),
-                "adapter_blocks":self.blocks("llm_adapter.blocks.")}),
+                "adapter_blocks":self.blocks("llm_adapter.blocks."),
+                "v2_connector":self.names().any(|k|k.starts_with("anima_v2_connector."))}),
             );
         }
         if let Some(shape) = self.shape("model.embed_tokens.weight") {
@@ -324,6 +356,6 @@ impl Weights {
             "SafeTensors"
         };
         json!({"format":format,"file_bytes":self.data.len(),"tensors":self.tensors.len(),
-            "elements":params,"dtypes":dtypes,"components":components})
+            "elements":params,"dtypes":dtypes,"comfy_quant":quantization,"components":components})
     }
 }

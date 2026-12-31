@@ -94,7 +94,9 @@ fn integrated_checkpoint_and_scaled_fp8() -> Result<()> {
         "first_stage_model.decoder.conv1.bias":
             {"dtype":"BF16","shape":[1],"data_offsets":[12,14]},
         "text_encoders.qwen3_06b.transformer.model.norm.weight":
-            {"dtype":"F8_E5M2","shape":[1],"data_offsets":[14,15]}
+            {"dtype":"F8_E5M2","shape":[1],"data_offsets":[14,15]},
+        "text_encoders.llm.model.layers.0.self_attn.q_norm.weight":
+            {"dtype":"BF16","shape":[1],"data_offsets":[15,17]}
     })
     .to_string();
     let mut data = (header.len() as u64).to_le_bytes().to_vec();
@@ -102,7 +104,7 @@ fn integrated_checkpoint_and_scaled_fp8() -> Result<()> {
     data.extend([0x38, 0xb8, 0x40, 0x30]);
     data.extend(2f32.to_le_bytes());
     data.extend(3f32.to_le_bytes());
-    data.extend([0x80, 0x3f, 0x3c]);
+    data.extend([0x80, 0x3f, 0x3c, 0x00, 0x40]);
     let f = fixture(&data)?;
     let w = Weights::open(f.path())?;
     assert_eq!(
@@ -111,6 +113,7 @@ fn integrated_checkpoint_and_scaled_fp8() -> Result<()> {
     );
     assert_eq!(w.f32("decoder.conv1.bias")?, [1.]);
     assert_eq!(w.f32("model.norm.weight")?, [1.]);
+    assert_eq!(w.f32("model.layers.0.self_attn.q_norm.weight")?, [2.]);
     assert!(w.f32("unknown").is_err());
     Ok(())
 }

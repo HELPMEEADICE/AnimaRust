@@ -52,7 +52,12 @@ impl Weights {
         let conf = format!("{conf}.comfy_quant");
         let mut group = 0usize;
         if self.tensors.contains_key(&conf) {
-            let info: Value = serde_json::from_slice(self.raw(&conf)?)?;
+            let meta = self.raw(&conf)?;
+            ensure!(
+                meta.len() <= 65536 && self.tensor(&conf)?.dtype == Dtype::U8,
+                "{name}: invalid comfy_quant descriptor"
+            );
+            let info: Value = serde_json::from_slice(meta)?;
             ensure!(
                 info["format"] == "int8_tensorwise",
                 "{name}: unsupported format {}",
