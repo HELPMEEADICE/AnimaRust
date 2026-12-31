@@ -7,7 +7,7 @@ use anyhow::{Result, bail, ensure};
 use cudarc::{
     cublas::{self, CudaBlas, sys::*},
     driver::*,
-    nvrtc::compile_ptx,
+    nvrtc::{CompileOptions, compile_ptx_with_opts},
 };
 use half::f16;
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -74,6 +74,7 @@ pub struct Cuda {
     blas: CudaBlas,
     module: Arc<CudaModule>,
     sliced: bool,
+    compensated: bool,
     register_softmax: bool,
     large_l2: bool,
     score_capacity: usize,
@@ -104,21 +105,32 @@ impl Cuda {
         // Keep event tracking enabled, including for pinned host transfers.
         let stream = ctx.new_stream()?;
         let blas = CudaBlas::new(stream.clone())?;
-        let module = ctx.load_module(compile_ptx(concat!(
-            include_str!("../../../kernels/cuda/inference.cu"),
-            "\n",
-            include_str!("../../../kernels/cuda/ggml.cu"),
-            "\n",
-            include_str!("../../../kernels/cuda/attention.cu"),
-            "\n",
-            include_str!("../../../kernels/cuda/normalization.cu"),
-            "\n",
-            include_str!("../../../kernels/cuda/text.cu")
-        ))?)?;
+        let ampere = ctx.compute_capability()?.0 >= 8;
+        let options = CompileOptions {
+            arch: if ampere { Some("compute_80") } else { None },
+            ..Default::default()
+        };
+        let module = ctx.load_module(compile_ptx_with_opts(
+            concat!(
+                include_str!("../../../kernels/cuda/inference.cu"),
+                "\n",
+                include_str!("../../../kernels/cuda/ggml.cu"),
+                "\n",
+                include_str!("../../../kernels/cuda/attention.cu"),
+                "\n",
+                include_str!("../../../kernels/cuda/normalization.cu"),
+                "\n",
+                include_str!("../../../kernels/cuda/text.cu"),
+                "\n",
+                include_str!("../../../kernels/cuda/sdpa.cu")
+            ),
+            options,
+        )?)?;
         Ok(Self {
             stream,
             blas,
             module,
+            compensated: ampere && std::env::var_os("ANIMA_CUDA_SIMT").is_none(),
             sliced: std::env::var_os("ANIMA_ONLINE_ATTENTION").is_none(),
             register_softmax: std::env::var_os("ANIMA_CUDA_BASELINE_ATTN").is_none(),
             large_l2: ctx
@@ -461,6 +473,26 @@ impl Backend for Cuda {
                         matches!(dim, 64 | 128 | 384),
                         "unsupported attention head dimension {dim}"
                     );
+                    // SAFETY: one warp owns 16 consecutive query rows of a
+                    // single head. Both matrix edges are predicated in sdpa.cu.
+                    if self.compensated
+                        && !causal
+                        && heads == kv
+                        && matches!(dim, 64 | 128)
+                        && self.sliced
+                    {
+                        let fun = self.module.load_function(&format!("sdpa{dim}"))?;
+                        s.launch_builder(&fun)
+                            .arg(x)
+                            .arg(input(1)?)
+                            .arg(input(2)?)
+                            .arg(&mut out)
+                            .arg(&(q as i32))
+                            .arg(&(k as i32))
+                            .arg(&(heads as i32))
+                            .launch(warp_cfg(q.div_ceil(16) * heads))?;
+                        return Ok(self.track(Data::Float(out)));
+                    }
                     if !causal
                         && heads == kv
                         && q >= 512
