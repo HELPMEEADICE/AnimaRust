@@ -28,7 +28,7 @@ __device__ __forceinline__ void products(float *z,Split a,Split b,Split c,Split 
 // adjacent score fragments so they reuse the same split queries. P groups
 // adjacent output fragments so they reuse the same split probabilities.
 // The k loop must preserve the original collect points at 8, 40, 72, ...
-template<int D,int T,int G,int P> __device__ __forceinline__ void sdpa(const float *q,const float *k,const float *v,float *o,int M,int N,int heads,float (*tiles)[16][D+4]){
+template<int D,int T,int G,int P> __device__ __forceinline__ void sdpa(const float *q,const float *k,const float *v,float *o,int M,int N,int heads,float (*tiles)[16][D+4],int padding=0){
  static_assert(T%32==0 && T%(8*G)==0 && D%(8*P)==0, "Invalid SDPA tile");
  int local=threadIdx.x/32, warp=4*blockIdx.x+local;
  int x=(threadIdx.x%32)>>2,y=threadIdx.x&3;
@@ -73,7 +73,8 @@ template<int D,int T,int G,int P> __device__ __forceinline__ void sdpa(const flo
   #pragma unroll
   for(int r=0;r<2;r++){
    float *ww=w[x+8*r];
-   float mx=maxima[r];
+   // Zero keys contribute a score of zero even if all active scores are negative.
+   float mx=padding?0.f:maxima[r];
    #pragma unroll
    for(int j=0;j<T;j+=8){
     mx=fmaxf(mx,ww[j+2*y]);
@@ -102,6 +103,15 @@ template<int D,int T,int G,int P> __device__ __forceinline__ void sdpa(const flo
     p+=__shfl_xor_sync(0xffffffff,p,1);
     p+=__shfl_xor_sync(0xffffffff,p,2);
     sums[r]+=p;
+   }
+   // Padded values have zero numerator. Add each denominator group in
+   // the same order as the full attention reduction.
+   if(padding){
+    float a=exp2f(-mx),p=0.f;
+    #pragma unroll
+    for(int m=0;m<8;m++)p=__fadd_rn(p,a);
+    p+=p;p+=p;
+    for(int m=0;m<padding;m+=32)sums[r]+=p;
    }
   }
   __syncwarp();
@@ -146,5 +156,21 @@ extern "C" __global__ void sdpa128(const float*q,const float*k,const float*v,flo
  __shared__ float tiles[4][16][132];
  if(N<=32)sdpa<128,32,4,4>(q,k,v,o,M,N,heads,tiles);
  else sdpa<128,128,4,8>(q,k,v,o,M,N,heads,tiles);
+}
+// Inspect real projections. A checkpoint with biases or a long prompt
+// may have a non-zero tail even though short prompts normally do not.
+extern "C" __global__ void kv_tail(const float* k,const float* v,int* extent,int stride){
+ int i=32*stride+4*(blockIdx.x*blockDim.x+threadIdx.x);
+ if(i>=512*stride)return;
+ float4 a=*(const float4*)(k+i),b=*(const float4*)(v+i);
+ bool nz=a.x!=0||a.y!=0||a.z!=0||a.w!=0||b.x!=0||b.y!=0||b.z!=0||b.w!=0;
+ if(__any_sync(0xffffffff,nz) && threadIdx.x%32==0)
+    atomicMax(extent,i>=128*stride?512:128);
+}
+extern "C" __global__ void sdpa_padded(const float*q,const float*k,const float*v,float*o,int M,int heads,const int* extent){
+ __shared__ float tiles[4][16][132];
+ int n=*extent;
+ if(n==0)sdpa<128,32,4,4>(q,k,v,o,M,32,heads,tiles,480);
+ else sdpa<128,128,4,8>(q,k,v,o,M,n,heads,tiles,512-n);
 }
 #endif

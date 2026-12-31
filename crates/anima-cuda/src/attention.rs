@@ -143,8 +143,52 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA"]
+    fn padded_kv_matches_dense() -> Result<()> {
+        let mut gpu = Cuda::new(0)?;
+        if !gpu.compensated {
+            return Ok(());
+        }
+        let (heads, dim, q, k) = (3, 128, 17, 512);
+        let n = heads * dim * q;
+        let x = gpu.upload(&probe(n, 10))?;
+        let op = Op::Attention {
+            q,
+            k,
+            heads,
+            kv: heads,
+            dim,
+            causal: false,
+        };
+        for active in [0, 1, 31, 32, 33, 127, 128, 129, 512] {
+            let mut keys = probe(heads * dim * active, 12);
+            let mut values = probe(heads * dim * active, 13);
+            keys.resize(heads * dim * k, 0.);
+            values.resize(heads * dim * k, 0.);
+            // Check tails where the final nonzero row only belongs to V.
+            if active == 33 || active == 129 {
+                keys[(active - 1) * heads * dim..].fill(0.);
+            }
+            let keys = gpu.upload(&keys)?;
+            let values = gpu.upload(&values)?;
+            let args = [&x, &keys, &values];
+            gpu.sparse_tail = false;
+            let dense = gpu.run(op, &args, n)?;
+            gpu.sparse_tail = true;
+            let sparse = gpu.run(op, &args, n)?;
+            assert_eq!(
+                gpu.read(&dense, n)?,
+                gpu.read(&sparse, n)?,
+                "active {active}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
     fn register_softmax_matches_generic() -> Result<()> {
         let mut gpu = Cuda::new(0)?;
+        gpu.compensated = false;
         for (rows, keys, heads) in [
             (513, 512, 2),
             (513, 1024, 2),
@@ -193,6 +237,7 @@ mod tests {
     #[ignore = "requires an idle CUDA device"]
     fn profile_attention() -> Result<()> {
         let mut gpu = Cuda::new(0)?;
+        gpu.compensated = false;
         gpu.large_l2 = false; // profile the explicit slice sizes below
         for (rows, keys, heads, dim, reps) in [
             (1024, 512, 16, 128, 64),

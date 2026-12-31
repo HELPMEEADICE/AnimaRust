@@ -77,6 +77,7 @@ pub struct Cuda {
     module: Arc<CudaModule>,
     sliced: bool,
     compensated: bool,
+    sparse_tail: bool,
     register_softmax: bool,
     large_l2: bool,
     score_capacity: usize,
@@ -128,6 +129,7 @@ impl Cuda {
             stream,
             blas,
             module,
+            sparse_tail: std::env::var_os("ANIMA_CUDA_DENSE_KV").is_none(),
             compensated: ampere && std::env::var_os("ANIMA_CUDA_SIMT").is_none(),
             sliced: std::env::var_os("ANIMA_ONLINE_ATTENTION").is_none(),
             register_softmax: std::env::var_os("ANIMA_CUDA_BASELINE_ATTN").is_none(),
@@ -548,6 +550,31 @@ impl Backend for Cuda {
                         && matches!(dim, 64 | 128)
                         && self.sliced
                     {
+                        if self.sparse_tail && k == 512 && dim == 128 {
+                            let stride = heads * dim;
+                            // SAFETY: K and V each have 512*stride elements.
+                            // A multiple of 128 ensures every float4 read
+                            // is aligned and warps cannot straddle rows.
+                            let mut extent = s.alloc_zeros::<i32>(1)?;
+                            let scan = self.module.load_function("kv_tail")?;
+                            s.launch_builder(&scan)
+                                .arg(input(1)?)
+                                .arg(input(2)?)
+                                .arg(&mut extent)
+                                .arg(&(stride as i32))
+                                .launch(LaunchConfig::for_num_elems((480 * stride / 4) as u32))?;
+                            let f = self.module.load_function("sdpa_padded")?;
+                            s.launch_builder(&f)
+                                .arg(x)
+                                .arg(input(1)?)
+                                .arg(input(2)?)
+                                .arg(&mut out)
+                                .arg(&(q as i32))
+                                .arg(&(heads as i32))
+                                .arg(&extent)
+                                .launch(warp_cfg(q.div_ceil(16) * heads))?;
+                            return Ok(self.track(Data::Float(out)));
+                        }
                         let fun = self.module.load_function(&format!("sdpa{dim}"))?;
                         s.launch_builder(&fun)
                             .arg(x)
