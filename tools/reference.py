@@ -14,6 +14,7 @@ import json
 import math
 import os
 from pathlib import Path
+import runpy
 from time import perf_counter
 from types import SimpleNamespace
 
@@ -109,6 +110,10 @@ class ReferenceLinear(nn.Linear):
         out = torch.mm(rotated.half(), self.weight.T, out_dtype=torch.float32)
         if self.bias is not None:
             out.add_(self.bias)
+        for down, up, scale in getattr(self, "adapters", ()):
+            # The low-rank update sees the original, unrotated activation.
+            h = torch.mm(flat.half(), down.T, out_dtype=torch.float32)
+            out.add_(torch.mm(h.half(), up.T, out_dtype=torch.float32), alpha=scale)
         return out.reshape(*x.shape[:-1], self.out_features)
 
 
@@ -180,6 +185,50 @@ def populate(module, tensors):
         state[name] = value.to(device="cuda", dtype=dtype)
     module.load_state_dict(state, strict=True, assign=True)
     return module.eval().cuda()
+
+
+def attach_lora(dit, forge, spec):
+    """Reference the local lora_unet_ up/down format, checking every key."""
+    name, scale = spec.rsplit(":", 1)
+    strength = float(scale)
+    if not math.isfinite(strength):
+        raise ValueError(f"Invalid LoRA strength {scale}")
+    state = load_file(name)
+    used = set()
+    model_depth = len(dit.blocks)
+    trained_depth = max(int(k.split("_")[3]) for k in state
+                        if k.startswith("lora_unet_blocks_")) + 1
+    if trained_depth == model_depth:
+        indices = range(model_depth)
+    else:
+        tree = ast.parse((forge / "backend/nn/anima.py").read_bytes())
+        mapping = next(ast.literal_eval(node.value) for node in tree.body
+                       if isinstance(node, ast.AnnAssign) and node.target.id == "BLOCK_MAPPINGS")
+        indices = mapping[trained_depth, model_depth]
+    matches = 0
+    for key, layer in dit.named_modules():
+        if not isinstance(layer, ReferenceLinear):
+            continue
+        path = key.split(".")
+        if path[0] == "blocks":
+            path[1] = str(indices[int(path[1])])
+        stem = "lora_unet_" + "_".join(path)
+        down, up, alpha = [stem + part for part in (".lora_down.weight", ".lora_up.weight", ".alpha")]
+        if down not in state:
+            continue
+        rank = state[down].shape[0]
+        if state[down].shape != (rank, layer.in_features) or state[up].shape != (layer.out_features, rank):
+            raise ValueError(f"Incompatible LoRA pair {stem}")
+        factor = strength * (float(state.get(alpha, rank)) / rank)
+        used.update([down, up, alpha])
+        matches += 1
+        if factor != 0:
+            layer.adapters = [*getattr(layer, "adapters", ()),
+                              (state[down].half().cuda(), state[up].half().cuda(), factor)]
+    if not matches or state.keys() - used:
+        raise ValueError(f"Unresolved LoRA keys {sorted(state.keys() - used)[:5]}")
+    print(f"LoRA {Path(name).name} matched {matches} projections", flush=True)
+    return matches
 
 
 def load_models(args):
@@ -299,6 +348,9 @@ def generate(model, args, trace):
     shape = (1, 16, 1, args.height // 8, args.width // 8)
     if args.noise:
         x = torch.from_numpy(np.fromfile(args.noise, "<f4").reshape(shape)).cuda()
+    elif args.rng == "nv":
+        nv = runpy.run_path(str(args.forge / "modules/rng_philox.py"))["Generator"]
+        x = torch.from_numpy(nv(args.seed).randn(shape)).cuda()
     else:
         x = torch.randn(shape, generator=torch.Generator().manual_seed(args.seed)).cuda()
     trace.save("noise", x)
@@ -336,6 +388,8 @@ def options():
     parser.add_argument("--negative", default="low quality, blurry, worst quality")
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--noise", type=Path)
+    parser.add_argument("--rng", choices=("cpu", "nv"), default="cpu")
+    parser.add_argument("--lora", action="append", default=[], metavar="PATH:WEIGHT")
     parser.add_argument("--cfg", type=float, default=4.0)
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--shift", type=float, default=1.0)
@@ -366,11 +420,13 @@ def main():
     trace = Trace(args.output, not args.benchmark)
     with trace.measure("load"):
         model = load_models(args)
+    with trace.measure("lora"):
+        hits = [attach_lora(model.dit, args.forge, spec) for spec in args.lora]
     print(f"Loaded {len(model.dit.blocks)} DiT blocks in {trace.stages['load']:.2f}s", flush=True)
     generate(model, args, trace)
     stats = {
         "args": vars(args), "torch": torch.__version__, "device": torch.cuda.get_device_name(),
-        "sources": SOURCES, "shapes": trace.shapes, "seconds": trace.stages,
+        "sources": SOURCES, "shapes": trace.shapes, "seconds": trace.stages, "lora_matches": hits,
         "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
         "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
     }
