@@ -24,6 +24,7 @@ pub(crate) struct Queue {
     retained: Vec<Rc<Storage>>,
     commands: u32,
     staged: u64,
+    outputs: u64,
     failed: bool,
 }
 
@@ -43,6 +44,7 @@ impl Queue {
             retained: Vec::new(),
             commands: 0,
             staged: 0,
+            outputs: 0,
             failed: false,
         };
         let dev = &queue.device.vk;
@@ -144,7 +146,9 @@ impl Queue {
             !self.failed,
             "Vulkan queue unavailable after a submit/reset failure"
         );
-        if self.commands >= SETS || self.staged >= 128 << 20 {
+        // Bound allocations retained by the active command buffer. At VAE
+        // resolutions a single scratch tile can be hundreds of MiB.
+        if self.commands >= SETS || self.staged >= 128 << 20 || self.outputs >= 768 << 20 {
             self.flush()?
         }
         let dev = &self.device.vk;
@@ -237,6 +241,7 @@ impl Queue {
         ensure!(!buffers.is_empty() && buffers.len() <= SLOTS as usize);
         let pipeline = self.pipeline(name, code)?;
         self.begin()?;
+        self.outputs += buffers[0].size;
         let dev = &self.device.vk;
         // SAFETY: one unique descriptor set per dispatch. All buffers have
         // checked ranges and stay resident through fence completion. Unused
@@ -307,6 +312,7 @@ impl Queue {
         self.failed = false;
         self.commands = 0;
         self.staged = 0;
+        self.outputs = 0;
         self.retained.clear();
         Ok(())
     }
