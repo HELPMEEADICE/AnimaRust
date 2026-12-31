@@ -11,7 +11,15 @@ cargo build --release -p anima-cli --no-default-features --features vulkan
 
 生成时指定 `--backend vulkan --device 0`。设备列表优先列出独立 GPU，过滤 Vulkan CPU 实现。要求 Vulkan 1.1、计算队列、每工作组至少 256 个调用，且 X 维支持 256 个调用。单个缓冲区受设备的 `maxStorageBufferRange` 限制。设备不满足要求时会报错。
 
-默认设置优先考虑吞吐量。要复测 Forge 的逐步输出，使用 `--backend vulkan --vulkan-precise` 或 Rust 的 `Vulkan::with_precision(index, true)`。精确模式需要 32 通道子组、子组算术和交换、FP16 协作矩阵的 16×16×16 和 16×8×8 两种形状、FP32 累加、至少 20 KiB 共享内存。设备缺少能力时明确报错。精确模式用于缩小与特定参考实现的数值差异，无法保证任意模型、驱动及分辨率的逐位一致性。
+未设置模式参数或 `ANIMA_VULKAN_SDPA` 时，CLI 对 Euler A 和 DPM++ 2M 优先选择精确模式，设备能力不足时自动选择快速模式。Euler 等其他采样器默认使用快速模式。日志中的 `compensated` 和 `standard` 分别表示当前 DiT 使用精确和快速注意力，基准 JSON 的 `vulkan_precise` 记录实际选择。
+
+| 选择方式 | CLI | Rust |
+|---|---|---|
+| 优先精确，按设备能力选择 | 使用 `--sampler euler-a` 或 `--sampler dpmpp-2m` 且未指定模式 | `Vulkan::prefer_precision(index)` |
+| 强制精确，缺少能力时报错 | `--vulkan-precise` | `Vulkan::with_precision(index, true)` |
+| 显式快速 | `--vulkan-fast` | `Vulkan::with_precision(index, false)` |
+
+精确模式需要 32 通道子组、子组算术和交换、FP16 协作矩阵的 16×16×16 和 16×8×8 两种形状、FP32 累加、至少 20 KiB 共享内存。自动选择只检查硬件特性，驱动错误或内核执行错误会返回调用者。精确模式用于缩小与特定参考实现的数值差异，无法保证任意模型、驱动及分辨率的逐位一致性。
 
 ## 计算路径
 
@@ -21,7 +29,7 @@ cargo build --release -p anima-cli --no-default-features --features vulkan
 - 在 NVIDIA 设备上，后端自动检测 [VK_KHR_cooperative_matrix](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_cooperative_matrix.html)、FP16 算术、Vulkan 内存模型、32 通道子组和设备枚举的 16×16×16 FP16 乘数、FP32 累加矩阵。其他厂商的设备可在构建时用 `--features vulkan,anima-vulkan/cooperative-matrix` 试用同样的能力检测。设置 `ANIMA_VULKAN_PORTABLE=1` 可在进程内强制选择通用 GPU 路径。库调用者可通过 `Vulkan::cooperative_matrix()` 查询设备执行路径。
 - 启用协作矩阵后，FP16 GEMM 需要 M 大于 1，N 为 64 的倍数，K 为 32 的倍数。每个工作组计算 64×64 输出，以 16 字节向量读取权重，分块存入共享内存。每行 32 个半精度数后留出一个向量的填充，避免相邻行总是访问相同存储组。N 不超过 8192 时，允许 M 的最后一个分块不足 64 行，设备分配留出写回空间，对外仅暴露原始逻辑长度。量化权重、其他形状及不支持的设备继续走通用 GPU 内核。
 - 输入投影 K=68 使用专用加载。最前面的四个通道与四个零组成第一个分组，最后一个不完整分块仍保留所有有效值。时间嵌入和调制层的单行投影采用 8、16 或 32 通道的并行点积。
-- 默认路径对 128 维非因果注意力使用 FP32 分块内核。每个子组计算同一头的四行查询，每次读取两行键和值并更新在线 softmax。查询数不能被 4 整除或键数为奇数时沿用单行子组内核。
+- 快速模式对 128 维非因果注意力使用 FP32 分块内核。每个子组计算同一头的四行查询，每次读取两行键和值并更新在线 softmax。查询数不能被 4 整除或键数为奇数时沿用单行子组内核。
 
 ### 精确模式
 
@@ -33,7 +41,7 @@ DiT 以四个相邻的 8 列分块复用一次拆分的查询或概率。每行�
 
 用标准版、512×512、种子 1234、CFG 4、shift 3、20 步 DPM++ 2M 和 Normal 调度器进行回归。固定缩放时，第 6 步正向第 23 块和负向第 27 块的自注意力均有一个输出跨过 FP16 舍入边界。这两块的 Q、K、V 与 CUDA 逐值相同，最小 softmax 权重低于 10⁻¹⁷。加入分组缩放后，两个注意力输出共 4,194,304 个 FP32 元素与 CUDA 逐值相等，全部 20 份潜变量也逐值相等。实卡测试 `attention_tail` 另用一组小概率乘以非零 V 检查下溢。
 
-精确模式的额外乘加、共享内存访问和分段求和增加了耗时。可通过 `Vulkan::compensated_attention(dim)` 查看设备是否启用了对应宽度的内核。运行时 `ANIMA_VULKAN_SDPA=1` 等同于 CLI 的精确模式开关，`ANIMA_VULKAN_SDPA=0` 可在默认模式中关闭文本适配器补偿乘积以复测前一路径。
+精确模式的额外乘加、共享内存访问和分段求和增加了耗时。可通过 `Vulkan::compensated_attention(dim)` 查看设备是否启用了对应宽度的内核。`Vulkan::new(index)` 仍默认使用快速模式。设置 `ANIMA_VULKAN_SDPA=1` 可让该构造函数强制使用精确模式，设为 `0` 会选择快速模式并关闭文本适配器补偿乘积。显式 CLI 模式开关优先于环境变量，两种开关不能同时使用。
 
 RTX 4080 SUPER 上的独占实验采用 `tools/benchmark.ps1 -VulkanPrecise -Solver euler` 的标准版 512×512、12 步、CFG 4、shift 1 设置。相对于 `a006021`，向量读取、四分块复用、双通道归约和零尾跳过的组合原型将后两张的平均去噪时间从 7.824 秒降到 3.899 秒，吞吐量从 1.534 提升至 3.077 it/s，峰值跟踪分配均为 6710.4 MiB。首张 PNG 的 SHA-256 一致，另测 20 步 DPM++ 2M 的潜变量与 CUDA 逐值一致。正式实现额外同步了概率写回前的跨通道访问。最终性能以[端到端基准](benchmark.md)为准。
 
@@ -74,6 +82,8 @@ cargo run --release -p anima-vulkan --features cooperative-matrix --example benc
 Vulkan 通用路径在 RTX 4080 SUPER 上完成了标准版、2.9B、2.9B INT8 ConvRot 三个真实权重及分别开启风格 LoRA 的 512×512 固定噪声逐层比较。六次均通过 [数值验证](numerical-validation.md) 中的判据。
 
 开发过程中，标准版 384×256、8 步、CFG 4、shift 3、种子 1234 的精确模式在 RTX 4080 SUPER 上通过了两条原始噪声轨迹。Euler A / Simple 的八次 latent 均逐值相等，最终 PSNR 57.093 dB、SSIM 0.999673。DPM++ 2M / Normal 的前五次 latent 逐值相等，第八步相对 RMSE 为 0.003304，最终 PSNR 51.043 dB、SSIM 0.999473。两条轨迹的正负文本、适配器输出、首个模型预测均逐值相等。图像仍有 VAE 等阶段的浮点差异。
+
+在 `a006021` 的分组缩放修复后，同一组 DPM++ 2M 的第八步相对 RMSE 降至 0，最终图像 PSNR 为 67.339 dB、SSIM 为 0.999972。标准版 Euler A / Simple 和 DPM++ 2M / Normal 各测四组尺寸、种子与步数组合，覆盖 384×256 的 1234 和 1235 各 8 步、512×512 的 114514 共 8 步和 1234 共 20 步。八组共 88 份潜变量均与参考逐字节相同，最终图像 PSNR 范围为 56.849 至 68.512 dB。
 
 早期协作矩阵内核在 RTX 4080 SUPER（驱动 621.14）上通过短算子测试后，仍会在整图生成中触发 `nvgpucomp64.dll` 编译器工作线程的访问异常。当前内核只处理完整 FP16 分块，避免在该着色器中混入量化解码和不完整分块的写回条件。标准版 512×512、12 步的全层比较和 PNG 回读已通过，PSNR 40.610 dB，SSIM 0.992067。相同规格连续三张的基准运行也已正常完成。变更协作矩阵内核时，应在有参考转储的环境同时复测完整推理与连续生成。
 
