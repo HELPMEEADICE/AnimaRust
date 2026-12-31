@@ -90,4 +90,4 @@ GPU 为 RTX 4080 SUPER，驱动 621.14，参考使用 PyTorch 2.10.0+cu130。Qwe
 
 CUDA 标准版还做了 [384×256 的 Euler A / Simple 测试](validation/diagnostic-euler-a.csv)，8 步、shift 3、CFG 4、CPU 随机源、seed 1234。两端独立生成噪声，包括每一步的随机增量。参考与 CLI 都可通过附加 `--sampler euler-a --scheduler simple --steps 8 --width 384 --height 256 --shift 3` 并去掉 `--noise` 来复现，需替换原有的步数和尺寸选项。
 
-此组未通过上述 512×512 Euler 的阈值。初始噪声最大绝对误差 2.38e-7，首步正向速度相对 RMSE 0.000132，末步 latent 相对 RMSE 0.010135。VAE 相对 RMSE 0.092452 超过 0.08，RGB 为 31.478 dB 和 0.945681，分别低于 32 dB、0.95。这组结果尚需对照相同 VAE 输入并隔离随机增量、采样和解码误差。DPM++ 2M 和 SDE 暂仅完成积分器轨迹对照。
+此组未通过上述 512×512 Euler 的阈值。初始噪声最大绝对误差 2.38e-7，首步正向速度相对 RMSE 0.000132，末步 latent 相对 RMSE 0.010135。VAE 相对 RMSE 0.092452 超过 0.08，RGB 为 31.478 dB 和 0.945681，分别低于 32 dB、0.95。后续已重放同一份 VAE 输入并补完 DPM++ 2M 和 SDE 的完整模型对照，见[采样与解码误差分析](samplers.md)。
