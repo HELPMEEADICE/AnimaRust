@@ -1,5 +1,6 @@
 """Unit tests for numerical diagnostics. Run from this folder with unittest."""
 import json
+import hashlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ import numpy as np
 from PIL import Image
 
 from compare import check, compare, metrics
+from isolate_steps import analyze
 
 
 class ComparisonTests(unittest.TestCase):
@@ -55,6 +57,28 @@ class ComparisonTests(unittest.TestCase):
                 f.write(b"x")
             with self.assertRaises(ValueError):
                 compare(root, root)
+
+    def test_replay_detects_stale_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ref, native, replay = [Path(tmp) / role for role in ("ref", "native", "replay")]
+            for directory, value in zip((ref, native, replay), (1.0, 2.0, 1.5)):
+                directory.mkdir()
+                np.array([value], "<f4").tofile(directory / "step1.bin")
+            start = np.array([0], "<f4").tobytes()
+            (native / "noise.bin").write_bytes(start)
+            manifest = {"args": {"steps": 1}, "sources": {}, "shapes": {"noise": [1]}}
+            (ref / "manifest.json").write_text(json.dumps(manifest), "utf-8")
+            manifest.update(step_inputs_sha256={"noise": hashlib.sha256(start).hexdigest()},
+                            sigmas=[1.0, 0.0])
+            (replay / "manifest.json").write_text(json.dumps(manifest), "utf-8")
+            row = analyze(ref, native, replay)[0]
+            self.assertEqual(row["free_rmse"], 1.0)
+            self.assertEqual(row["local_rmse"], 0.5)
+            with self.assertRaisesRegex(ValueError, "local diagnostics"):
+                compare(replay, native)
+            (native / "noise.bin").write_bytes(b"x")
+            with self.assertRaisesRegex(ValueError, "Stale"):
+                analyze(ref, native, replay)
 
 
 if __name__ == "__main__":

@@ -289,6 +289,19 @@ class Trace:
         self.enabled = enabled
         self.shapes = {}
         self.stages = {}
+        self.step_inputs = {}
+
+    def reset_input(self, folder, step, x):
+        """Reset only the current state, never the reference prediction."""
+        key = f"step{step}" if step else "noise"
+        data = (folder / f"{key}.bin").read_bytes()
+        if len(data) != 4 * x.numel():
+            raise ValueError(f"{key}: Rust latent shape mismatch")
+        a = np.frombuffer(data, "<f4")
+        if not np.isfinite(a).all():
+            raise ValueError(f"{key}: non-finite replay input")
+        self.step_inputs[key] = hashlib.sha256(data).hexdigest()
+        x.copy_(torch.from_numpy(a.copy()).reshape_as(x))
 
     def save(self, key, value):
         if not self.enabled:
@@ -370,20 +383,34 @@ def integrate(args, predictor, x, velocity, draw, trace):
     else:
         grid = getattr(sched, args.scheduler + "_scheduler")(*endpoints, linker, "cpu")
     grid = grid.to(x.device)
+    trace.sigmas = grid.cpu().tolist()
     if args.sampler == "euler":
         for i, (now, nxt) in enumerate(zip(grid, grid[1:]), 1):
+            if args.step_inputs and i > 1:
+                trace.reset_input(args.step_inputs, i - 1, x)
             x = x + velocity(x, now.view(1)) * (nxt - now)
             trace.save(f"step{i}", x)
         return x
 
+    calls = 0
+
     def denoised(x, sigma):
+        nonlocal calls
+        if args.step_inputs and calls > 0:
+            # These Forge solvers receive x by reference. Capture their own
+            # previous prediction *before* reloading the Rust state in-place,
+            # so both the denoiser and the update use that state. DPM++ 2M
+            # retains its independent x0 from the preceding shared input.
+            trace.save(f"step{calls}", x)
+            trace.reset_input(args.step_inputs, calls, x)
+        calls += 1
         return predictor.calculate_denoised(sigma, velocity(x, sigma), x)
 
     denoised.inner_model = linker
 
     def capture(info):
         # Forge calls back before the update. Input i is the output of i-1.
-        if info["i"] > 0:
+        if not args.step_inputs and info["i"] > 0:
             trace.save(f"step{info['i']}", info["x"])
 
     first = None
@@ -427,6 +454,9 @@ def generate(model, args, trace):
             return torch.randn(shape, generator=rng).cuda()
 
     x = torch.from_numpy(np.fromfile(args.noise, "<f4").reshape(shape)).cuda() if args.noise else draw()
+    if args.step_inputs:
+        # Keep random streams aligned: this reset follows the initial draw.
+        trace.reset_input(args.step_inputs, 0, x)
     trace.save("noise", x)
     trace.capture(model.dit)
     first = True
@@ -471,6 +501,7 @@ def options():
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--noise", type=Path)
     parser.add_argument("--latent", type=Path, help="Decode one Rust stepN.bin without denoising")
+    parser.add_argument("--step-inputs", type=Path, help="Diagnose local updates from Rust latent inputs")
     parser.add_argument("--rng", choices=("cpu", "nv"), default="cpu")
     parser.add_argument("--lora", action="append", default=[], metavar="PATH:WEIGHT")
     parser.add_argument("--cfg", type=float, default=4.0)
@@ -483,6 +514,11 @@ def options():
     parser.add_argument("--benchmark", action="store_true", help="Disable tensor dumps")
     parser.add_argument("--math-sdpa", action="store_true", help="Calibrate reduction-order error")
     args = parser.parse_args()
+    if args.step_inputs:
+        if args.latent or args.benchmark or args.sampler == "dpmpp-sde":
+            parser.error("Step replay requires one model evaluation per step and trace output")
+        if args.output.resolve() == args.step_inputs.resolve() or args.output == Path("artifacts/reference"):
+            parser.error("Select a separate --output for single-step diagnostics")
     if args.latent:
         if args.noise or args.lora:
             parser.error("--latent decodes an already denoised tensor. Omit --noise and --lora")
@@ -533,6 +569,10 @@ def main():
     }
     if args.latent:
         stats["latent_sha256"] = hashlib.sha256(data).hexdigest()
+    if args.step_inputs:
+        if len(trace.step_inputs) != args.steps:
+            raise ValueError("Missing replay inputs")
+        stats.update(step_inputs_sha256=trace.step_inputs, sigmas=trace.sigmas)
     (args.output / "manifest.json").write_text(json.dumps(stats, default=str, indent=2), "utf-8")
     print(trace.stages, f"peak allocated {stats['peak_allocated_bytes'] / 2**20:.1f} MiB")
 

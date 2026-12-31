@@ -94,6 +94,8 @@ def check(key, row, limits):
 
 def compare(ref, actual, stages=None, png=None, limits=None):
     manifest = json.loads((ref / "manifest.json").read_text("utf-8"))
+    if manifest.get("step_inputs_sha256"):
+        raise ValueError("Use isolate_steps.py for local diagnostics, not free-running acceptance")
     shapes = manifest["shapes"]
     if not shapes:
         raise ValueError("Empty reference. Rerun reference.py without --benchmark")
