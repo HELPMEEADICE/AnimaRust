@@ -172,11 +172,21 @@ def populate(module, tensors):
     state = {}
     for name, value in tensors.items():
         if name.endswith((".weight_scale", ".comfy_quant")):
-            if tensors[name.rpartition(".")[0] + ".weight"].dtype != torch.int8:
+            if tensors[name.rpartition(".")[0] + ".weight"].dtype not in (
+                    torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
                 raise ValueError(f"Unexpected quantization metadata {name}")
             continue
         node = module.get_submodule(name.rpartition(".")[0])
         dtype = torch.half if isinstance(node, ReferenceLinear) and name.endswith(".weight") else torch.float
+        if value.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            stem = name.removesuffix("weight")
+            descriptor = tensors.get(stem + "comfy_quant")
+            if descriptor is not None:
+                info = json.loads(bytes(descriptor.tolist()))
+                if info != {"format": str(value.dtype).removeprefix("torch.")}:
+                    raise ValueError(f"Unexpected FP8 format {name}: {info}")
+            scale = tensors.get(stem + "weight_scale", torch.tensor(1.0))
+            value = value.cuda().float() * scale.cuda().float().reshape(-1, 1)
         if value.dtype == torch.int8:
             info = json.loads(bytes(tensors[name.removesuffix("weight") + "comfy_quant"].tolist()))
             if info["format"] != "int8_tensorwise" or not isinstance(node, ReferenceLinear):

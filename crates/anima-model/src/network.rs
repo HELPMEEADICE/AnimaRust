@@ -146,7 +146,9 @@ impl<B: Backend> Network<B> {
         for (name, layers) in groups {
             let source = self.source(&name);
             ensure!(
-                source.ggml(&name).is_none() && source.int8(&name)?.is_none(),
+                source.ggml(&name).is_none()
+                    && source.int8(&name)?.is_none()
+                    && source.packed_fp8(&name)?.is_none(),
                 "use runtime adapters to keep {name} quantized"
             );
             let base = source.f16(&name)?;
@@ -270,6 +272,16 @@ impl<B: Backend> Network<B> {
             x.cols,
         )
     }
+    fn packed_weight(&self, name: &str, raw: &[u8]) -> Result<B::Buf> {
+        self.cached(name, || {
+            let (pairs, rest) = raw.as_chunks::<2>();
+            ensure!(rest.is_empty(), "{name}: odd packed weight length");
+            let mut scratch = self.scratch.borrow_mut();
+            scratch.clear();
+            scratch.extend(pairs.iter().map(|&b| half::f16::from_le_bytes(b)));
+            self.gpu.weight(&scratch)
+        })
+    }
     pub fn linear(&self, x: &Mat<B>, prefix: &str) -> Result<Mat<B>> {
         let name = format!("{prefix}.weight");
         let src = self.source(&name);
@@ -283,14 +295,7 @@ impl<B: Backend> Network<B> {
         let result = if let Some(w) = self.merged.get(&name) {
             self.gemm(x, w, n)?
         } else if let Some(ty) = src.ggml(&name) {
-            let w = self.cached(&name, || {
-                let packed = src
-                    .raw(&name)?
-                    .chunks_exact(2)
-                    .map(|c| half::f16::from_le_bytes([c[0], c[1]]))
-                    .collect::<Vec<_>>();
-                self.gpu.weight(&packed)
-            })?;
+            let w = self.packed_weight(&name, src.raw(&name)?)?;
             self.op(
                 Op::Ggml {
                     m: x.rows,
@@ -303,14 +308,7 @@ impl<B: Backend> Network<B> {
                 n,
             )?
         } else if let Some(int8) = src.int8(&name)? {
-            let w = self.cached(&name, || {
-                let packed = int8
-                    .data
-                    .chunks_exact(2)
-                    .map(|c| half::f16::from_le_bytes([c[0], c[1]]))
-                    .collect::<Vec<_>>();
-                self.gpu.weight(&packed)
-            })?;
+            let w = self.packed_weight(&name, int8.data)?;
             let scales = self.cached(&format!("{name}:scale"), || self.gpu.upload(&int8.scales))?;
             self.op(
                 Op::Int8 {
@@ -318,6 +316,20 @@ impl<B: Backend> Network<B> {
                     n,
                     k,
                     group: int8.group,
+                },
+                &[&x.data, &w, &scales],
+                x.rows,
+                n,
+            )?
+        } else if let Some(fp8) = src.packed_fp8(&name)? {
+            let w = self.packed_weight(&name, fp8.data)?;
+            let scales = self.cached(&format!("{name}:scale"), || self.gpu.upload(&fp8.scales))?;
+            self.op(
+                Op::Fp8 {
+                    m: x.rows,
+                    n,
+                    k,
+                    e5m2: fp8.e5m2,
                 },
                 &[&x.data, &w, &scales],
                 x.rows,
