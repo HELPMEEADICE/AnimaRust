@@ -173,11 +173,12 @@ impl<B: Backend> Engine<B> {
             let mut l = load_lora(path, &self.net.dit, Some(self.net.te()), *strength)?;
             ensure!(
                 l.errors.is_empty() && !l.layers.is_empty(),
-                "{}: {} matched, {} unmatched, dimension errors {:?}",
+                "{}: {} matched, {} unmatched, {} errors. First error: {:?}",
                 path.display(),
                 l.layers.len(),
                 l.unmatched.len(),
-                l.errors
+                l.errors.len(),
+                l.errors.first()
             );
             reports.push(AdapterReport {
                 path: path.clone(),

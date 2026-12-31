@@ -221,9 +221,18 @@ fn run<B: Backend>(
             req.width,
             req.height,
             opt.model.file_name().unwrap_or_default().to_string_lossy(),
-            opt.lora,
+            loras
+                .iter()
+                .map(|(p, w)| (p.file_name().unwrap_or_default(), w))
+                .collect::<Vec<_>>(),
             opt.backend,
-            if req.nv_rng { "NV" } else { "CPU" },
+            if req.noise.is_some() {
+                "injected"
+            } else if req.nv_rng {
+                "NV"
+            } else {
+                "CPU"
+            },
             env!("CARGO_PKG_VERSION")
         );
         if !bench || i == 0 {
