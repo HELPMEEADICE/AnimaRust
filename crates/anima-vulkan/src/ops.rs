@@ -87,7 +87,10 @@ impl Backend for Vulkan {
             };
         }
         match op {
-            Gemm { m, n, k } | Int8 { m, n, k, .. } | Ggml { m, n, k, .. } => {
+            Gemm { m, n, k }
+            | Int8 { m, n, k, .. }
+            | Fp8 { m, n, k, .. }
+            | Ggml { m, n, k, .. } => {
                 let rotated;
                 if matches!(op, Int8 { group: 256, .. }) {
                     rotated = self.pool.get(&self.device, m * k, Kind::Float)?;
@@ -104,6 +107,7 @@ impl Backend for Vulkan {
                 let format_id = match op {
                     Ggml { ty, .. } => ty,
                     Int8 { .. } => 1,
+                    Fp8 { e5m2, .. } => 256 + u32::from(e5m2),
                     _ => 0,
                 };
                 let params = [m as u32, n as u32, k as u32, format_id, 0, 0, 0, 0];
@@ -183,6 +187,7 @@ impl Backend for Vulkan {
                     } => (7, stride, start, width, 0, 0, 0.),
                     Gemm { .. }
                     | Int8 { .. }
+                    | Fp8 { .. }
                     | Ggml { .. }
                     | Rms { .. }
                     | Ada { .. }

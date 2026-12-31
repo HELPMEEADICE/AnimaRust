@@ -1,4 +1,4 @@
-// Little-endian row-major half, signed byte, or GGML blocks.
+// Little-endian row-major half, signed byte, FP8, or GGML blocks.
 // See ggml/src/ggml-common.h and ggml/src/ggml-quants.c in llama.cpp.
 // Byte and half addressing handle even block sizes not divisible by four.
 layout(binding=2,std430) readonly buffer W { uint weights[]; };
@@ -9,10 +9,22 @@ uint u8(uint p) { return bitfieldExtract(weights[p/4],int(p%4)*8,8); }
 int i8(uint p) { return bitfieldExtract(int(weights[p/4]),int(p%4)*8,8); }
 float half_at(uint p) { return unpackHalf2x16(weights[p/4])[(p/2)%2]; }
 
+float e4m3fn(uint code) {
+    uint sign_bit=(code&128u)<<24;
+    uint mag=code&127u;
+    if(mag==127u) return uintBitsToFloat(sign_bit|0x7fc00000u);
+    if(mag<8u) return uintBitsToFloat(sign_bit|floatBitsToUint(float(mag)/512.0));
+    // Bias 7 -> 127, and move the three fractional bits to the FP32 mantissa.
+    return uintBitsToFloat(sign_bit|((mag+(120u<<3))<<20));
+}
+
 float get_weight(uint row, uint col) {
     uint i=row*k+col;
     if(format_id==0) return unpackHalf2x16(weights[i/2])[i%2];
     if(format_id==1) return i8(i)*scales[row];
+    if(format_id==256) return e4m3fn(u8(i))*scales[row];
+    // E5M2 has the same exponent bias and bit layout as the top byte of FP16.
+    if(format_id==257) return unpackHalf2x16(u8(i)<<8).x*scales[row];
     if(format_id==8) { // Q8_0
         uint p=i/32*34;
         return half_at(p)*i8(p+2+i%32);

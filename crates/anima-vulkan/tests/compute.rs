@@ -44,6 +44,59 @@ fn gemm(gpu: &Vulkan, m: usize, n: usize, k: usize) -> Result<()> {
     Ok(())
 }
 
+fn fp8(gpu: &Vulkan, e5m2: bool) -> Result<()> {
+    // Identity input exposes each finite FP8 code separately. Three channels
+    // exercise scaling before rounding, including odd-sized output tiles.
+    let decode = |byte: u8| {
+        if e5m2 {
+            return f16::from_bits((byte as u16) << 8).to_f32();
+        }
+        let e = (byte >> 3) & 15;
+        let f = byte & 7;
+        let magnitude = match (e, f) {
+            (15, 7) => f32::NAN,
+            (0, _) => f as f32 / 512.,
+            _ => (8 + f) as f32 * 2f32.powi(e as i32 - 10),
+        };
+        if byte & 128 == 0 {
+            magnitude
+        } else {
+            -magnitude
+        }
+    };
+    let k = 256;
+    let scales = [1.0, 0.375, 0.123456];
+    let n = scales.len();
+    let identity = (0..k * k)
+        .map(|i| if i / k == i % k { 1. } else { 0. })
+        .collect::<Vec<_>>();
+    let mut expected = vec![0.; k * n];
+    let mut codes = Vec::with_capacity(k * n);
+    for (row, &scale) in scales.iter().enumerate() {
+        for col in 0..k {
+            let b = (col + row * 17) as u8;
+            let byte = if decode(b).is_finite() { b } else { 0 };
+            codes.push(byte);
+            expected[col * n + row] = f16::from_f32(decode(byte) * scale).to_f32();
+        }
+    }
+    let packed = codes
+        .chunks_exact(2)
+        .map(|pair| f16::from_le_bytes([pair[0], pair[1]]))
+        .collect::<Vec<_>>();
+    let out = gpu.run(
+        Op::Fp8 { m: k, n, k, e5m2 },
+        &[
+            &gpu.upload(&identity)?,
+            &gpu.weight(&packed)?,
+            &gpu.upload(&scales)?,
+        ],
+        k * n,
+    )?;
+    check(&gpu.read(&out, k * n)?, &expected, 0.);
+    Ok(())
+}
+
 fn int8(gpu: &Vulkan, group: usize) -> Result<()> {
     let (m, n, k) = (16, 16, 512);
     let mut x = sequence(m * k);
@@ -304,6 +357,8 @@ fn full_compute() -> Result<()> {
         point(&gpu)?;
         int8(&gpu, 0)?;
         int8(&gpu, 256)?;
+        fp8(&gpu, false)?;
+        fp8(&gpu, true)?;
         for ty in [8, 12, 13, 14] {
             ggml(&gpu, ty)?;
         }
