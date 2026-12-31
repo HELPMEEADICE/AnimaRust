@@ -57,6 +57,17 @@ fn shifted(t: f32, shift: f32) -> f32 {
     shift * t / (1. + (shift - 1.) * t)
 }
 
+// torch.linspace on the host constructs the second half backwards from end.
+// Interpolating (1-ramp) + end*ramp loses low bits near the small endpoint.
+fn linspace(start: f32, end: f32, i: usize, count: usize) -> f32 {
+    let step = (end - start) / (count - 1) as f32;
+    if i < count / 2 {
+        start + step * i as f32
+    } else {
+        end - step * (count - 1 - i) as f32
+    }
+}
+
 pub fn sigmas(scheduler: Scheduler, steps: usize, shift: f32) -> Result<Vec<f32>> {
     ensure!(steps > 0 && steps <= 1 << 24, "steps outside f32 grid");
     ensure!(
@@ -78,10 +89,13 @@ pub fn sigmas(scheduler: Scheduler, steps: usize, shift: f32) -> Result<Vec<f32>
         } else {
             match scheduler {
                 Scheduler::Uniform => shifted((steps - i) as f32 / steps as f32, shift),
-                Scheduler::Simple => shifted((1000 - i * 1000 / steps) as f32 / 1000., shift),
+                Scheduler::Simple => {
+                    let index = (i as f64 * (1000. / steps as f64)) as usize;
+                    shifted((1000 - index) as f32 / 1000., shift)
+                }
                 // Anima's timestep(sigma) is identity, so Forge's "Normal"
                 // applies sigma() to a ramp ending at the already shifted min.
-                Scheduler::Normal => shifted(1. - ramp + low * ramp, shift),
+                Scheduler::Normal => shifted(linspace(1., low, i, steps), shift),
                 Scheduler::Karras => (1. + ramp * (low.powf(1. / 7.) - 1.)).powi(7),
             }
         };
@@ -170,26 +184,37 @@ pub fn sample(
             }
             Sampler::EulerA => {
                 // Forge sample_euler_ancestral_RF, eta=1.
-                let down = t * (t / s);
+                let down = t * (1. + (t / s - 1.));
+                let ratio = down / s;
                 let scale = (1. - t) / (1. - down);
-                let up = (t * t - (down * scale).powi(2)).max(0.).sqrt();
+                let up = (t * t - down.powi(2) * (1. - t).powi(2) / (1. - down).powi(2))
+                    .max(0.)
+                    .sqrt();
+                denoise(&x, &mut v, s);
                 let z = noise(n);
                 validate(&z, n)?;
-                for ((xi, vi), zi) in x.iter_mut().zip(v).zip(z) {
-                    *xi = scale * (*xi + (down - s) * vi) + up * zi;
+                for ((xi, clean), zi) in x.iter_mut().zip(v).zip(z) {
+                    *xi = scale * (ratio * *xi + (1. - ratio) * clean) + zi * up;
                 }
             }
             Sampler::Dpm2m => {
                 denoise(&x, &mut v, s);
-                let a = t / s;
+                // Keep the log-time construction and expm1. Using a ratio
+                // followed by subtraction is inaccurate for close endpoints.
+                let now = -s.ln();
+                let next = -t.ln();
+                let h = next - now;
+                let a = (-next).exp() / (-now).exp();
+                let b = -(-h).exp_m1();
                 if let Some(old) = previous {
-                    let k = 0.5 * (s / t).ln() / (times[i - 1] / s).ln();
+                    let r = (now + times[i - 1].ln()) / h;
+                    let k = 1. / (2. * r);
                     for ((xi, &d), last) in x.iter_mut().zip(&v).zip(old) {
-                        *xi = a * *xi + (1. - a) * (d + k * (d - last));
+                        *xi = a * *xi + b * ((1. + k) * d - k * last);
                     }
                 } else {
                     for (xi, &d) in x.iter_mut().zip(&v) {
-                        *xi = a * *xi + (1. - a) * d;
+                        *xi = a * *xi + b * d;
                     }
                 }
                 previous = Some(v);
@@ -226,6 +251,36 @@ pub fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_grid_uses_both_endpoints() -> Result<()> {
+        // Original Forge normal_scheduler + PredictionDiscreteFlow, multiplier 1.
+        for (steps, expected) in [
+            (
+                8,
+                &[
+                    0x3f800000, 0x3f729225, 0x3f61fe60, 0x3f4d03ad, 0x3f319c6c, 0x3f0c4cb7,
+                    0x3ead0ab1, 0x3c124925, 0,
+                ][..],
+            ),
+            (
+                12,
+                &[
+                    0x3f800000, 0x3f77c4ad, 0x3f6e67ac, 0x3f63a8d9, 0x3f5733a4, 0x3f48962c,
+                    0x3f373360, 0x3f222c6f, 0x3f083a44, 0x3eced0f5, 0x3e724452, 0x3c124925, 0,
+                ][..],
+            ),
+        ] {
+            assert_eq!(
+                sigmas(Scheduler::Normal, steps, 3.)?
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+        Ok(())
+    }
 
     // Exported from Forge's k_diffusion/sampling.py with x(1)=0.83,
     // v(x,t)=sin(x+t), shift=3, six steps, eta=1, and individual Gaussian
