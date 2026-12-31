@@ -76,6 +76,19 @@ pub trait Backend {
         None
     }
     fn upload(&self, data: &[f32]) -> Result<Self::Buf>;
+    /// Static text rotary table, row-major [length, dim], cosine then sine.
+    /// Devices can replace host table construction with their native math.
+    fn text_rope(&self, length: usize, dim: usize, theta: f32) -> Result<Self::Buf> {
+        let count = rotary_size(length, dim, theta)?;
+        let mut table = vec![0.; count];
+        for (pos, row) in table.chunks_exact_mut(dim).enumerate() {
+            for i in 0..dim / 2 {
+                let phase = pos as f32 * (1. / theta.powf((2 * i) as f32 / dim as f32));
+                (row[i + dim / 2], row[i]) = phase.sin_cos();
+            }
+        }
+        self.upload(&table)
+    }
     fn weight(&self, data: &[f16]) -> Result<Self::Buf>;
     fn read(&self, buf: &Self::Buf, len: usize) -> Result<Vec<f32>>;
     fn run(&self, op: Op, args: &[&Self::Buf], len: usize) -> Result<Self::Buf>;
@@ -91,6 +104,17 @@ pub trait Backend {
     }
     /// Currently allocated and high-water bytes tracked by the runtime.
     fn memory(&self) -> (u64, u64);
+}
+
+pub fn rotary_size(length: usize, dim: usize, theta: f32) -> Result<usize> {
+    anyhow::ensure!(
+        theta.is_finite() && theta >= 1. && dim.is_multiple_of(2),
+        "invalid rotary parameters"
+    );
+    length
+        .checked_mul(dim)
+        .filter(|&n| n > 0 && n <= i32::MAX as usize)
+        .ok_or_else(|| anyhow::anyhow!("invalid rotary dimensions {length}x{dim}"))
 }
 
 impl Op {

@@ -5,20 +5,17 @@ use crate::{
 use anima_tensor::{Backend, Op};
 use anyhow::Result;
 
-fn frequencies(length: usize, dim: usize, theta: f32) -> Vec<f32> {
-    let mut out = vec![0.; length * dim];
-    for (pos, row) in out.chunks_exact_mut(dim).enumerate() {
-        for i in 0..dim / 2 {
-            let phase = pos as f32 / theta.powf((2 * i) as f32 / dim as f32);
-            (row[i + dim / 2], row[i]) = phase.sin_cos();
-        }
-    }
-    out
-}
 impl<B: Backend> Network<B> {
+    fn text_table(&self, rows: usize, cols: usize, theta: f32) -> Result<Mat<B>> {
+        Ok(crate::network::Matrix {
+            rows,
+            cols,
+            data: self.gpu.text_rope(rows, cols, theta)?,
+        })
+    }
     fn qwen(&self, ids: &[u32]) -> Result<Mat<B>> {
         let mut x = self.tensor(&self.te().rows("model.embed_tokens.weight", ids)?, 1024)?;
-        let rope = self.tensor(&frequencies(ids.len(), 128, 1e6), 128)?;
+        let rope = self.text_table(ids.len(), 128, 1e6)?;
         for i in 0..self.te().blocks("model.layers.") {
             let p = format!("model.layers.{i}");
             let h = self.norm(&x, &format!("{p}.input_layernorm.weight"))?;
@@ -50,8 +47,8 @@ impl<B: Backend> Network<B> {
         let ctx = self.qwen(&qwen)?;
         self.dump(&format!("{prefix}text"), &ctx)?;
         let mut x = self.tensor(&self.dit.rows("llm_adapter.embed.weight", &t5)?, 1024)?;
-        let qr = self.tensor(&frequencies(t5.len(), 64, 1e4), 64)?;
-        let kr = self.tensor(&frequencies(qwen.len(), 64, 1e4), 64)?;
+        let qr = self.text_table(t5.len(), 64, 1e4)?;
+        let kr = self.text_table(qwen.len(), 64, 1e4)?;
         for i in 0..self.dit.blocks("llm_adapter.blocks.") {
             let p = format!("llm_adapter.blocks.{i}");
             let h = self.norm(&x, &format!("{p}.norm_self_attn.weight"))?;
