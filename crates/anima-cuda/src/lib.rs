@@ -2,12 +2,14 @@
 mod allocation;
 mod attention;
 mod ggml;
+#[cfg(not(anima_embedded_ptx))]
+mod source;
 use anima_tensor::{Backend, Op};
 use anyhow::{Result, bail, ensure};
 use cudarc::{
     cublas::{self, CudaBlas, sys::*},
     driver::*,
-    nvrtc::{CompileOptions, compile_ptx_with_opts},
+    nvrtc::Ptx,
 };
 use half::f16;
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -96,6 +98,7 @@ impl Cuda {
                 cudarc::cublas::sys::is_culib_present(),
                 "cuBLAS 12 unavailable"
             );
+            #[cfg(not(anima_embedded_ptx))]
             ensure!(
                 cudarc::nvrtc::sys::is_culib_present(),
                 "NVRTC 12 unavailable"
@@ -106,26 +109,21 @@ impl Cuda {
         let stream = ctx.new_stream()?;
         let blas = CudaBlas::new(stream.clone())?;
         let ampere = ctx.compute_capability()?.0 >= 8;
-        let options = CompileOptions {
-            arch: if ampere { Some("compute_80") } else { None },
-            ..Default::default()
-        };
-        let module = ctx.load_module(compile_ptx_with_opts(
-            concat!(
-                include_str!("../../../kernels/cuda/inference.cu"),
-                "\n",
-                include_str!("../../../kernels/cuda/ggml.cu"),
-                "\n",
-                include_str!("../../../kernels/cuda/attention.cu"),
-                "\n",
-                include_str!("../../../kernels/cuda/normalization.cu"),
-                "\n",
-                include_str!("../../../kernels/cuda/text.cu"),
-                "\n",
-                include_str!("../../../kernels/cuda/sdpa.cu")
-            ),
-            options,
-        )?)?;
+        #[cfg(anima_embedded_ptx)]
+        let ptx = Ptx::from_src(if ampere {
+            include_str!(concat!(env!("OUT_DIR"), "/compute_80.ptx"))
+        } else {
+            include_str!(concat!(env!("OUT_DIR"), "/compute_75.ptx"))
+        });
+        #[cfg(not(anima_embedded_ptx))]
+        let ptx: Ptx = cudarc::nvrtc::compile_ptx_with_opts(
+            source::SOURCE,
+            cudarc::nvrtc::CompileOptions {
+                arch: if ampere { Some("compute_80") } else { None },
+                ..Default::default()
+            },
+        )?;
+        let module = ctx.load_module(ptx)?;
         Ok(Self {
             stream,
             blas,

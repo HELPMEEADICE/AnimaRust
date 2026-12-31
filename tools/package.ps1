@@ -1,10 +1,18 @@
 # PowerShell 7, Windows x64. Package the native CLI without any model data.
 param([ValidateSet("dual","vulkan","cuda")][string]$Flavor="dual",
-      [string]$Output="artifacts/packages")
+      [string]$Output="artifacts/packages", [switch]$RuntimeNvrtc)
 $ErrorActionPreference="Stop"
 $features=if($Flavor -eq "dual"){"cuda,vulkan"}else{$Flavor}
-cargo build --locked --release -p anima-cli --no-default-features --features $features
-if ($LASTEXITCODE -ne 0){throw "cargo build failed"}
+$previous=$env:ANIMA_EMBED_PTX
+try {
+    if ($Flavor -ne "vulkan") {
+        $env:ANIMA_EMBED_PTX=if ($RuntimeNvrtc) {"0"} else {"1"}
+    }
+    cargo build --locked --release -p anima-cli --no-default-features --features $features
+    if ($LASTEXITCODE -ne 0){throw "cargo build failed"}
+} finally {
+    $env:ANIMA_EMBED_PTX=$previous
+}
 $target=(rustc -vV | Select-String '^host: ').Line.Replace("host: ","")
 if (-not $target.StartsWith("x86_64-pc-windows-")) { throw "Use an x86_64 Windows host" }
 $graph=cargo metadata --locked --format-version 1 --filter-platform $target | ConvertFrom-Json -AsHashtable
