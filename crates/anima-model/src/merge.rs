@@ -1,0 +1,193 @@
+//! Prepare an independent FP16 weight for caching. This is a load-time
+//! operation. The base file and previously cached weights are never mutated.
+
+use anima_loader::Layer;
+use anyhow::{Result, ensure};
+use half::{f16, slice::HalfFloatSliceExt};
+use rayon::prelude::*;
+
+struct Factors {
+    rank: usize,
+    down: Vec<f32>,
+    up: Vec<f32>,
+}
+
+pub(crate) fn merge(base: &[f16], layers: &[Layer]) -> Result<Vec<f16>> {
+    let Some(first) = layers.first() else {
+        return Ok(base.to_vec());
+    };
+    let (n, k) = (first.output, first.input);
+    ensure!(
+        k > 0 && n > 0 && n.checked_mul(k) == Some(base.len()),
+        "invalid LoRA base shape"
+    );
+    let mut factors = Vec::new();
+    for l in layers {
+        ensure!(
+            l.name == first.name
+                && l.input == k
+                && l.output == n
+                && l.rank > 0
+                && l.rank.checked_mul(k) == Some(l.down.len())
+                && n.checked_mul(l.rank) == Some(l.up.len())
+                && l.scale.is_finite(),
+            "invalid LoRA pair for {}",
+            first.name
+        );
+        if l.scale == 0. {
+            continue;
+        }
+        let mut up = l.up.to_f32_vec();
+        for x in &mut up {
+            *x *= l.scale;
+        }
+        factors.push(Factors {
+            rank: l.rank,
+            down: l.down.to_f32_vec(),
+            up,
+        });
+    }
+    if factors.is_empty() {
+        return Ok(base.to_vec());
+    }
+
+    // Each worker owns at most 128 KiB of FP32 accumulator for normal Anima
+    // shapes. Keep a full row hot and vectorize across input channels.
+    let tile = (32768 / k).max(1) * k;
+    let mut out = vec![f16::ZERO; base.len()];
+    out.par_chunks_mut(tile)
+        .enumerate()
+        .try_for_each(|(idx, dst)| -> Result<()> {
+            let start = idx * tile;
+            let mut acc = base[start..start + dst.len()].to_f32_vec();
+            for f in &factors {
+                for (i, row) in acc.chunks_exact_mut(k).enumerate() {
+                    let origin = (start / k + i) * f.rank;
+                    for (&a, b) in f.up[origin..origin + f.rank]
+                        .iter()
+                        .zip(f.down.chunks_exact(k))
+                    {
+                        for (value, &v) in row.iter_mut().zip(b) {
+                            *value += a * v;
+                        }
+                    }
+                }
+            }
+            dst.convert_from_f32_slice(&acc);
+            ensure!(
+                dst.iter().all(|v| v.is_finite()),
+                "FP16 overflow merging {}",
+                first.name
+            );
+            Ok(())
+        })?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair(scale: f32) -> Layer {
+        Layer {
+            name: "blocks.0.self_attn.q_proj.weight".into(),
+            rank: 2,
+            input: 3,
+            output: 2,
+            scale,
+            down: [1., 2., 3., -1., 1., 0.].map(f16::from_f32).to_vec(),
+            up: [1., 0.5, 2., -1.].map(f16::from_f32).to_vec(),
+        }
+    }
+
+    #[test]
+    fn merged_matches_low_rank_and_preserves_base() -> Result<()> {
+        let original = [1., 2., 3., 4., 5., 6.].map(f16::from_f32);
+        let layers = [pair(1.5), pair(-0.75)];
+        let w = merge(&original, &layers)?;
+        let x = [2., 3., -0.5];
+        let mv = |weight: &[f16], input: &[f32]| {
+            weight
+                .chunks_exact(input.len())
+                .map(|row| {
+                    row.iter()
+                        .zip(input)
+                        .map(|(a, b)| a.to_f32() * b)
+                        .sum::<f32>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut expected = mv(&original, &x);
+        for l in &layers {
+            let change = mv(&l.up, &mv(&l.down, &x));
+            for (target, v) in expected.iter_mut().zip(change) {
+                *target += l.scale * v;
+            }
+        }
+        assert_eq!(mv(&w, &x), expected);
+        assert_eq!(merge(&original, &[pair(0.)])?, original);
+        assert_eq!(merge(&original, &layers)?, w);
+        assert_eq!(merge(&original, &[pair(1.), pair(-1.)])?, original);
+        assert_eq!(merge(&original, &[])?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_merge_is_rejected() {
+        let base = [f16::ZERO; 6];
+        let mut l = pair(1.);
+        l.up.pop();
+        assert!(merge(&base, &[l]).is_err());
+        assert!(merge(&base, &[pair(f32::NAN)]).is_err());
+        assert!(merge(&base, &[pair(65504.)]).is_err());
+        assert!(merge(&base[..5], &[pair(1.)]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires ANIMA_MODELS and ANIMA_LORA for a native adapter"]
+    fn native_projection() -> Result<()> {
+        use anima_loader::{Weights, load_lora};
+        use std::path::PathBuf;
+        let root = PathBuf::from(std::env::var("ANIMA_MODELS")?);
+        let path = PathBuf::from(std::env::var("ANIMA_LORA")?);
+        let w = Weights::open(&root.join("Stable-diffusion/anima-base-v1.0.safetensors"))?;
+        let adapter = load_lora(&path, &w, None, 0.85)?;
+        let l = adapter
+            .layers
+            .iter()
+            .find(|l| l.name == "blocks.0.self_attn.q_proj.weight")
+            .ok_or_else(|| anyhow::anyhow!("adapter has no self-attention Q projection"))?;
+        let base = w.f16(&l.name)?;
+        let cached = merge(&base, std::slice::from_ref(l))?;
+        let mv = |weight: &[f16], input: &[f64]| {
+            weight
+                .chunks_exact(input.len())
+                .map(|row| {
+                    row.iter()
+                        .zip(input)
+                        .map(|(a, b)| a.to_f64() * b)
+                        .sum::<f64>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let x = (0..l.input)
+            .map(|i| (i as f64 * 0.123).sin())
+            .collect::<Vec<_>>();
+        let expected = mv(&base, &x);
+        let delta = mv(&l.up, &mv(&l.down, &x));
+        let actual = mv(&cached, &x);
+        let mut error = 0.;
+        let mut norm = 0.;
+        for ((v, d), a) in expected.iter().zip(delta).zip(actual) {
+            let ref_y = v + d * l.scale as f64;
+            error += (ref_y - a).powi(2);
+            norm += ref_y.powi(2);
+        }
+        let relative = (error / norm).sqrt();
+        println!("FP16 merged projection vs FP64 unfused reference, relative L2 = {relative}");
+        // Two binary16 units at 1.0 allow final matrix rounding plus its
+        // amplification in the dot product for this fixed probe.
+        assert!(relative < 2. * f16::EPSILON.to_f64());
+        Ok(())
+    }
+}
