@@ -1,5 +1,6 @@
 //! Immutable file-backed tensor catalog. Shapes follow PyTorch order (out, in).
 
+mod convert;
 mod gguf;
 mod lora;
 mod quant;
@@ -221,20 +222,31 @@ impl Weights {
     }
 
     pub fn f16(&self, name: &str) -> Result<Vec<f16>> {
-        if self.tensor(name)?.dtype == Dtype::F16 {
-            return Ok(self
-                .raw(name)?
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .copied()
-                .map(f16::from_le_bytes)
-                .collect());
-        }
-        let values = self.f32(name)?;
-        let mut dst = vec![f16::ZERO; values.len()];
-        dst.convert_from_f32_slice(&values);
+        let mut dst = Vec::new();
+        self.fill_f16(name, &mut dst)?;
         Ok(dst)
+    }
+
+    /// Reuse the destination allocation across consecutive matrix uploads.
+    pub fn fill_f16(&self, name: &str, dst: &mut Vec<f16>) -> Result<()> {
+        dst.clear();
+        match self.tensor(name)?.dtype {
+            Dtype::F16 => dst.extend(
+                self.raw(name)?
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f16::from_le_bytes),
+            ),
+            Dtype::BF16 => convert::bf16_to_f16(self.raw(name)?, dst),
+            _ => {
+                let values = self.f32(name)?;
+                dst.resize(values.len(), f16::ZERO);
+                dst.convert_from_f32_slice(&values);
+            }
+        }
+        Ok(())
     }
 
     pub fn blocks(&self, prefix: &str) -> usize {
