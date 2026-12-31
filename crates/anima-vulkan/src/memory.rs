@@ -183,7 +183,9 @@ impl Device {
             ash::khr::shader_float16_int8::NAME,
             ash::khr::vulkan_memory_model::NAME,
         ];
-        let cooperative = cfg!(feature = "cooperative-matrix")
+        let portable = std::env::var_os("ANIMA_VULKAN_PORTABLE").is_some_and(|v| v == "1");
+        let cooperative = !portable
+            && (props.vendor_id == 0x10de || cfg!(feature = "cooperative-matrix"))
             && subgroup32
             && matrix_extensions.iter().all(|&name| has(name))
             && instance.supports_matrix(gpu)?;

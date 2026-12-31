@@ -229,8 +229,8 @@ fn ggml(gpu: &Vulkan, ty: u32) -> Result<()> {
     Ok(())
 }
 
-fn attention(gpu: &Vulkan, dim: usize, causal: bool) -> Result<()> {
-    let (q, k, heads, kv) = (7, if causal { 7 } else { 13 }, 4, 2);
+fn attention(gpu: &Vulkan, dim: usize, causal: bool, q: usize, k: usize) -> Result<()> {
+    let (heads, kv) = (4, 2);
     let x = sequence(q * heads * dim);
     let y = sequence(k * kv * dim);
     let mut z = y.clone();
@@ -368,8 +368,12 @@ fn full_compute() -> Result<()> {
         gemm(&gpu, 1, 256, 1024)?;
         for d in [7, 64, 128, 384] {
             eprintln!("Testing attention {d}");
-            attention(&gpu, d, true)?;
-            attention(&gpu, d, false)?;
+            attention(&gpu, d, true, 7, 7)?;
+            attention(&gpu, d, false, 7, 13)?;
+        }
+        // Four queries by two keys with independent checks for both tails.
+        for (q, k) in [(12, 18), (13, 18), (12, 19), (32, 256)] {
+            attention(&gpu, 128, false, q, k)?;
         }
         let keep = gpu.upload(&[4., 5., 7.])?;
         gpu.trim()?;

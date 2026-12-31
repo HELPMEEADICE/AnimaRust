@@ -157,6 +157,14 @@ impl Backend for Vulkan {
                 ];
                 let subgroups = grid(rows.div_ceil(4));
                 match (self.device.subgroup32, dim) {
+                    (true, 128)
+                        if !causal
+                            && self.device.cooperative
+                            && q.is_multiple_of(4)
+                            && k.is_multiple_of(2) =>
+                    {
+                        launch!("attention_tile", params, grid(rows.div_ceil(16)))
+                    }
                     (true, 64) => launch!("attn64", params, subgroups),
                     (true, 128) => launch!("attn128", params, subgroups),
                     (true, 384) if self.device.wide_subgroup32 => {

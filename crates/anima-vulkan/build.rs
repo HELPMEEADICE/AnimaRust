@@ -26,6 +26,7 @@ fn main() {
         "gemm",
         "cooperative",
         "attention",
+        "attention_tile",
         "attn64",
         "attn128",
         "attn384",
