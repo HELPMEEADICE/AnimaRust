@@ -1,5 +1,6 @@
 //! Immutable file-backed tensor catalog. Shapes follow PyTorch order (out, in).
 
+mod lora;
 mod quant;
 
 use std::{collections::BTreeMap, fs::File, ops::Range, path::Path};
@@ -10,6 +11,7 @@ use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 use serde_json::{Value, json};
 
+pub use lora::{Layer, Lora, load_lora, parse_tags};
 pub use quant::Int8;
 
 #[derive(Debug)]
@@ -91,6 +93,60 @@ impl Weights {
 
     pub fn raw(&self, name: &str) -> Result<&[u8]> {
         Ok(&self.data[self.tensor(name)?.bytes.clone()])
+    }
+
+    /// Gather only the requested embedding rows, preserving order and duplicates.
+    pub fn rows(&self, name: &str, ids: &[u32]) -> Result<Vec<f32>> {
+        let t = self.tensor(name)?;
+        let [rows, cols] = t.shape[..] else {
+            bail!("{name}: expected embedding matrix")
+        };
+        ensure!(rows > 0 && cols > 0, "{name}: empty embedding matrix");
+        let values = self.raw(name)?;
+        let stride = values.len() / rows;
+        let mut out = Vec::new();
+        out.try_reserve_exact(
+            ids.len()
+                .checked_mul(cols)
+                .context("embedding length overflow")?,
+        )?;
+        let all = match t.dtype {
+            Dtype::F32 | Dtype::F16 | Dtype::BF16 => None,
+            _ => Some(self.f32(name)?),
+        };
+        for &id in ids {
+            let i = id as usize;
+            ensure!(
+                i < rows,
+                "{name}: token index {i} exceeds vocabulary size {rows}"
+            );
+            let buf = &values[i * stride..(i + 1) * stride];
+            match t.dtype {
+                Dtype::F32 => out.extend(
+                    buf.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(f32::from_le_bytes),
+                ),
+                Dtype::BF16 => out.extend(
+                    buf.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| bf16::from_le_bytes(b).to_f32()),
+                ),
+                Dtype::F16 => out.extend(
+                    buf.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&b| f16::from_le_bytes(b).to_f32()),
+                ),
+                _ => out.extend_from_slice(
+                    &all.as_ref().context("missing embedding data")?[i * cols..(i + 1) * cols],
+                ),
+            }
+        }
+        Ok(out)
     }
 
     pub fn f32(&self, name: &str) -> Result<Vec<f32>> {

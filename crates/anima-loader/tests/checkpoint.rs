@@ -4,6 +4,38 @@ use anima_loader::Weights;
 use anyhow::Result;
 use tempfile::NamedTempFile;
 
+#[test]
+#[ignore = "requires ANIMA_MODELS and ANIMA_LORA for a 28-block adapter"]
+fn native_lora() -> Result<()> {
+    let root = PathBuf::from(std::env::var("ANIMA_MODELS")?);
+    let adapter = PathBuf::from(std::env::var("ANIMA_LORA")?);
+    let text = Weights::open(&root.join("text_encoder/qwen_3_06b_base.safetensors"))?;
+    let ids = [151935, 0, 151935];
+    let emb = text.rows("model.embed_tokens.weight", &ids)?;
+    assert_eq!(emb.len(), 3 * 1024);
+    assert_eq!(&emb[..1024], &emb[2048..]);
+    assert!(text.rows("model.embed_tokens.weight", &[151936]).is_err());
+    for file in [
+        "anima-base-v1.0.safetensors",
+        "Anima-2.9B-preview-v1.safetensors",
+        "Anima-2.9B-preview-v1_int8_convrot.safetensors",
+    ] {
+        let w = Weights::open(&root.join("Stable-diffusion").join(file))?;
+        let l = anima_loader::load_lora(&adapter, &w, Some(&text), -1.25)?;
+        assert!(l.errors.is_empty(), "{:?}", l.errors.first());
+        assert!(l.unmatched.is_empty(), "{:?}", l.unmatched.first());
+        let dit = l
+            .layers
+            .iter()
+            .filter(|p| p.name.starts_with("blocks."))
+            .count();
+        println!("{file}: {dit} DiT + {} other modules", l.layers.len() - dit);
+        assert!(dit >= 10 * w.blocks("blocks."));
+        assert!(l.layers.iter().all(|p| p.scale < 0.));
+    }
+    Ok(())
+}
+
 fn fixture(bytes: &[u8]) -> Result<NamedTempFile> {
     let mut file = NamedTempFile::new()?;
     file.write_all(bytes)?;
