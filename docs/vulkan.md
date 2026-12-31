@@ -42,4 +42,6 @@ cargo run --release -p anima-vulkan --features cooperative-matrix --example benc
 
 测试需要真实 GPU。两种构建都在 RTX 4080 SUPER 和 Intel UHD 770 上完成了算子差分。RTX 在实验构建中启用了协作矩阵，Intel 使用通用 GPU 路径。测试覆盖不整齐的矩阵边缘、符号扩展、分组旋转、全部 GGML 码位、GQA 与因果掩码、调制、分块卷积索引、600 次连续上传及内存池清理。微基准先预热并检查结果，循环末尾同步。微基准无法代表端到端生成用时。
 
-默认 Vulkan 构建在 RTX 4080 SUPER 上完成了标准版、2.9B、2.9B INT8 ConvRot 三个真实权重及分别开启风格 LoRA 的 512×512 固定噪声逐层比较。六次均通过 [数值验证](numerical-validation.md) 中的判据。Intel 整图、AMD 设备及实验性协作矩阵的整图数值比较仍需独立验证。
+默认 Vulkan 构建在 RTX 4080 SUPER 上完成了标准版、2.9B、2.9B INT8 ConvRot 三个真实权重及分别开启风格 LoRA 的 512×512 固定噪声逐层比较。六次均通过 [数值验证](numerical-validation.md) 中的判据。
+
+Intel UHD Graphics 770（驱动 101.6129）使用同一 Vulkan 独立构建，直接加载 `anima-base-v1.0-Q4_K_S.gguf`（混合 Q4_K 和 Q5_K）、Qwen3 0.6B 和 Qwen Image VAE。256×256、Euler、Uniform、2 步、CFG 4、shift 1、种子 1234 的运行完成了 PNG 输出，跟踪到的分配峰值为 3299.57 MiB。45 份转储均为有限值，PNG 与 RGB 转储逐值相等。与相同提示词和外置 Qwen3 编码器的参考比较，正负提示词的两组 token ID 均完全一致，正负文本嵌入的余弦相似度分别为 0.99999960 和 0.99999995。此项仅验证 Intel 设备运行和文本编码。GGUF 整图的同权重参考差分、AMD 设备及实验性协作矩阵的整图数值比较仍需独立验证。
