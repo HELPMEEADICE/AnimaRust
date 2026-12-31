@@ -1,5 +1,6 @@
 //! Immutable file-backed tensor catalog. Shapes follow PyTorch order (out, in).
 
+mod gguf;
 mod lora;
 mod quant;
 
@@ -11,12 +12,14 @@ use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 use serde_json::{Value, json};
 
+pub use gguf::GgmlBlock;
 pub use lora::{Layer, Lora, load_lora, parse_tags};
 pub use quant::Int8;
 
 #[derive(Debug)]
 struct Tensor {
     dtype: Dtype,
+    block: Option<GgmlBlock>,
     shape: Vec<usize>,
     bytes: Range<usize>,
 }
@@ -57,6 +60,11 @@ impl Weights {
         // and callers must keep the on-disk model immutable during use. No pointer
         // casts to aligned floats are made, including for packed/unaligned tensors.
         let data = unsafe { Mmap::map(&file)? };
+        if data.starts_with(b"GGUF") {
+            let tensors = gguf::parse(&data)
+                .with_context(|| format!("invalid GGUF file {}", path.display()))?;
+            return Ok(Self { data, tensors });
+        }
         let (header, meta) = SafeTensors::read_metadata(&data)
             .with_context(|| format!("invalid SafeTensors file {}", path.display()))?;
         let start = 8 + header;
@@ -65,6 +73,7 @@ impl Weights {
             let (a, b) = info.data_offsets;
             let tensor = Tensor {
                 dtype: info.dtype,
+                block: None,
                 shape: info.shape.clone(),
                 bytes: start + a..start + b,
             };
@@ -95,6 +104,11 @@ impl Weights {
         Ok(&self.data[self.tensor(name)?.bytes.clone()])
     }
 
+    /// Returns a packed GGML quantization layout, or None for plain weights.
+    pub fn ggml(&self, name: &str) -> Option<GgmlBlock> {
+        self.tensors.get(name)?.block
+    }
+
     /// Gather only the requested embedding rows, preserving order and duplicates.
     pub fn rows(&self, name: &str, ids: &[u32]) -> Result<Vec<f32>> {
         let t = self.tensor(name)?;
@@ -110,7 +124,11 @@ impl Weights {
                 .checked_mul(cols)
                 .context("embedding length overflow")?,
         )?;
+        let row_block = t
+            .block
+            .filter(|block| cols.is_multiple_of(block.elements()));
         let all = match t.dtype {
+            _ if row_block.is_some() => None,
             Dtype::F32 | Dtype::F16 | Dtype::BF16 => None,
             _ => Some(self.f32(name)?),
         };
@@ -121,6 +139,10 @@ impl Weights {
                 "{name}: token index {i} exceeds vocabulary size {rows}"
             );
             let buf = &values[i * stride..(i + 1) * stride];
+            if let Some(block) = row_block {
+                out.extend(block.decode(buf));
+                continue;
+            }
             match t.dtype {
                 Dtype::F32 => out.extend(
                     buf.as_chunks::<4>()
@@ -151,6 +173,9 @@ impl Weights {
 
     pub fn f32(&self, name: &str) -> Result<Vec<f32>> {
         let buf = self.raw(name)?;
+        if let Some(block) = self.ggml(name) {
+            return Ok(block.decode(buf));
+        }
         Ok(match self.tensor(name)?.dtype {
             Dtype::BF16 => buf
                 .as_chunks::<2>()
@@ -231,7 +256,11 @@ impl Weights {
         let mut dtypes = BTreeMap::<String, usize>::new();
         let mut params = 0usize;
         for (name, t) in &self.tensors {
-            *dtypes.entry(t.dtype.to_string()).or_default() += 1;
+            let name_dtype = match t.block {
+                None => t.dtype.to_string(),
+                Some(b) => b.name().to_owned(),
+            };
+            *dtypes.entry(name_dtype).or_default() += 1;
             if !name.ends_with(".comfy_quant") && !name.ends_with("_scale") {
                 params += t.shape.iter().product::<usize>();
             }
@@ -277,7 +306,12 @@ impl Weights {
         {
             components.push(json!({"type":"adapter"}));
         }
-        json!({"format":"SafeTensors","file_bytes":self.data.len(),"tensors":self.tensors.len(),
+        let format = if self.data.starts_with(b"GGUF") {
+            "GGUF"
+        } else {
+            "SafeTensors"
+        };
+        json!({"format":format,"file_bytes":self.data.len(),"tensors":self.tensors.len(),
             "elements":params,"dtypes":dtypes,"components":components})
     }
 }

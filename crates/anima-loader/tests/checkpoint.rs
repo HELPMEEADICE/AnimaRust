@@ -5,6 +5,39 @@ use anyhow::Result;
 use tempfile::NamedTempFile;
 
 #[test]
+#[ignore = "requires ANIMA_GGUF pointing to Abiray/anima-base-v1.0-Q4_K_S.gguf"]
+fn gguf_model() -> Result<()> {
+    let w = Weights::open(&PathBuf::from(std::env::var("ANIMA_GGUF")?))?;
+    println!("{}", w.inspect());
+    assert_eq!(w.names().count(), 685);
+    assert_eq!(w.blocks("blocks."), 28);
+    // Independent full-tensor sums from gguf-py 0.19.0 at float64.
+    for (key, expected) in [
+        (
+            "blocks.0.adaln_modulation_cross_attn.1.weight",
+            -341.8543573021889,
+        ),
+        (
+            "blocks.0.adaln_modulation_mlp.2.weight",
+            -33.710179686546326,
+        ),
+        ("blocks.0.cross_attn.k_norm.weight", 6.3471291065216064),
+        ("final_layer.adaln_modulation.1.weight", 191.9580843448639),
+    ] {
+        let vals = w.f32(key)?;
+        let sum: f64 = vals.iter().map(|&v| v as f64).sum();
+        assert!(
+            (expected - sum).abs() < 1e-6,
+            "{key}: reference {expected}, got {sum}"
+        );
+        if let Some(&cols) = w.shape(key).and_then(|s| s.get(1)) {
+            assert_eq!(w.rows(key, &[1])?, vals[cols..2 * cols]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires ANIMA_MODELS and ANIMA_LORA for a 28-block adapter"]
 fn native_lora() -> Result<()> {
     let root = PathBuf::from(std::env::var("ANIMA_MODELS")?);
