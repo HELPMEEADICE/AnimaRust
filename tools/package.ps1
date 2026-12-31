@@ -24,7 +24,7 @@ $path=Join-Path $Output "$label-$([guid]::NewGuid().ToString('N').Substring(0,8)
 [void](New-Item -ItemType Directory $path)
 $exe=Join-Path $graph.target_directory 'release/anima-cli.exe'
 Copy-Item -LiteralPath $exe -Destination $path
-Copy-Item -LiteralPath 'README.md','THIRD_PARTY.md','CHANGELOG.md','ROADMAP.md' -Destination $path
+Copy-Item -LiteralPath 'LICENSE','README.md','THIRD_PARTY.md','CHANGELOG.md','ROADMAP.md' -Destination $path
 Copy-Item -LiteralPath 'docs','licenses' -Destination $path -Recurse
 $components=foreach($pkg in $graph.packages){
     if(!$pkg.source){continue}

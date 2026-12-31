@@ -1,5 +1,7 @@
 # AnimaRust
 
+本项目原创代码采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（AGPL-3.0-only）。第三方组件沿用[各自的许可](THIRD_PARTY.md)。
+
 Anima 系列的 Rust 原生文生图引擎。当前为 **0.1.0-dev**，提供命令行和可嵌入的 Rust 库。两种 GPU 后端共用词元化、条件编码、DiT、采样和解码代码。推理无需 Python、WebUI、模型转换或浏览器。
 
 标准版、2.9B、2.9B INT8 ConvRot 在 RTX 4080 SUPER 的 CUDA、Vulkan 上均已跑通。固定 Euler 样例包含各自开启与关闭 LoRA 的 12 组逐层对照。另有 FP8 E4M3FN、独立 GGUF、三合一 Turbo GGUF 加 LoRA 的双端逐层对照。完整范围见 [兼容矩阵](docs/compatibility.md)。新一轮[逐层复验](docs/regression.md)覆盖 22 组模型与适配器组合。两种 GPU 都已通过起初失败的 Euler A / Simple 与 DPM++ 2M / Normal 用例。Vulkan 使用 `--vulkan-precise` 复现相关测试，范围和残余偏差见[采样器复验](docs/solver-matrix.md)。

@@ -1,5 +1,7 @@
 # AnimaRust 开发接续记录
 
+已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+
 ## 第二轮追加验收与最终交付
 
 当前交付目录为 `artifacts/round2/verified/packages`，之前的 `artifacts/round2/packages` 保留作开发快照。更新记录前 HEAD 为 `27a134b`，引擎最后改动为 `ca41580`。本次 0.1.0-dev 归档的 HEAD 见 Git bundle 或源码 ZIP 的 comment。下文旧版本号、路径、校验值和样本数保留作历史记录。

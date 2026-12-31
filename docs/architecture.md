@@ -1,5 +1,7 @@
 # AnimaRust 架构
 
+所有 crate 从工作区继承 [AGPL-3.0-only](../LICENSE)。内置词表的许可见[第三方组件](../THIRD_PARTY.md)。
+
 ## 从权重到 PNG
 
 CLI 持有一个 `Engine<B: Backend>`。应用也可以直接使用 `anima-model`。设备、映射文件、LoRA 和条件缓存与引擎同寿命。设备句柄限定在创建它们的线程，GUI 可以用独立工作线程持有引擎，跨线程发送请求、进度及取消标志。回调在第 0 步和每个完整采样步后触发，返回 false 会终止后续执行。批量 CLI 顺序复用引擎并递增 seed。
