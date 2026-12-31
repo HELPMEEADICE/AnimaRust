@@ -14,19 +14,22 @@ __device__ __forceinline__ void tensor(float *o, unsigned a0,unsigned a1,unsigne
  : "+f"(o[0]),"+f"(o[1]),"+f"(o[2]),"+f"(o[3])
  : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
 }
-__device__ __forceinline__ void full(float *o,float a0,float a1,float a2,float a3,float b0,float b1){
- Split p(a0),q(a1),r(a2),s(a3),t(b0),u(b1);
- tensor(o,p.lo,q.lo,r.lo,s.lo,t.hi,u.hi);
- tensor(o,p.hi,q.hi,r.hi,s.hi,t.lo,u.lo);
- tensor(o,p.hi,q.hi,r.hi,s.hi,t.hi,u.hi);
-}
 __device__ __forceinline__ void collect(float *dst,float *temp){
  #pragma unroll
  for(int i=0;i<4;i++){dst[i]=__fadd_rn(dst[i],temp[i]);temp[i]=0.f;}
 }
-// One warp streams D-key tiles for 16 queries. Rows contain packed heads.
-template<int D> __device__ __forceinline__ void sdpa(const float *q,const float *k,const float *v,float *o,int M,int N,int heads){
- __shared__ float tiles[4][16][D+4];
+
+__device__ __forceinline__ void products(float *z,Split a,Split b,Split c,Split d,Split p,Split q){
+ tensor(z,a.lo,b.lo,c.lo,d.lo,p.hi,q.hi);
+ tensor(z,a.hi,b.hi,c.hi,d.hi,p.lo,q.lo);
+ tensor(z,a.hi,b.hi,c.hi,d.hi,p.hi,q.hi);
+}
+// One warp owns 16 queries. T is the number of keys in a tile. G groups
+// adjacent score fragments so they reuse the same split queries. P groups
+// adjacent output fragments so they reuse the same split probabilities.
+// The k loop must preserve the original collect points at 8, 40, 72, ...
+template<int D,int T,int G,int P> __device__ __forceinline__ void sdpa(const float *q,const float *k,const float *v,float *o,int M,int N,int heads,float (*tiles)[16][D+4]){
+ static_assert(T%32==0 && T%(8*G)==0 && D%(8*P)==0, "Invalid SDPA tile");
  int local=threadIdx.x/32, warp=4*blockIdx.x+local;
  int x=(threadIdx.x%32)>>2,y=threadIdx.x&3;
  int row=16*(warp/heads)+x,offset=(warp%heads)*D;
@@ -36,25 +39,34 @@ template<int D> __device__ __forceinline__ void sdpa(const float *q,const float 
  q+=offset;o+=offset;k+=offset;v+=offset;
  float sums[2]={0.f,0.f},maxima[2]={-__int_as_float(0x7f800000),-__int_as_float(0x7f800000)};
  float z[D/8][4]={};
- for(int start=0;start<N;start+=D){
+ // Short keys are a single padded tile. No change in reduction order.
+ const int limit=T<D?T:N;
+ for(int start=0;start<limit;start+=T){
+
   #pragma unroll 1
-  for(int j=0;j<D;j+=8){
-   float part[4]={},score[4]={};
-   int col=start+j+x;
-   #pragma unroll 1
+  for(int j=0;j<T;j+=8*G){
+   float part[G][4]={},score[G][4]={};
+   #pragma unroll 2
    for(int kk=0;kk<D;kk+=8){
     int h=kk+y;
-    full(part,row<M?q[row*stride+h]:0.f,row+8<M?q[(row+8)*stride+h]:0.f,
-       row<M?q[row*stride+h+4]:0.f,row+8<M?q[(row+8)*stride+h+4]:0.f,
-       col<N?k[col*stride+h]:0.f,col<N?k[col*stride+h+4]:0.f);
-    if((kk&31)==0)collect(score,part);
+    Split a(row<M?q[row*stride+h]:0.f),b(row+8<M?q[(row+8)*stride+h]:0.f);
+    Split c(row<M?q[row*stride+h+4]:0.f),d(row+8<M?q[(row+8)*stride+h+4]:0.f);
+    #pragma unroll
+    for(int i=0;i<G;i++){
+     int col=start+j+i*8+x,ki=col*stride+h;
+     products(part[i],a,b,c,d,Split(col<N?k[ki]:0.f),Split(col<N?k[ki+4]:0.f));
+     if((kk&31)==0)collect(score[i],part[i]);
+    }
    }
-   collect(score,part);
    #pragma unroll
-   for(int t=0;t<4;t++){
-     int c=j+2*y+t%2;
-     float a=__fmul_rn(score[t],D==64?0.125f:0.08838834764831845f);
-     w[x+8*(t/2)][c]=start+c<N?__fmul_rn(a,1.4426950408889634f):-__int_as_float(0x7f800000);
+   for(int i=0;i<G;i++){
+    collect(score[i],part[i]);
+    #pragma unroll
+    for(int t=0;t<4;t++){
+     int col=j+i*8+2*y+t%2;
+     float a=__fmul_rn(score[i][t],D==64?0.125f:0.08838834764831845f);
+     w[x+8*(t/2)][col]=start+col<N?__fmul_rn(a,1.4426950408889634f):-__int_as_float(0x7f800000);
+    }
    }
   }
   __syncwarp();
@@ -63,7 +75,7 @@ template<int D> __device__ __forceinline__ void sdpa(const float *q,const float 
    float *ww=w[x+8*r];
    float mx=maxima[r];
    #pragma unroll
-   for(int j=0;j<D;j+=8){
+   for(int j=0;j<T;j+=8){
     mx=fmaxf(mx,ww[j+2*y]);
     mx=fmaxf(mx,ww[j+2*y+1]);
    }
@@ -78,7 +90,7 @@ template<int D> __device__ __forceinline__ void sdpa(const float *q,const float 
     z[j][2*r+1]=__fmul_rn(z[j][2*r+1],scale);
    }
    #pragma unroll
-   for(int j=0;j<D;j+=32){
+   for(int j=0;j<T;j+=32){
     float p=0.f;
     #pragma unroll
     for(int m=0;m<4;m++){
@@ -93,18 +105,23 @@ template<int D> __device__ __forceinline__ void sdpa(const float *q,const float 
    }
   }
   __syncwarp();
+
   #pragma unroll
-  for(int j=0;j<D/8;j++){
-   float a[4]={};
-   #pragma unroll 1
-   for(int kk=0;kk<D;kk+=8){
-    int c=kk+y,offset=start+c;
-    full(a,w[x][c],w[x+8][c],w[x][c+4],w[x+8][c+4],
-      offset<N?v[offset*stride+j*8+x]:0.f,
-      offset+4<N?v[(offset+4)*stride+j*8+x]:0.f);
-    if((kk&31)==0)collect(z[j],a);
+  for(int j=0;j<D/8;j+=P){
+   float part[P][4]={};
+   #pragma unroll 2
+   for(int kk=0;kk<T;kk+=8){
+    int c=kk+y,pos=start+c;
+    Split f(w[x][c]),g(w[x+8][c]),r(w[x][c+4]),s(w[x+8][c+4]);
+    #pragma unroll
+    for(int i=0;i<P;i++){
+     int vi=pos*stride+(j+i)*8+x;
+     products(part[i],f,g,r,s,Split(pos<N?v[vi]:0.f),Split(pos+4<N?v[vi+4*stride]:0.f));
+     if((kk&31)==0)collect(z[j+i],part[i]);
+    }
    }
-   collect(z[j],a);
+   #pragma unroll
+   for(int i=0;i<P;i++)collect(z[j+i],part[i]);
   }
   __syncwarp();
  }
@@ -118,7 +135,16 @@ template<int D> __device__ __forceinline__ void sdpa(const float *q,const float 
   }
  }
 }
-extern "C" __global__ void sdpa64(const float*q,const float*k,const float*v,float*o,int M,int N,int heads){sdpa<64>(q,k,v,o,M,N,heads);}
-extern "C" __global__ void sdpa128(const float*q,const float*k,const float*v,float*o,int M,int N,int heads){sdpa<128>(q,k,v,o,M,N,heads);}
-#endif
 
+// Four key fragments reuse the same query. A tile shorter than the head
+// dimension is only used when it covers the entire key sequence.
+extern "C" __global__ void sdpa64(const float*q,const float*k,const float*v,float*o,int M,int N,int heads){
+ __shared__ float tiles[4][16][68];
+ sdpa<64,64,4,4>(q,k,v,o,M,N,heads,tiles);
+}
+extern "C" __global__ void sdpa128(const float*q,const float*k,const float*v,float*o,int M,int N,int heads){
+ __shared__ float tiles[4][16][132];
+ if(N<=32)sdpa<128,32,4,4>(q,k,v,o,M,N,heads,tiles);
+ else sdpa<128,128,4,8>(q,k,v,o,M,N,heads,tiles);
+}
+#endif
