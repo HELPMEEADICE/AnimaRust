@@ -154,6 +154,9 @@ impl<B: Backend> Engine<B> {
     pub fn memory(&self) -> (u64, u64) {
         self.net.gpu.memory()
     }
+    pub fn trim(&self) -> Result<()> {
+        self.net.gpu.trim()
+    }
     /// Replaces all active adapters atomically. Empty input unloads them.
     pub fn set_loras(&mut self, adapters: &[(PathBuf, f32)]) -> Result<Vec<AdapterReport>> {
         self.configure_loras(adapters, false)

@@ -23,6 +23,7 @@ fn exercise<B: Backend>(gpu: B) -> Result<()> {
     let draw = |e: &mut Engine<B>| e.generate(&req, |_, _| true).map(|im| im.rgb);
     assert!(e.generate(&req, |_, _| false).is_err());
     let initial = draw(&mut e)?;
+    e.trim()?;
     let live = e.memory().0;
     e.set_loras(&[(a.clone(), 0.)])?;
     assert_eq!(
@@ -45,6 +46,7 @@ fn exercise<B: Backend>(gpu: B) -> Result<()> {
         assert!(e.set_loras(&[(base.clone(), 1.)]).is_err());
         e.set_loras(&[])?;
         assert!(draw(&mut e)? == initial, "unloaded output drifted");
+        e.trim()?;
         assert_eq!(e.memory().0, live, "tracked GPU allocations leaked");
     }
     let start = std::time::Instant::now();
@@ -67,6 +69,7 @@ fn exercise<B: Backend>(gpu: B) -> Result<()> {
     println!("runtime vs merged MAE={mae}");
     e.set_loras(&[])?;
     assert!(draw(&mut e)? == initial);
+    e.trim()?;
     assert_eq!(e.memory().0, live);
     Ok(())
 }
