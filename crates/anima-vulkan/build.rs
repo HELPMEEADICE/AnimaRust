@@ -20,13 +20,18 @@ fn main() {
     let weights_path = source_dir.join("weights.glsl");
     println!("cargo:rerun-if-changed={}", weights_path.display());
     let weights = fs::read_to_string(weights_path).unwrap();
+    let math_path = source_dir.join("math.glsl");
+    println!("cargo:rerun-if-changed={}", math_path.display());
+    let math = fs::read_to_string(math_path).unwrap();
     for name in [
         "point",
+        "text_rope",
         "norm",
         "norm_vector",
         "gemm",
         "cooperative",
         "attention",
+        "causal_short",
         "attention_tile",
         "attn64",
         "attn128",
@@ -44,6 +49,7 @@ fn main() {
             fs::read_to_string(&path)
                 .unwrap()
                 .replace("HEAD_DIM", dim.unwrap_or(""))
+                .replace(r#"#include "math.glsl""#, &math)
                 .replace(r#"#include "weights.glsl""#, &weights),
         );
         let input = ShaderInput::new(&source, ShaderStage::Compute, &options, None, None).unwrap();

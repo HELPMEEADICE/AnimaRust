@@ -41,6 +41,41 @@ fn gemm(gpu: &Vulkan, m: usize, n: usize, k: usize) -> Result<()> {
         m * n,
     )?;
     check(&gpu.read(&out, m * n)?, &expected, 2e-4);
+    assert!(
+        gpu.read(&out, m * n + 1).is_err(),
+        "padding must stay private"
+    );
+    Ok(())
+}
+
+// Validate the order of summation, including Tensor Core accumulation.
+// A sequential CPU dot has a different rounding sequence on long rows.
+fn split_gemm(gpu: &Vulkan) -> Result<()> {
+    let (m, n, k) = (29, 1024, 2048);
+    let x = sequence(m * k);
+    let w = sequence(n * k);
+    let eval = |start: usize, width: usize| -> Result<Vec<f32>> {
+        let columns = |v: &[f32]| {
+            v.chunks_exact(k)
+                .flat_map(|row| row[start..start + width].iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let a = gpu.upload(&columns(&x))?;
+        let b = gpu.weight(
+            &columns(&w)
+                .into_iter()
+                .map(f16::from_f32)
+                .collect::<Vec<_>>(),
+        )?;
+        let out = gpu.run(Op::Gemm { m, n, k: width }, &[&a, &b], m * n)?;
+        gpu.read(&out, m * n)
+    };
+    let first = eval(0, k / 2)?;
+    let second = eval(k / 2, k / 2)?;
+    let full = eval(0, k)?;
+    for ((a, b), actual) in first.into_iter().zip(second).zip(full) {
+        assert_eq!(a + b, actual);
+    }
     Ok(())
 }
 
@@ -403,7 +438,27 @@ fn full_compute() -> Result<()> {
         gemm(&gpu, 67, 71, 63)?;
         gemm(&gpu, 80, 96, 128)?;
         gemm(&gpu, 128, 128, 128)?;
+        gemm(&gpu, 7, 128, 64)?;
+        if gpu.cooperative_matrix() {
+            split_gemm(&gpu)?;
+        }
+        gemm(&gpu, 65, 64, 64)?;
         gemm(&gpu, 1, 256, 1024)?;
+        for (seq, dim, theta) in [(29, 128, 1e6_f32), (31, 64, 1e4_f32)] {
+            let table = gpu.text_rope(seq, dim, theta)?;
+            let mut expected = vec![0.; seq * dim];
+            for (pos, row) in expected.chunks_exact_mut(dim).enumerate() {
+                for i in 0..dim / 2 {
+                    let phase = pos as f64 / f64::from(theta).powf((2 * i) as f64 / dim as f64);
+                    row[i] = phase.cos() as f32;
+                    row[i + dim / 2] = phase.sin() as f32;
+                }
+            }
+            check(&gpu.read(&table, seq * dim)?, &expected, 4e-6);
+        }
+        for n in [16, 17, 29, 32, 33] {
+            attention(&gpu, 128, true, n, n)?;
+        }
         for d in [7, 64, 128, 384] {
             eprintln!("Testing attention {d}");
             attention(&gpu, d, true, 7, 7)?;

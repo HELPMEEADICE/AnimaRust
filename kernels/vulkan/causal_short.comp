@@ -1,0 +1,47 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Qwen's causal short-prompt attention follows the math SDPA order.
+// One lane per key and symmetric Q/K scaling. For 2..16 keys the
+// reference bmm has 16 strided partials for QK and four intervals for PV.
+layout(local_size_x=128) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer Q { float query[]; };
+layout(binding=2,std430) readonly buffer K { float key[]; };
+layout(binding=3,std430) readonly buffer V { float value[]; };
+layout(push_constant) uniform Params { uint rows, keys, heads, kv; };
+#include "math.glsl"
+void main() {
+    uint row=(gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x)*4+gl_SubgroupID;
+    if(row>=rows) return;
+    uint lane=gl_SubgroupInvocationID, base=row*128, stride=kv*128;
+    uint offset=(row%heads/(heads/kv))*128, n=row/heads+1;
+    float scale=sqrt(inversesqrt(128.0));
+    float score=-3.402823e38;
+    if(lane<n) {
+        score=0.0;
+        uint parts=keys<=16?16:1;
+        for(uint t=0;t<parts;++t) {
+            float partial=0.0;
+            for(uint i=t;i<128;i+=parts) {
+                partial=fma(query[base+i]*scale,key[lane*stride+offset+i]*scale,partial);
+            }
+            score+=partial;
+        }
+    }
+    float top=score;
+    for(uint step=16;step>0;step>>=1) top=max(top,subgroupShuffleXor(top,step));
+    float prob=accurate_exp(score-top), total=prob;
+    for(uint step=16;step>0;step>>=1) total+=subgroupShuffleXor(total,step);
+    prob=accurate_div(prob,total);
+    vec4 acc=vec4(0.0);
+    uint interval=keys<=16?(keys+3)/4:keys;
+    for(uint start=0;start<n;start+=interval) {
+        vec4 partial=vec4(0.0);
+        for(uint i=start;i<min(start+interval,n);++i) {
+            float p=subgroupShuffle(prob,i);
+            for(uint j=0;j<4;++j) partial[j]=fma(p,value[i*stride+offset+lane+j*32],partial[j]);
+        }
+        acc+=partial;
+    }
+    for(uint j=0;j<4;++j) dst[base+lane+j*32]=acc[j];
+}

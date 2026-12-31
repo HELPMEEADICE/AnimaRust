@@ -15,6 +15,56 @@ impl Backend for Vulkan {
         self.stage(bytemuck::cast_slice(data), data.len(), Kind::Float)
     }
 
+    fn text_rope(&self, length: usize, dim: usize, theta: f32) -> Result<Buf> {
+        let count = anima_tensor::rotary_size(length, dim, theta)?;
+        let table = self.pool.get(&self.device, count, Kind::Float)?;
+        if self.device.shuffle && theta <= 1e8 && length <= 65536 {
+            // A split scalar log keeps the fractional bits when the exponent
+            // is reduced on device. Tensor data never leaves the GPU.
+            let log = f64::from(theta).log2();
+            let hi = log as f32;
+            let lo = (log - f64::from(hi)) as f32;
+            // The adapter constructs its tiny inverse-frequency table on
+            // the host. Qwen computes frequencies on the device instead.
+            let adapter = dim == 64 && theta == 10000.;
+            let frequencies;
+            let mut buffers = vec![&table.0.data];
+            if adapter {
+                let inv: Vec<_> = (0..dim / 2)
+                    .map(|i| 1.0 / f64::from(theta).powf((2 * i) as f64 / dim as f64) as f32)
+                    .collect();
+                frequencies = self.upload(&inv)?;
+                buffers.push(&frequencies.0.data);
+            }
+            self.queue.borrow_mut().dispatch(
+                "text_rope",
+                include_bytes!(concat!(env!("OUT_DIR"), "/text_rope.spv")),
+                &buffers,
+                &[
+                    count as u32,
+                    dim as u32,
+                    hi.to_bits(),
+                    lo.to_bits(),
+                    u32::from(adapter),
+                    0,
+                    0,
+                    0,
+                ],
+                grid((count / 2).div_ceil(128)),
+            )?;
+            return Ok(table);
+        }
+        drop(table);
+        let mut data = vec![0.; count];
+        for (pos, row) in data.chunks_exact_mut(dim).enumerate() {
+            for i in 0..dim / 2 {
+                let phase = pos as f32 * (1. / theta.powf((2 * i) as f32 / dim as f32));
+                (row[i + dim / 2], row[i]) = phase.sin_cos();
+            }
+        }
+        self.upload(&data)
+    }
+
     fn weight(&self, data: &[f16]) -> Result<Buf> {
         self.stage(bytemuck::cast_slice(data), data.len(), Kind::Half)
     }
@@ -72,7 +122,28 @@ impl Backend for Vulkan {
             inputs.push((buf.0.len, buf.0.kind == Kind::Half));
         }
         op.validate(&inputs, len)?;
-        let out = self.pool.get(&self.device, len, Kind::Float)?;
+        // Short prompts often have an incomplete M tile. Reserve physical
+        // rows for unconditional cooperative stores, with bounded overhead.
+        let matrix_capacity = match op {
+            Gemm { m, n, k }
+                if self.cooperative_matrix()
+                    && m > 1
+                    && n.is_multiple_of(64)
+                    && k.is_multiple_of(32)
+                    && (m.is_multiple_of(64) || n <= 8192) =>
+            {
+                m.next_multiple_of(64).checked_mul(n).filter(|&capacity| {
+                    capacity <= self.device.limits.max_storage_buffer_range as usize / 4
+                })
+            }
+            _ => None,
+        };
+        let out = self.pool.get_padded(
+            &self.device,
+            len,
+            Kind::Float,
+            matrix_capacity.unwrap_or(len),
+        )?;
         let mut buffers = vec![&out.0.data];
         buffers.extend(args.iter().map(|b| &b.0.data));
         macro_rules! launch {
@@ -112,11 +183,31 @@ impl Backend for Vulkan {
                 };
                 let params = [m as u32, n as u32, k as u32, format_id, 0, 0, 0, 0];
                 let tiles = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, 1];
-                if self.cooperative_matrix()
-                    && format_id == 0
-                    && (m | n).is_multiple_of(64)
-                    && k.is_multiple_of(32)
+                if matrix_capacity.is_some()
+                    && (17..=32).contains(&m)
+                    && n == 1024
+                    && matches!(k, 2048 | 3072)
                 {
+                    // Short Qwen output/down projections: two contiguous
+                    // partial products, then a single FP32 reduction.
+                    let stride = 64 * n;
+                    let partial = self.pool.get(&self.device, 2 * stride, Kind::Float)?;
+                    let mut queue = self.queue.borrow_mut();
+                    queue.dispatch(
+                        "cooperative",
+                        include_bytes!(concat!(env!("OUT_DIR"), "/cooperative.spv")),
+                        &[&partial.0.data, &args[0].0.data, &args[1].0.data],
+                        &params,
+                        [tiles[0], tiles[1], 2],
+                    )?;
+                    queue.dispatch(
+                        "point",
+                        include_bytes!(concat!(env!("OUT_DIR"), "/point.spv")),
+                        &[&out.0.data, &partial.0.data],
+                        &[len as u32, 8, stride as u32, 0, 0, 0, 0, 0],
+                        grid(len.div_ceil(256)),
+                    )?;
+                } else if matrix_capacity.is_some() {
                     launch!("cooperative", params, tiles);
                 } else {
                     launch!("gemm", params, tiles);
@@ -132,7 +223,7 @@ impl Backend for Vulkan {
                 let params = [rows as u32, width as u32, ada, eps.to_bits(), 0, 0, 0, 0];
                 // Welford merges require equal-sized partials for AdaLN.
                 // RMSNorm is just a sum of squares, so vector tails may be empty.
-                if self.device.vector_norm && width.is_multiple_of(if ada == 0 { 4 } else { 512 }) {
+                if self.device.shuffle && width.is_multiple_of(if ada == 0 { 4 } else { 512 }) {
                     let groups = if width <= 128 { rows.div_ceil(4) } else { rows };
                     launch!("norm_vector", params, grid(groups));
                 } else {
@@ -164,6 +255,9 @@ impl Backend for Vulkan {
                 ];
                 let subgroups = grid(rows.div_ceil(4));
                 match (self.device.subgroup32, dim) {
+                    (true, 128) if self.device.shuffle && causal && k <= 32 && q == k => {
+                        launch!("causal_short", params, subgroups)
+                    }
                     (true, 128)
                         if !causal
                             && self.device.cooperative
@@ -181,13 +275,14 @@ impl Backend for Vulkan {
                 }
             }
             _ => {
+                let precise = usize::from(self.device.shuffle);
                 let (id, a, b, c, d, e, alpha) = match op {
                     Add { width, alpha } => (0, width, 0, 0, 0, 0, alpha),
                     Gate { width } => (1, width, 0, 0, 0, 0, 0.),
-                    Silu => (2, 0, 0, 0, 0, 0, 0.),
-                    Swiglu => (3, 0, 0, 0, 0, 0, 0.),
+                    Silu => (2, 0, 0, precise, 0, 0, 0.),
+                    Swiglu => (3, 0, 0, precise, 0, 0, 0.),
                     Gelu => (4, 0, 0, 0, 0, 0, 0.),
-                    Rope { heads, dim } => (5, heads, dim, 0, 0, 0, 0.),
+                    Rope { heads, dim } => (5, heads, dim, precise, 0, 0, 0.),
                     Im2Col {
                         h,
                         w,

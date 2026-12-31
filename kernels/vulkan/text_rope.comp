@@ -1,0 +1,49 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer Frequencies { float table[]; };
+layout(push_constant) uniform Params { uint len, dim; float hi, lo; uint host_freq; };
+#include "math.glsl"
+
+// theta^power = 2^n * 2^r with |r| <= 1/2. Work with a small residual
+// to avoid losing the low bits in power * log2(theta).
+float frequency(float power) {
+    precise float x=hi*power;
+    float n=roundEven(x);
+    float r=(x-n)+fma(lo,power,fma(hi,power,-x));
+    float p=fma(0.00015239252,r,0.0013391353);
+    p=fma(p,r,0.009618839);
+    p=fma(p,r,0.05550359);
+    p=fma(p,r,0.24022645);
+    p=fma(p,r,0.6931472);
+    return accurate_div(1.0,fma(p,r,1.0)*uintBitsToFloat((uint(n)+127)<<23));
+}
+
+// Use one quadrant reduction for both functions. Splitting pi/2 prevents
+// cancellation near quadrant boundaries at long text positions.
+vec2 rotation(float x) {
+    float n=roundEven(x*0.6366197723675813);
+    float t=fma(n,-1.5707963,x);
+    t=fma(n,-7.5497894e-8,t);
+    t=fma(n,-5.390303e-15,t);
+    float t2=t*t;
+    float s=fma(-0.00019574659,t2,0.008332703);
+    s=fma(s,t2,-0.16666663);
+    s=fma(s,t2*t,t);
+    float c=fma(2.427958e-5,t2,-0.001388786);
+    c=fma(c,t2,0.041666728);
+    c=fma(c,t2,-0.49999997);
+    c=fma(c,t2,1.0);
+    vec2 v=(uint(n)&1)==0?vec2(c,s):vec2(-s,c);
+    return (uint(n)&2)==0?v:-v;
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*128;
+    if(i>=len/2) return;
+    uint h=dim/2, row=i/h, j=i%h;
+    float f=host_freq!=0 ? table[j] : frequency(float(j)/float(h));
+    vec2 v=rotation(float(row)*f);
+    dst[row*dim+j]=v.x;
+    dst[row*dim+h+j]=v.y;
+}

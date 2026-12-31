@@ -120,7 +120,7 @@ pub(crate) struct Device {
     pub subgroup32: bool,
     pub wide_subgroup32: bool,
     pub cooperative: bool,
-    pub vector_norm: bool,
+    pub shuffle: bool,
     physical: vk::PhysicalDevice,
     memory_budget: bool,
     alloc: RefCell<Option<Allocator>>,
@@ -217,7 +217,7 @@ impl Device {
             // with the unrolled arithmetic shader. Use workgroup sums there.
             wide_subgroup32: subgroup32 && props.vendor_id != 0x8086,
             cooperative,
-            vector_norm: cooperative
+            shuffle: cooperative
                 && subgroup
                     .supported_operations
                     .contains(vk::SubgroupFeatureFlags::SHUFFLE),
@@ -379,11 +379,24 @@ impl Pool {
     }
 
     pub fn get(self: &Rc<Self>, dev: &Rc<Device>, len: usize, kind: Kind) -> Result<Buf> {
+        self.get_padded(dev, len, kind, len)
+    }
+
+    /// A padded GEMM store can write capacity elements. Consumers and readback
+    /// only see the logical length, and the pool always accounts for all bytes.
+    pub fn get_padded(
+        self: &Rc<Self>,
+        dev: &Rc<Device>,
+        len: usize,
+        kind: Kind,
+        capacity: usize,
+    ) -> Result<Buf> {
+        ensure!(capacity >= len && len > 0, "invalid logical Vulkan length");
         let width = match kind {
             Kind::Float => 4,
             Kind::Half => 2,
         };
-        let size = (len as u64)
+        let size = (capacity as u64)
             .checked_mul(width)
             .context("buffer size overflow")?;
         ensure!(

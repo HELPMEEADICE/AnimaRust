@@ -9,8 +9,8 @@
 layout(local_size_x=128) in;
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
 layout(binding=1,std430) readonly buffer X { vec4 x[]; };
-// The host dispatches complete 64x64 FP16 tiles only. Keep quantization
-// branches and non-uniform edge stores out of cooperative matrix code.
+// The host reserves complete 64x64 FP16 tiles, including any padding.
+// Keep quantization and conditional edge stores out of matrix code.
 layout(binding=2,std430) readonly buffer W { uvec4 weights[]; };
 layout(push_constant) uniform Params { uint m, n, k; };
 // Each uvec4 carries eight FP16 lanes. coopMatLoad offsets and strides
@@ -25,11 +25,14 @@ void main() {
     uint r0=gl_WorkGroupID.y*64, c0=gl_WorkGroupID.x*64;
     uint subr=(gl_SubgroupID/2)*32, subc=(gl_SubgroupID%2)*32;
     C c00=C(0.0), c01=C(0.0), c10=C(0.0), c11=C(0.0);
-    for(uint t=0;t<k;t+=32) {
+    uint kslice=k/gl_NumWorkGroups.z;
+    uint first=kslice*gl_WorkGroupID.z;
+    for(uint t=first;t<first+kslice;t+=32) {
         for(uint i=gl_LocalInvocationIndex;i<64*4;i+=128) {
             uint j=i/4, chunk=i%4, index=j*5+chunk;
             uint col=t+chunk*8;
-            uint a=((r0+j)*k+col)/4;
+            // Replicate the last valid row into unused output padding.
+            uint a=(min(r0+j,m-1)*k+col)/4;
             vec4 lo=x[a], hi=x[a+1];
             lhs[index]=uvec4(packHalf2x16(lo.xy),packHalf2x16(lo.zw),
                              packHalf2x16(hi.xy),packHalf2x16(hi.zw));
@@ -50,7 +53,7 @@ void main() {
         }
         barrier();
     }
-    uint r=r0+subr,c=c0+subc;
+    uint r=r0+subr+gl_WorkGroupID.z*gl_NumWorkGroups.y*64,c=c0+subc;
     coopMatStore(c00,dst,r*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
     coopMatStore(c01,dst,r*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
     coopMatStore(c10,dst,(r+16)*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
