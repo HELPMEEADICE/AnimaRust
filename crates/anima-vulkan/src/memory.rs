@@ -1,0 +1,277 @@
+//! Buffer lifetime rules. No queue, allocation, or ash handle crosses threads.
+//! A lease may return to the pool while the buffer is still recorded. All uses
+//! run on one ordered queue, and a recording owns the storage until its fence.
+//! Staging buffers never enter the reusable device pool.
+
+use anyhow::{Context as _, Result, ensure};
+use ash::{Entry, vk};
+use gpu_allocator::{
+    MemoryLocation,
+    vulkan::{Allocation, AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc},
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
+
+struct Instance {
+    vk: ash::Instance,
+    _entry: Entry,
+}
+
+impl Instance {
+    fn new() -> Result<Self> {
+        let info = vk::ApplicationInfo::default()
+            .application_name(c"AnimaRust")
+            .api_version(vk::API_VERSION_1_1);
+        // SAFETY: the loader remains live through instance and device destruction.
+        unsafe {
+            let entry = Entry::load().context("loading Vulkan 1.1 driver")?;
+            let vk = entry.create_instance(
+                &vk::InstanceCreateInfo::default().application_info(&info),
+                None,
+            )?;
+            Ok(Self { vk, _entry: entry })
+        }
+    }
+
+    fn gpus(&self) -> Result<Vec<(vk::PhysicalDevice, vk::PhysicalDeviceProperties, u32)>> {
+        let mut result = Vec::new();
+        // SAFETY: queries only use handles enumerated by this live instance.
+        unsafe {
+            for gpu in self.vk.enumerate_physical_devices()? {
+                let props = self.vk.get_physical_device_properties(gpu);
+                if props.device_type == vk::PhysicalDeviceType::CPU
+                    || props.api_version < vk::API_VERSION_1_1
+                {
+                    continue;
+                }
+                if let Some(family) = self
+                    .vk
+                    .get_physical_device_queue_family_properties(gpu)
+                    .iter()
+                    .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                {
+                    result.push((gpu, props, family as u32));
+                }
+            }
+        }
+        result.sort_by_key(|(_, p, _)| p.device_type != vk::PhysicalDeviceType::DISCRETE_GPU);
+        Ok(result)
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: this is the last owner, after all child devices are gone.
+        unsafe { self.vk.destroy_instance(None) }
+    }
+}
+
+pub fn devices() -> Result<Vec<String>> {
+    Instance::new()?
+        .gpus()?
+        .into_iter()
+        .map(|(_, p, _)| Ok(p.device_name_as_c_str()?.to_string_lossy().into_owned()))
+        .collect()
+}
+
+pub(crate) struct Device {
+    pub vk: ash::Device,
+    pub family: u32,
+    pub limits: vk::PhysicalDeviceLimits,
+    alloc: RefCell<Option<Allocator>>,
+    pub current: Cell<u64>,
+    pub peak: Cell<u64>,
+    _instance: Instance,
+}
+
+impl Device {
+    pub fn open(index: usize) -> Result<Rc<Self>> {
+        let instance = Instance::new()?;
+        let (gpu, props, family) = instance
+            .gpus()?
+            .get(index)
+            .copied()
+            .with_context(|| format!("no Vulkan compute GPU at index {index}"))?;
+        ensure!(
+            props.limits.max_compute_work_group_invocations >= 256
+                && props.limits.max_compute_work_group_size[0] >= 256,
+            "Vulkan GPU needs a 256-invocation compute workgroup"
+        );
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family)
+            .queue_priorities(&[1.0])];
+        let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        // SAFETY: gpu and family belong to this instance, queue index zero exists.
+        let vk = unsafe { instance.vk.create_device(gpu, &info, None)? };
+        let dev = Self {
+            vk,
+            family,
+            limits: props.limits,
+            alloc: RefCell::new(None),
+            current: Cell::new(0),
+            peak: Cell::new(0),
+            _instance: instance,
+        };
+        let allocator = Allocator::new(&AllocatorCreateDesc {
+            instance: dev._instance.vk.clone(),
+            device: dev.vk.clone(),
+            physical_device: gpu,
+            buffer_device_address: false,
+            debug_settings: Default::default(),
+            allocation_sizes: Default::default(),
+        })?;
+        dev.alloc.replace(Some(allocator));
+        Ok(Rc::new(dev))
+    }
+
+    pub fn allocate(self: &Rc<Self>, size: u64, location: MemoryLocation) -> Result<Storage> {
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: vkBuffer and its conforming memory are on the same device.
+        // Storage owns all acquired handles even on a partial initialization failure.
+        unsafe {
+            let buffer = self.vk.create_buffer(&info, None)?;
+            let mut storage = Storage {
+                dev: self.clone(),
+                buffer,
+                alloc: None,
+                size,
+                tracked: 0,
+            };
+            let requirements = self.vk.get_buffer_memory_requirements(buffer);
+            let mut allocator = self.alloc.borrow_mut();
+            let allocation = allocator
+                .as_mut()
+                .unwrap()
+                .allocate(&AllocationCreateDesc {
+                    name: "AnimaRust",
+                    requirements,
+                    location,
+                    linear: true,
+                    allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                })
+                .with_context(|| format!("allocating {size} bytes on Vulkan ({location:?})"))?;
+            drop(allocator);
+            storage.tracked = allocation.size();
+            self.current.set(self.current.get() + storage.tracked);
+            self.peak.set(self.current.get().max(self.peak.get()));
+            let mem = allocation.memory();
+            let offset = allocation.offset();
+            storage.alloc = Some(allocation);
+            self.vk.bind_buffer_memory(buffer, mem, offset)?;
+            Ok(storage)
+        }
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        self.alloc.get_mut().take();
+        // SAFETY: queue, pipeline and buffer owners hold strong references to this device.
+        unsafe { self.vk.destroy_device(None) }
+    }
+}
+
+pub(crate) struct Storage {
+    dev: Rc<Device>,
+    pub buffer: vk::Buffer,
+    pub alloc: Option<Allocation>,
+    pub size: u64,
+    tracked: u64,
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        // SAFETY: the queue keeps a strong reference to all recorded storage
+        // until completion, and buffer destruction precedes memory reclamation.
+        unsafe { self.dev.vk.destroy_buffer(self.buffer, None) }
+        if let Some(allocation) = self.alloc.take() {
+            let _ = self
+                .dev
+                .alloc
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .free(allocation);
+            self.dev.current.set(self.dev.current.get() - self.tracked);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Kind {
+    Float,
+    Half,
+}
+
+#[derive(Clone)]
+pub struct Buf(pub(crate) Rc<Lease>);
+
+pub(crate) struct Lease {
+    pub data: Rc<Storage>,
+    pub len: usize,
+    pub kind: Kind,
+    pub pool: Rc<Pool>,
+}
+
+#[derive(Default)]
+pub(crate) struct Pool {
+    free: RefCell<HashMap<u64, Vec<Rc<Storage>>>>,
+    cached: Cell<u64>,
+}
+
+impl Pool {
+    pub fn get(self: &Rc<Self>, dev: &Rc<Device>, len: usize, kind: Kind) -> Result<Buf> {
+        let width = match kind {
+            Kind::Float => 4,
+            Kind::Half => 2,
+        };
+        let size = (len as u64)
+            .checked_mul(width)
+            .context("buffer size overflow")?;
+        ensure!(
+            size > 0 && size <= dev.limits.max_storage_buffer_range as u64,
+            "Vulkan storage buffer size {size} outside supported range 1..={}",
+            dev.limits.max_storage_buffer_range
+        );
+        let size = size.next_multiple_of(4);
+        let cached = self.free.borrow_mut().get_mut(&size).and_then(Vec::pop);
+        let data = if let Some(cached) = cached {
+            self.cached.set(self.cached.get() - size);
+            cached
+        } else {
+            Rc::new(dev.allocate(size, MemoryLocation::GpuOnly)?)
+        };
+        Ok(Buf(Rc::new(Lease {
+            data,
+            len,
+            kind,
+            pool: self.clone(),
+        })))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let size = self.data.size;
+        let retained = self.pool.cached.get() + size;
+        if retained <= 512 << 20 {
+            self.pool
+                .free
+                .borrow_mut()
+                .entry(size)
+                .or_default()
+                .push(self.data.clone());
+            self.pool.cached.set(retained);
+        }
+    }
+}

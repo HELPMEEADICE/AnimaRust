@@ -1,0 +1,101 @@
+//! Vulkan compute backend. All model operations execute as SPIR-V kernels.
+mod memory;
+mod queue;
+use anyhow::{Context, Result, ensure};
+use gpu_allocator::MemoryLocation;
+pub use memory::{Buf, devices};
+use memory::{Device, Kind, Pool};
+use queue::Queue;
+use std::{cell::RefCell, rc::Rc};
+
+/// One Vulkan device with a single ordered compute and transfer queue.
+pub struct Vulkan {
+    device: Rc<Device>,
+    pool: Rc<Pool>,
+    queue: RefCell<Queue>,
+}
+
+impl Vulkan {
+    pub fn new(index: usize) -> Result<Self> {
+        let device = Device::open(index)?;
+        let queue = RefCell::new(Queue::new(device.clone())?);
+        Ok(Self {
+            device,
+            queue,
+            pool: Rc::default(),
+        })
+    }
+
+    fn check(&self, buf: &Buf) -> Result<()> {
+        ensure!(
+            Rc::ptr_eq(&buf.0.pool, &self.pool),
+            "buffer belongs to another Vulkan context"
+        );
+        Ok(())
+    }
+
+    fn stage(&self, data: &[u8], len: usize, kind: Kind) -> Result<Buf> {
+        let buf = self.pool.get(&self.device, len, kind)?;
+        let size = buf.0.data.size;
+        let mut transfer = self.device.allocate(size, MemoryLocation::CpuToGpu)?;
+        let mapped = transfer
+            .alloc
+            .as_mut()
+            .unwrap()
+            .mapped_slice_mut()
+            .context("Vulkan upload memory is not mapped")?;
+        mapped[..data.len()].copy_from_slice(data);
+        mapped[data.len()..size as usize].fill(0);
+        self.queue
+            .borrow_mut()
+            .copy(&Rc::new(transfer), &buf.0.data, 0, size, true)?;
+        Ok(buf)
+    }
+
+    fn download(&self, buf: &Buf, len: usize) -> Result<Vec<f32>> {
+        self.check(buf)?;
+        ensure!(
+            buf.0.kind == Kind::Float && len > 0 && len <= buf.0.len,
+            "invalid Vulkan read range or type"
+        );
+        let size = len as u64 * 4;
+        let transfer = Rc::new(self.device.allocate(size, MemoryLocation::GpuToCpu)?);
+        let mut queue = self.queue.borrow_mut();
+        queue.copy(&buf.0.data, &transfer, 0, size, true)?;
+        queue.flush()?;
+        let data = transfer
+            .alloc
+            .as_ref()
+            .unwrap()
+            .mapped_slice()
+            .context("Vulkan readback memory is not mapped")?;
+        Ok(bytemuck::try_cast_slice::<_, f32>(&data[..size as usize])
+            .map_err(|_| anyhow::anyhow!("unaligned Vulkan readback memory"))?
+            .to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs Vulkan GPU"]
+    fn transfer_pool() -> Result<()> {
+        let names = devices()?;
+        ensure!(!names.is_empty());
+        for (index, name) in names.iter().enumerate() {
+            eprintln!("Vulkan {index} {name}");
+            let vk = Vulkan::new(index)?;
+            let mut last = None;
+            for i in 0..600 {
+                let a = [i as f32, -3.5, 42.0];
+                last = Some(vk.stage(bytemuck::cast_slice(&a), a.len(), Kind::Float)?);
+            }
+            let buf = last.unwrap();
+            assert_eq!(vk.download(&buf, 3)?, [599., -3.5, 42.]);
+            assert!(vk.download(&buf, 4).is_err());
+        }
+        Ok(())
+    }
+}

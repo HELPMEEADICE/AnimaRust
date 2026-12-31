@@ -1,0 +1,15 @@
+[package]
+name = "anima-vulkan"
+version = "0.1.0-dev"
+edition = "2024"
+
+[dependencies]
+anima-tensor = { path = "../anima-tensor" }
+anyhow = "1"
+ash = "0.38"
+bytemuck = "1"
+gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
+half = { version = "2", features = ["bytemuck"] }
+
+[build-dependencies]
+glslang = "0.9.1"
