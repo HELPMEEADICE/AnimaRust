@@ -15,6 +15,11 @@ import time
 
 PROMPT = "masterpiece, best quality, scenery, a small red cabin beside a lake, mountains, pine trees, blue sky, clouds, sunlight, reflection"
 NEGATIVE = "low quality, blurry, worst quality"
+SOLVERS = {
+    "euler": ("Euler", "Automatic", None),
+    "euler-a": ("Euler a", "Simple", "sample_euler_ancestral_RF"),
+    "dpmpp-2m": ("DPM++ 2M", "Normal", "sample_dpmpp_2m"),
+}
 FILES = (
     "Stable-diffusion/anima-base-v1.0.safetensors",
     "text_encoder/qwen_3_06b_base.safetensors",
@@ -34,7 +39,7 @@ FLAGS = [
 ]
 
 
-def isolate(forge, out, count, split):
+def isolate(forge, out, count, split, solver):
     if out.is_relative_to(forge.parent):
         raise ValueError("Use a separate benchmark directory outside the Forge installation")
     out.mkdir(parents=True, exist_ok=True)
@@ -78,6 +83,8 @@ def isolate(forge, out, count, split):
             str(out),
             "--count",
             str(count),
+            "--solver",
+            solver,
             "--worker",
         ]
         if split:
@@ -117,7 +124,7 @@ def guard(forge):
     sys.addaudithook(check)
 
 
-def worker(forge, out, count, split):
+def worker(forge, out, count, split, solver):
     start = time.perf_counter()
     root = Path.cwd()
     if root.parent != out or not root.name.startswith("tmp") or root.is_relative_to(forge.parent):
@@ -171,6 +178,22 @@ def worker(forge, out, count, split):
         "non_fp16": [],
     }
     times = []
+    sampler_name, scheduler, function = SOLVERS[solver]
+    grids = []
+    if function is not None:
+        # Verify the concrete k_diffusion entry point, including the RF
+        # dispatch for ancestral Euler. Forward all arguments unchanged.
+        import k_diffusion.sampling as sampling
+
+        original_sampler = getattr(sampling, function)
+
+        @wraps(original_sampler)
+        def observe_grid(model, x, sigmas, *args, **kwargs):
+            grids.append(sigmas.detach())
+            return original_sampler(model, x, sigmas, *args, **kwargs)
+
+        setattr(sampling, function, observe_grid)
+        report.update(solver=solver, sampler_function=function, scheduler=scheduler)
 
     def observe(module, args, kwargs):
         t = args[1] if len(args) > 1 else kwargs["timesteps"]
@@ -209,8 +232,21 @@ def worker(forge, out, count, split):
     def uniform(steps):
         return torch.arange(steps, -1, -1, dtype=torch.float32) / steps
 
+    def expected_grid(steps):
+        # Independent shift-1 formulas from anima-sampler/src/solver.rs.
+        # Never inject these values for Simple or Normal.
+        if scheduler == "Simple":
+            indices = [1000 - int(i * (1000.0 / steps)) for i in range(steps)]
+            levels = torch.tensor(indices, dtype=torch.float32) / 1000
+        elif scheduler == "Normal":
+            levels = torch.linspace(1.0, 0.001, steps, dtype=torch.float32)
+        else:
+            return uniform(steps)
+        return torch.cat((levels, levels.new_zeros(1)))
+
     for i in range(count + (count - 1 if split else 0)):
         times.clear()
+        grids.clear()
         stages.clear()
         if i == count:
             torch.cuda.reset_peak_memory_stats()
@@ -221,8 +257,8 @@ def worker(forge, out, count, split):
         p = processing.StableDiffusionProcessingTxt2Img(
             prompt=PROMPT,
             negative_prompt=NEGATIVE,
-            sampler_name="Euler",
-            scheduler="Automatic",
+            sampler_name=sampler_name,
+            scheduler=scheduler,
             seed=seed,
             steps=12,
             width=512,
@@ -234,7 +270,8 @@ def worker(forge, out, count, split):
             do_not_save_samples=True,
             do_not_save_grid=True,
         )
-        p.sampler_noise_scheduler_override = uniform
+        if solver == "euler":
+            p.sampler_noise_scheduler_override = uniform
         p.setup_conds = measured("text", p.setup_conds)
         p.sample = measured("denoise", p.sample)
         shared.state.begin()
@@ -248,12 +285,16 @@ def worker(forge, out, count, split):
         end = time.perf_counter()
         if i == 0:
             info = PngInfo()
-            info.add_text("parameters", result.infotexts[0] + ", Flow schedule override: Uniform")
+            suffix = ", Flow schedule override: Uniform" if solver == "euler" else ""
+            info.add_text("parameters", result.infotexts[0] + suffix)
             image.save(out / "forge.png", pnginfo=info)
         saved = time.perf_counter()
         if image.size != (512, 512) or image.convert("L").getextrema()[0] == image.convert("L").getextrema()[1]:
             raise RuntimeError("Invalid image")
         observed = [t.flatten()[0].item() for t in times]
+        expected = expected_grid(12)
+        if function is not None and (len(grids) != 1 or not torch.equal(grids[0].cpu(), expected)):
+            raise RuntimeError(f"Unexpected {function} grid: {[g.tolist() for g in grids]}")
         report["images"].append(
             {
                 "seed": seed,
@@ -261,6 +302,7 @@ def worker(forge, out, count, split):
                 "png_seconds": saved - end if i == 0 else 0,
                 "infotext": result.infotexts[0],
                 "timesteps": observed,
+                **({"sigmas": grids[0].tolist()} if function is not None else {}),
                 "cfg_batches": [t.numel() for t in times],
                 "stages_s": {k: a.elapsed_time(b) / 1000 for k, (a, b) in stages.items()},
                 "rgb_sha256": hashlib.sha256(image.convert("RGB").tobytes()).hexdigest(),
@@ -275,10 +317,10 @@ def worker(forge, out, count, split):
             or predictor.shift != 1.0
             or result.seed != seed
             or result.cfg_scale != 4.0
-            or result.sampler_name != "Euler"
+            or result.sampler_name != sampler_name
             or len(times) != 24 // batch
             or any(t.numel() != batch for t in times)
-            or not torch.equal(torch.stack(times).cpu().reshape(12, 2), uniform(12)[:-1, None].expand(-1, 2))
+            or not torch.equal(torch.stack(times).cpu().reshape(12, 2), expected[:-1, None].expand(-1, 2))
         ):
             raise RuntimeError("Unexpected Anima schedule or CFG batches")
         if i + 1 == count:
@@ -297,6 +339,8 @@ if __name__ == "__main__":
     parser.add_argument("--forge", type=Path, required=True, help="directory containing Forge Neo webui.py")
     parser.add_argument("--out", type=Path, default=Path("artifacts/forge-bench"))
     parser.add_argument("--count", type=int, default=3)
+    parser.add_argument("--solver", choices=SOLVERS, default="euler",
+                        help="euler/Uniform (default), euler-a/Simple, or dpmpp-2m/Normal")
     parser.add_argument("--split-cfg", action="store_true", help="repeat warm images with serial CFG")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -305,4 +349,6 @@ if __name__ == "__main__":
     for name in FILES:
         if not (args.forge / "models" / name).is_file():
             parser.error(f"missing model {name}")
-    (worker if args.worker else isolate)(args.forge.resolve(), args.out.resolve(), args.count, args.split_cfg)
+    (worker if args.worker else isolate)(
+        args.forge.resolve(), args.out.resolve(), args.count, args.split_cfg, args.solver
+    )
