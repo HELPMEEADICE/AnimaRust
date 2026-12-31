@@ -51,6 +51,9 @@ type Counter = Rc<Cell<(u64, u64)>>;
 pub struct Allocation {
     data: Data,
     counter: Counter,
+    // A normalized activation may feed Q, K, V and several LoRAs. It owns
+    // the optional half copy, so no address-based cache can survive reuse.
+    projection: Option<std::cell::OnceCell<Rc<Allocation>>>,
 }
 impl Allocation {
     fn float(&self) -> Result<&CudaSlice<f32>> {
@@ -75,6 +78,7 @@ pub struct Cuda {
     large_l2: bool,
     score_capacity: usize,
     track_all: bool,
+    reuse_projection: bool,
     staging: std::cell::RefCell<std::collections::HashMap<usize, PinnedHostSlice<u8>>>,
     counter: Counter,
 }
@@ -121,17 +125,22 @@ impl Cuda {
                 >= (64 << 20),
             score_capacity: 16 * 1024 * 1024,
             track_all: std::env::var_os("ANIMA_CUDA_TRACK_ALL").is_some(),
+            reuse_projection: std::env::var_os("ANIMA_CUDA_REPACK").is_none(),
             staging: Default::default(),
             counter: Rc::default(),
         })
     }
     fn track(&self, data: Data) -> Rc<Allocation> {
+        self.track_output(data, false)
+    }
+    fn track_output(&self, data: Data, cache: bool) -> Rc<Allocation> {
         let (now, peak) = self.counter.get();
         let next = now + data.bytes();
         self.counter.set((next, peak.max(next)));
         Rc::new(Allocation {
             data,
             counter: self.counter.clone(),
+            projection: cache.then(std::cell::OnceCell::new),
         })
     }
     // Account for stream-local scratch and output before the output is promoted
@@ -156,11 +165,16 @@ impl Cuda {
         n: i32,
         k: i32,
     ) -> Result<()> {
+        let temp = self.pack(x, (m * k) as u32)?;
+        self.gemm_packed(&temp, w, y, m, n, k)
+    }
+    fn pack(&self, x: &CudaSlice<f32>, len: u32) -> Result<CudaSlice<f16>> {
+        ensure!(
+            len > 0 && len as usize <= x.len(),
+            "invalid CUDA pack length"
+        );
         let s = &self.stream;
-        let len = (m * k) as u32;
-        // SAFETY: run validated dimensions and types. pack initializes all m*k
-        // elements before cuBLAS consumes them on this same stream. Column-major
-        // cuBLAS sees Y^T[n,m]=W[n,k] @ X^T[k,m]. Output is fresh, beta=0.
+        // SAFETY: pack initializes every output before any read on this stream.
         unsafe {
             let mut temp = self.stream_alloc::<f16>(len as usize)?;
             let pack = self.module.load_function("pack")?;
@@ -169,6 +183,24 @@ impl Cuda {
                 .arg(&mut temp)
                 .arg(&len)
                 .launch(LaunchConfig::for_num_elems(len))?;
+            Ok(temp)
+        }
+    }
+    fn gemm_packed(
+        &self,
+        temp: &CudaSlice<f16>,
+        w: &CudaSlice<f16>,
+        y: &mut CudaSlice<f32>,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> Result<()> {
+        let s = &self.stream;
+        // SAFETY: run validated dimensions and types. pack initialized m*k
+        // values on this stream and the source is immutable. Column-major
+        // cuBLAS sees Y^T[n,m]=W[n,k] @ X^T[k,m]. Output is fresh, beta=0.
+        debug_assert_eq!(temp.len(), (m * k) as usize);
+        unsafe {
             let (a, _a) = w.device_ptr(s);
             let (b, _b) = temp.device_ptr(s);
             let (c, _c) = y.device_ptr_mut(s);
@@ -305,6 +337,12 @@ impl Backend for Cuda {
         unsafe {
             let mut out = self.stream_alloc::<f32>(len)?;
             let scratch = match op {
+                Gemm { m, k, .. }
+                    if x.len() == m * k
+                        && args[0].projection.as_ref().and_then(|p| p.get()).is_some() =>
+                {
+                    0
+                }
                 Gemm { m, k, .. } => 2 * m * k,
                 Ggml { m, n, k, .. } if m > 1 => 2 * (m + n) * k,
                 Fp8 { m, n, k, .. } => 2 * (m + n) * k,
@@ -322,7 +360,20 @@ impl Backend for Cuda {
                     let Data::Half(w) = &args[1].data else {
                         bail!("expected half weights")
                     };
-                    self.gemm(x, w, &mut out, m as i32, n as i32, k as i32)?;
+                    if let Some(cache) = &args[0].projection
+                        && x.len() == m * k
+                    {
+                        if cache.get().is_none() {
+                            let buf = self.track(Data::Half(self.pack(x, (m * k) as u32)?));
+                            let _ = cache.set(buf);
+                        }
+                        let Some(Data::Half(data)) = cache.get().map(|v| &v.data) else {
+                            bail!("invalid cached projection");
+                        };
+                        self.gemm_packed(data, w, &mut out, m as i32, n as i32, k as i32)?;
+                    } else {
+                        self.gemm(x, w, &mut out, m as i32, n as i32, k as i32)?;
+                    }
                 }
                 Ggml { .. } => {
                     let Data::Half(w) = &args[1].data else {
@@ -467,7 +518,10 @@ impl Backend for Cuda {
                         .launch(LaunchConfig::for_num_elems(len as u32))?;
                 }
             }
-            Ok(self.track(Data::Float(out)))
+            Ok(self.track_output(
+                Data::Float(out),
+                self.reuse_projection && matches!(op, Ada { width: 2048 }),
+            ))
         }
     }
 }
