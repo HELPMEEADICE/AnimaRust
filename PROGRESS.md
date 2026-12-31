@@ -1,5 +1,15 @@
 # AnimaRust 开发接续记录
 
+## 第二轮追加验收与最终交付
+
+当前交付目录为 `artifacts/round2/verified/packages`，之前的 `artifacts/round2/packages` 保留作开发快照。更新记录前 HEAD 为 `27a134b`，引擎最后改动为 `ca41580`。本次 0.1.0-dev 归档的 HEAD 见 Git bundle 或源码 ZIP 的 comment。下文旧版本号、路径、校验值和样本数保留作历史记录。
+
+- `af904de` 扩展长提示测试。原默认路径只有 CUDA Euler A 通过。CUDA 在 `a5b62f8` 修正长序列 GQA，Vulkan 在 `f0a2f6c` 增加因果和适配器路径后仍有偏差。进一步检查第一个词元，它的因果 softmax 只有一个键，偏差可从投影开始追查。`aa5e473` 的分段探针覆盖 8,184 种形状，`3f05de7` 与 `ca41580` 对齐精确模式的投影分段。687 个 Qwen 词元、781 个 T5 词元的加权长提示通过。
+- 本次打包的双后端程序 SHA256 为 `6E9DC99057700396B36D6496CD3B6204480CB38D5AC7358D7B15666F229F7ECE`。相同 SHA256 的程序未设置 Vulkan 模式开关，使用 `tools/solver_matrix.py --exact-steps` 运行 16 组标准长度及 4 组长提示。与 [归档指标](docs/solver-matrix.md) 逐行对照，1,084 行一致。独立复核了 224 份 latent 与原始参考文件的 SHA256。最低图像 PSNR 54.787 dB，最低 SSIM 0.999662。VAE 及最终 RGB 有非零差异。
+- 三个新 ZIP 均在受限 PATH 下解压运行，验证长提示 DPM++ 2M，四次通过。同后端的单独包和双端包生成相同的 PNG。图像与日志在 `artifacts/round2/verified/{standard,long,smoke}`，验收文件名为 `AnimaRust-validation.zip`。新旧性能表采用相同短提示的计算路径，计时版本和样本量见 [基准](docs/benchmark.md)。并行复验期间的耗时不作为性能基准。
+- 通过 cargo fmt、全工作区和单端 clippy、31 个常规测试、21 个真实设备或权重测试、5 个 Python 诊断测试、Linux x86_64 与 aarch64 的 cargo check。原阈值和 CLI 校验器相对 `60e1b4a` 未改。
+- 强制快速模式下长提示 DPM++ 2M 末步相对 RMSE 为 0.03447，PSNR 29.37 dB。仅对齐文本以及同时调整 DiT 投影分段均未让两种采样器同时达标，实验代码未合入。后续优先排查快速注意力的逐块误差，继续优化精确模式与 VAE。其他 GPU、超长提示、整合文件及干净系统验证仍按 [路线图](ROADMAP.md) 执行。
+
 ## 第二轮完成记录
 
 本记录提交前 HEAD 为 `cfb14e5`。完整 Git 历史和源码归档以最终 HEAD 为准，工作区为 K:/oss/AnimaRust。版本仍为 0.1.0-dev。下面的阶段记录保留了开发途中的失败证据，本节为当前状态。
