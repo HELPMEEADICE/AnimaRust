@@ -55,7 +55,7 @@ def run(args):
                 proc = subprocess.run(opts, stdout=subprocess.PIPE, stderr=log)
             (folder / "report.jsonl").write_bytes(proc.stdout)
             metrics = {x["stage"]: x["metrics"]
-                       for x in map(json.loads, proc.stdout.splitlines())}
+                       for x in map(json.loads, proc.stdout.splitlines()) if "stage" in x}
             steps = [f"step{i + 1}" for i in range(params["steps"])]
             wanted = set(steps + ["noise", "pred", "neg_pred", "rope", "cond", "neg_cond",
                                   "text", "neg_text", "attn", "vae", "rgb"])
