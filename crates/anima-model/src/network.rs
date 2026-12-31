@@ -250,7 +250,27 @@ impl<B: Backend> Network<B> {
             anyhow::bail!("invalid matrix {name}")
         };
         ensure!(x.cols == k, "{name}: expected {k} features, got {}", x.cols);
-        let result = if let Some(int8) = src.int8(&name)? {
+        let result = if let Some(ty) = src.ggml(&name) {
+            let w = self.cached(&name, || {
+                let packed = src
+                    .raw(&name)?
+                    .chunks_exact(2)
+                    .map(|c| half::f16::from_le_bytes([c[0], c[1]]))
+                    .collect::<Vec<_>>();
+                self.gpu.weight(&packed)
+            })?;
+            self.op(
+                Op::Ggml {
+                    m: x.rows,
+                    n,
+                    k,
+                    ty: ty as u32,
+                },
+                &[&x.data, &w],
+                x.rows,
+                n,
+            )?
+        } else if let Some(int8) = src.int8(&name)? {
             let w = self.cached(&name, || {
                 let packed = int8
                     .data
