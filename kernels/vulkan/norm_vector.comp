@@ -1,0 +1,64 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer X { vec4 x[]; };
+layout(binding=2,std430) readonly buffer W { float w[]; };
+layout(push_constant) uniform Params { uint rows, width, ada; float eps; };
+shared vec2 partial[4];
+
+// Welford mean and M2 for two equal-size sets. For RMS the means are
+// both zero, so a vector tail with no active samples contributes nothing.
+vec2 combine(vec2 a, vec2 b, float count) {
+    float delta=a.x-b.x;
+    return vec2((a.x+b.x)*0.5, fma(delta*delta,count*0.5,a.y+b.y));
+}
+
+void main() {
+    uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    uint lane=gl_SubgroupInvocationID, warp=gl_SubgroupID;
+    bool narrow=width<=128;
+    uint row=narrow ? group*4+warp : group;
+    if(row>=rows) return;
+    uint first=narrow ? lane : warp*32+lane, base=row*width;
+    vec2 stat=vec2(0.0);
+    float count=0.0;
+    for(uint j=first;j<width/4;j+=128) {
+        vec4 v=x[base/4+j];
+        for(uint i=0;i<4;++i) {
+            count+=1.0;
+            if(ada!=0) {
+                float delta=v[i]-stat.x;
+                stat.x=fma(delta,1.0/count,stat.x);
+                stat.y=fma(delta,v[i]-stat.x,stat.y);
+            } else {
+                stat.y=fma(v[i],v[i],stat.y);
+            }
+        }
+    }
+    for(uint step=16;step>0;step>>=1) {
+        stat=combine(stat,subgroupShuffleXor(stat,step),count);
+        count*=2.0;
+    }
+    if(narrow) {
+        stat=subgroupShuffle(stat,0);
+    } else {
+        if(lane==0) partial[warp]=stat;
+        barrier();
+        if(warp==0 && lane==0) {
+            vec2 a=combine(partial[0],partial[2],count);
+            vec2 b=combine(partial[1],partial[3],count);
+            partial[0]=combine(a,b,2.0*count);
+        }
+        barrier();
+        stat=partial[0];
+    }
+    float inv=inversesqrt(stat.y/width+eps);
+    for(uint j=first;j<width/4;j+=narrow?32:128) {
+        vec4 v=(x[base/4+j]-stat.x)*inv;
+        for(uint d=0;d<4;++d) {
+            uint i=j*4+d;
+            dst[base+i]=(ada!=0)?fma(v[d],1.0+w[i+width],w[i]):v[d]*w[i];
+        }
+    }
+}

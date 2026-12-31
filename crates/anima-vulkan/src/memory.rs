@@ -120,6 +120,7 @@ pub(crate) struct Device {
     pub subgroup32: bool,
     pub wide_subgroup32: bool,
     pub cooperative: bool,
+    pub vector_norm: bool,
     physical: vk::PhysicalDevice,
     memory_budget: bool,
     alloc: RefCell<Option<Allocator>>,
@@ -216,6 +217,10 @@ impl Device {
             // with the unrolled arithmetic shader. Use workgroup sums there.
             wide_subgroup32: subgroup32 && props.vendor_id != 0x8086,
             cooperative,
+            vector_norm: cooperative
+                && subgroup
+                    .supported_operations
+                    .contains(vk::SubgroupFeatureFlags::SHUFFLE),
             physical: gpu,
             memory_budget,
             alloc: RefCell::new(None),

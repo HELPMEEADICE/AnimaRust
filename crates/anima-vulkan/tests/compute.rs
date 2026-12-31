@@ -276,6 +276,40 @@ fn attention(gpu: &Vulkan, dim: usize, causal: bool, q: usize, k: usize) -> Resu
     Ok(())
 }
 
+fn norm(gpu: &Vulkan, width: usize, ada: bool) -> Result<()> {
+    let x = sequence(7 * width);
+    let w = sequence(if ada { 3 * width } else { width });
+    let mut expected = Vec::with_capacity(x.len());
+    for row in x.chunks_exact(width) {
+        let mean = if ada {
+            row.iter().map(|&v| f64::from(v)).sum::<f64>() / width as f64
+        } else {
+            0.0
+        };
+        let variance = row
+            .iter()
+            .map(|&v| (f64::from(v) - mean).powi(2))
+            .sum::<f64>()
+            / width as f64;
+        for (i, &v) in row.iter().enumerate() {
+            let y = ((f64::from(v) - mean) / (variance + 1e-6).sqrt()) as f32;
+            expected.push(if ada {
+                y * (1.0 + w[i + width]) + w[i]
+            } else {
+                y * w[i]
+            });
+        }
+    }
+    let op = if ada {
+        Op::Ada { width }
+    } else {
+        Op::Rms { width, eps: 1e-6 }
+    };
+    let out = gpu.run(op, &[&gpu.upload(&x)?, &gpu.upload(&w)?], x.len())?;
+    check(&gpu.read(&out, x.len())?, &expected, 3e-6);
+    Ok(())
+}
+
 fn point(gpu: &Vulkan) -> Result<()> {
     use Op::*;
     let a = gpu.upload(&[1., 2., 3., 4.])?;
@@ -355,6 +389,10 @@ fn full_compute() -> Result<()> {
         eprintln!("Cooperative matrix: {}", gpu.cooperative_matrix());
         eprintln!("Available {} MiB", gpu.available_bytes().unwrap() >> 20);
         point(&gpu)?;
+        for width in [7, 64, 128, 260, 512, 1024, 2048] {
+            norm(&gpu, width, false)?;
+            norm(&gpu, width, true)?;
+        }
         int8(&gpu, 0)?;
         int8(&gpu, 256)?;
         fp8(&gpu, false)?;

@@ -130,7 +130,14 @@ impl Backend for Vulkan {
                 };
                 let rows = len / width;
                 let params = [rows as u32, width as u32, ada, eps.to_bits(), 0, 0, 0, 0];
-                launch!("norm", params, grid(rows));
+                // Welford merges require equal-sized partials for AdaLN.
+                // RMSNorm is just a sum of squares, so vector tails may be empty.
+                if self.device.vector_norm && width.is_multiple_of(if ada == 0 { 4 } else { 512 }) {
+                    let groups = if width <= 128 { rows.div_ceil(4) } else { rows };
+                    launch!("norm_vector", params, grid(groups));
+                } else {
+                    launch!("norm", params, grid(rows));
+                }
             }
             Attention {
                 q,

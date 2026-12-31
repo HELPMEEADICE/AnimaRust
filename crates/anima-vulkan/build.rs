@@ -23,6 +23,7 @@ fn main() {
     for name in [
         "point",
         "norm",
+        "norm_vector",
         "gemm",
         "cooperative",
         "attention",
