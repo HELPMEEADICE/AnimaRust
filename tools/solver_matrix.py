@@ -62,7 +62,15 @@ def run(args):
             wanted = set(steps + ["noise", "pred", "neg_pred", "rope", "cond", "neg_cond",
                                   "text", "neg_text", "attn", "vae", "rgb"])
             missing = wanted - metrics.keys()
-            diff = [k for k in steps if metrics.get(k, {}).get("max_abs") != 0.]
+            # Exact mode additionally catches sign-bit changes at floating zero.
+            def identical(key):
+                candidate = folder / "trace" / (key + ".bin")
+                expected = ref / (key + ".bin")
+                return (candidate.is_file() and expected.is_file()
+                        and candidate.read_bytes() == expected.read_bytes())
+
+            diff = [k for k in steps if metrics.get(k, {}).get("max_abs") != 0.
+                    or (args.exact_steps and not identical(k))]
             bad = proc.returncode != 0 or bool(missing) or (args.exact_steps and bool(diff))
             failed += bad
             print(name, device, params["sampler"], "FAIL" if bad else "PASS",
