@@ -9,6 +9,7 @@ import argparse
 import ast
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
+from functools import partial
 import hashlib
 import json
 import math
@@ -32,6 +33,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.functional import scaled_dot_product_attention
 from transformers import Qwen2Tokenizer, T5TokenizerFast
+from tqdm.auto import trange
 
 DEFAULT_PROMPT = ("masterpiece, best quality, scenery, a small red cabin beside a lake, "
                   "mountains, pine trees, blue sky, clouds, sunlight, reflection")
@@ -341,31 +343,101 @@ def encode(model, prompt, trace, prefix=""):
     return cond
 
 
+def integrate(args, predictor, x, velocity, draw, trace):
+    """Integrate with Forge's original k_diffusion methods and fixed increments."""
+    sched = definitions(args.forge, "modules/sd_schedulers.py", "normal_scheduler simple_scheduler to_d")
+    kd = definitions(
+        args.forge, "modules_forge/packages/k_diffusion/sampling.py",
+        "append_zero get_sigmas_karras get_ancestral_step sigma_to_half_log_snr "
+        "half_log_snr_to_sigma offset_first_sigma_for_snr _is_const "
+        "sample_euler_ancestral_RF sample_dpmpp_sde sample_dpmpp_2m",
+        to_d=sched.to_d,
+    )
+    linker = definitions(args.forge, "modules_forge/packages/k_diffusion/external.py",
+                         "ForgeScheduleLinker", sampling=kd).ForgeScheduleLinker(predictor)
+    n = args.steps
+    endpoints = n, float(predictor.sigma_min), float(predictor.sigma_max)
+    if args.scheduler == "uniform":
+        grid = predictor.sigma(torch.linspace(1.0, 0.0, n + 1))
+    elif args.scheduler == "karras":
+        grid = kd.get_sigmas_karras(*endpoints)
+    else:
+        grid = getattr(sched, args.scheduler + "_scheduler")(*endpoints, linker, "cpu")
+    grid = grid.to(x.device)
+    if args.sampler == "euler":
+        for i, (now, nxt) in enumerate(zip(grid, grid[1:]), 1):
+            x = x + velocity(x, now.view(1)) * (nxt - now)
+            trace.save(f"step{i}", x)
+        return x
+
+    def denoised(x, sigma):
+        return predictor.calculate_denoised(sigma, velocity(x, sigma), x)
+
+    denoised.inner_model = linker
+
+    def capture(info):
+        # Forge calls back before the update. Input i is the output of i-1.
+        if info["i"] > 0:
+            trace.save(f"step{info['i']}", info["x"])
+
+    first = None
+
+    def increment(s, t):
+        nonlocal first
+        z = draw()
+        if args.sampler == "euler-a":
+            return z
+        # Reuse a normalized Brownian increment over the first subinterval.
+        # Compare SDE coefficients separately from torchsde's seed indexing.
+        if first is None:
+            first = t, z
+            return z
+        (mid, z1), first = first, None
+        return ((s - mid) / (s - t)).sqrt() * z1 + ((mid - t) / (s - t)).sqrt() * z
+
+    sampler = {"euler-a": kd.sample_euler_ancestral_RF, "dpmpp-2m": kd.sample_dpmpp_2m,
+               "dpmpp-sde": kd.sample_dpmpp_sde}[args.sampler]
+    extra = {} if args.sampler == "dpmpp-2m" else {"noise_sampler": increment}
+    result = sampler(denoised, x, grid, callback=capture, disable=True, **extra)
+    trace.save(f"step{n}", result)
+    return result
+
+
 def generate(model, args, trace):
     with trace.measure("encode"):
         positive = encode(model, args.prompt, trace)
         negative = encode(model, args.negative, trace, "neg_")
     shape = (1, 16, 1, args.height // 8, args.width // 8)
-    if args.noise:
-        x = torch.from_numpy(np.fromfile(args.noise, "<f4").reshape(shape)).cuda()
-    elif args.rng == "nv":
+    if args.rng == "nv":
         nv = runpy.run_path(str(args.forge / "modules/rng_philox.py"))["Generator"]
-        x = torch.from_numpy(nv(args.seed).randn(shape)).cuda()
+        rng = nv(args.seed)
+
+        def draw():
+            return torch.from_numpy(rng.randn(shape)).cuda()
     else:
-        x = torch.randn(shape, generator=torch.Generator().manual_seed(args.seed)).cuda()
+        rng = torch.Generator().manual_seed(args.seed)
+
+        def draw():
+            return torch.randn(shape, generator=rng).cuda()
+
+    x = torch.from_numpy(np.fromfile(args.noise, "<f4").reshape(shape)).cuda() if args.noise else draw()
     trace.save("noise", x)
-    sigmas = model.predictor.sigma(torch.linspace(1.0, 0.0, args.steps + 1)).cuda()
     trace.capture(model.dit)
+    first = True
+
+    def velocity(x, sigma):
+        nonlocal first
+        t = model.predictor.timestep(sigma)
+        p = model.dit(x, t, positive)
+        n = model.dit(x, t, negative)
+        if first:
+            trace.save("pred", p)
+            trace.save("neg_pred", n)
+            first = False
+        return n + args.cfg * (p - n)
+
     with trace.measure("denoise"):
-        for i, (now, nxt) in enumerate(zip(sigmas, sigmas[1:]), 1):
-            t = model.predictor.timestep(now.view(1))
-            p = model.dit(x, t, positive)
-            n = model.dit(x, t, negative)
-            if i == 1:
-                trace.save("pred", p)
-                trace.save("neg_pred", n)
-            x = x + (n + args.cfg * (p - n)) * (nxt - now)
-            trace.save(f"step{i}", x)
+        x = integrate(args, model.predictor, x, velocity, draw, trace)
     with trace.measure("vae"):
         raw = model.latent.process_out(x)
         image = model.vae.decoder(model.vae.conv2(raw))[0][0, :, 0].permute(1, 2, 0)
@@ -392,6 +464,8 @@ def options():
     parser.add_argument("--lora", action="append", default=[], metavar="PATH:WEIGHT")
     parser.add_argument("--cfg", type=float, default=4.0)
     parser.add_argument("--steps", type=int, default=12)
+    parser.add_argument("--sampler", choices=("euler", "euler-a", "dpmpp-2m", "dpmpp-sde"), default="euler")
+    parser.add_argument("--scheduler", choices=("uniform", "simple", "normal", "karras"), default="uniform")
     parser.add_argument("--shift", type=float, default=1.0)
     parser.add_argument("--width", type=int, default=512)
     parser.add_argument("--height", type=int, default=512)

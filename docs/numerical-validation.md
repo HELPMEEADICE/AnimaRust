@@ -16,7 +16,7 @@ $run = 'artifacts/validation-cuda'
 & $py -B tools/reference.py --forge $forge --output $ref
 $params = (Get-Content "$ref/manifest.json" -Raw | ConvertFrom-Json).args
 $flags = @(
-    'generate', '--backend', 'cuda', '--model', $params.model,
+    'validate', '--reference', $ref, '--backend', 'cuda', '--model', $params.model,
     '--text-encoder', $params.text_encoder, '--vae', $params.vae,
     '--prompt', $params.prompt, '--negative', $params.negative,
     '--width', '512', '--height', '512', '--steps', '12', '--cfg', '4',
@@ -26,6 +26,8 @@ $flags = @(
 & ./target/release/anima-cli.exe @flags
 & $py -B tools/compare.py $ref $run --png "$run.png" --limits tools/fp16-flow.json --report "$run.json" --csv "$run.csv"
 ```
+
+原生 `validate --reference` 命令逐层输出 JSON 数据，使用编译时内置阈值进行判断。运行它不需要 Python，只需一份预先生成的基准目录。可选的 `compare.py` 还会验证编码后的 PNG 并导出报告。两者都按 manifest 中的全部节点校验。
 
 换后端时改为 `--backend vulkan`，沿用相同的参考和输入。换底模时给 `reference.py` 指定 `--model PATH`，换 LoRA 时给两端都传相同的 `--lora PATH:0.6`。独立参考支持本机 `lora_unet_` 格式，按实际命中的升降维矩阵和 alpha/rank 计算，并从 Forge 的 `BLOCK_MAPPINGS` 读取 28→40 映射。其他 LoRA 文件的可加载性须单独测试。
 
@@ -54,8 +56,32 @@ $flags = @(
 
 `cargo test -p anima-sampler` 覆盖 CPU 短向量、16 元素分块、尾部重叠重算、NV 计数器偏移、高位种子、无效输入和取消。另在本机分别用种子 0、1234、68719476913 对每个流连续生成 65536、17、4 个数。相对 PyTorch CPU 的最大绝对误差为 4.7684e-7，相对 Forge `modules/rng_philox.py` 的结果逐个相同。这里的 NV 对照不涵盖随 GPU 网格布局改变的所有 PyTorch CUDA 随机器。
 
-对照 Forge 的 `modules_forge/packages/k_diffusion/sampling.py` 分别导出 6 步标量轨迹，覆盖 Euler/Uniform、Euler A/Simple、DPM++ 2M/Normal、DPM++ SDE/Karras。采用解析速度场和显式提供的噪声增量，容差为 2e-5。DPM++ SDE 半步与整步共用第一段布朗增量，并按时间间隔组合第二段。未复刻 torchsde 的布朗树随机数索引，同一种子的 SDE 图像不能保证逐像素重现。标量轨迹只验证积分器，完整模型的逐层比较使用下列样例。
+对照 Forge 的 `modules_forge/packages/k_diffusion/sampling.py` 分别导出 6 步标量轨迹，覆盖 Euler/Uniform、Euler A/Simple、DPM++ 2M/Normal、DPM++ SDE/Karras。采用解析速度场和显式提供的噪声增量，容差为 2e-5。DPM++ SDE 半步与整步共用第一段布朗增量，并按时间间隔组合第二段。未复刻 torchsde 的布朗树随机数索引，同一种子的 SDE 图像不能保证逐像素重现。标量轨迹只验证积分器。另可给参考和原生 CLI 同时传入 `--sampler euler-a|dpmpp-2m|dpmpp-sde` 与 `--scheduler simple|normal|karras`，使用原始 Forge 积分公式和双方共享的增量构造规则。完整模型的逐层比较使用下列样例。
 
 ## 固定图像样例
 
 GPU 为 RTX 4080 SUPER，驱动 621.14，参考使用 PyTorch 2.10.0+cu130。Qwen3 0.6B 与 `qwen_image_vae.safetensors` 共用。正向为蓝天下湖边小红屋，完整提示词见 [reference.py](../tools/reference.py)。初始噪声 SHA256 为 `4a8b1e7cea5fa59a91a355769e7901895e36da59d8735f45a935106c4eaebdd7`。LoRA 为 `jinchi_style_anima_v1.safetensors`，权重 0.6，在 28 层和 40 层底模上分别匹配 280 和 400 个线性层。
+
+对下表每组执行 Python 与 Rust 两套差分比较。CSV 链接包含每层和每步数据。PSNR 与 SSIM 在 Python 端还交叉检查了完整 PNG。两端均读取同一份初始噪声。首步速度指正向原始预测。表中的 2.9B 为 Anima-2.9B-preview-v1，INT8 为其 ConvRot 量化权重，标准版为 anima-base-v1.0。
+
+| 后端 | 模型 | LoRA | 节点数 | 首步速度 RMSE | 末步 latent RMSE | VAE RMSE | PSNR (dB) | SSIM | 结果 |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+| CUDA | 标准版 | 无 | 55 | 0.000151 | 0.004551 | 0.031909 | 35.906 | 0.977195 | [通过](validation/cuda.csv) |
+| CUDA | 标准版 | 0.6 | 55 | 0.000128 | 0.002390 | 0.014226 | 42.812 | 0.994416 | [通过](validation/cuda_lora.csv) |
+| CUDA | 2.9B | 无 | 67 | 0.000124 | 0.005416 | 0.031503 | 36.040 | 0.979908 | [通过](validation/cuda29.csv) |
+| CUDA | 2.9B | 0.6 | 67 | 0.000121 | 0.002618 | 0.013342 | 43.369 | 0.994934 | [通过](validation/cuda29_lora.csv) |
+| CUDA | INT8 | 无 | 67 | 0.000110 | 0.005953 | 0.031086 | 36.152 | 0.985498 | [通过](validation/cuda8.csv) |
+| CUDA | INT8 | 0.6 | 67 | 0.000110 | 0.003617 | 0.020568 | 39.704 | 0.989367 | [通过](validation/cuda8_lora.csv) |
+| Vulkan | 标准版 | 无 | 55 | 0.000172 | 0.002330 | 0.020334 | 39.776 | 0.991528 | [通过](validation/vk.csv) |
+| Vulkan | 标准版 | 0.6 | 55 | 0.000174 | 0.005601 | 0.025388 | 37.877 | 0.985229 | [通过](validation/vk_lora.csv) |
+| Vulkan | 2.9B | 无 | 67 | 0.000149 | 0.003193 | 0.018204 | 40.739 | 0.993001 | [通过](validation/vk29.csv) |
+| Vulkan | 2.9B | 0.6 | 67 | 0.000150 | 0.003339 | 0.017404 | 41.133 | 0.992791 | [通过](validation/vk29_lora.csv) |
+| Vulkan | INT8 | 无 | 67 | 0.000131 | 0.007684 | 0.036135 | 34.857 | 0.977723 | [通过](validation/vk8.csv) |
+| Vulkan | INT8 | 0.6 | 67 | 0.000141 | 0.002739 | 0.016353 | 41.660 | 0.993156 | [通过](validation/vk8_lora.csv) |
+
+上述 756 个节点上两套指标的最大绝对差为 1.14×10⁻¹² 以内。记录对应的测试程序 SHA256 如下。后续优化版需独立复验。
+
+- CUDA 初次端到端构建 `12eb897132d02056380d052f95377fa000b2abaf5430d94bf4fa8784a27f2a03`
+- Vulkan 单后端构建 `c56a677041ea3c01e274a5e9e207e60782166451022a3e1e63a17fc24f0694b5`
+
+验收期间存在并发任务和磁盘转储。上表只比较数值，性能测试应关闭转储并独占 GPU。
