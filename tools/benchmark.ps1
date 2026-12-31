@@ -3,7 +3,8 @@ param([Parameter(Mandatory)][string]$Models,
       [string]$Exe = "target/release/anima-cli.exe",
       [string]$Directory = "artifacts/benchmark",
       [string[]]$Cases = @("cuda", "online", "vulkan"),
-      [int]$Count = 3)
+      [int]$Count = 3,
+      [ValidateSet("euler","euler-a","dpmpp-2m")][string]$Solver = "euler")
 $ErrorActionPreference = "Stop"
 [void](New-Item -ItemType Directory -Force $Directory)
 $common = @("--model", "$Models/Stable-diffusion/anima-base-v1.0.safetensors",
@@ -13,6 +14,8 @@ $common = @("--model", "$Models/Stable-diffusion/anima-base-v1.0.safetensors",
             "--negative","low quality, blurry, worst quality",
             "--seed", "1234", "--steps", "12", "--cfg", "4", "--shift", "1",
             "--width", "512", "--height", "512", "--batch-size", "$Count")
+$schedule = @{"euler"="uniform";"euler-a"="simple";"dpmpp-2m"="normal"}
+$common += @("--sampler",$Solver,"--scheduler",$schedule[$Solver])
 foreach($case in $Cases) {
     $start = [Diagnostics.ProcessStartInfo]::new((Resolve-Path $Exe).Path)
     $start.UseShellExecute = $false
