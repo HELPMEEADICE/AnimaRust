@@ -37,6 +37,7 @@ impl Cuda {
         // each command follows the previous write on the same stream.
         unsafe {
             let mut work = s.alloc::<f32>(block * heads * keys)?;
+            self.temporary(4 * (y.len() + work.len()));
             let (qp, _q) = q.device_ptr(s);
             let (kp, _k) = k.device_ptr(s);
             let (vp, _v) = v.device_ptr(s);

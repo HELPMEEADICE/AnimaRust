@@ -12,6 +12,11 @@ use half::f16;
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 pub fn devices() -> Result<Vec<String>> {
+    // SAFETY: cudarc probes only the platform CUDA driver candidates.
+    ensure!(
+        unsafe { cudarc::driver::sys::is_culib_present() },
+        "CUDA driver not found"
+    );
     (0..CudaContext::device_count()?)
         .map(|i| {
             let c = CudaContext::new(i as usize)?;
@@ -70,6 +75,22 @@ pub struct Cuda {
 }
 impl Cuda {
     pub fn new(index: usize) -> Result<Self> {
+        // SAFETY: the probed drivers and math libraries must come from the trusted
+        // system installation. No user-supplied kernel or model path is loaded.
+        unsafe {
+            ensure!(
+                cudarc::driver::sys::is_culib_present(),
+                "CUDA driver unavailable. Select --backend vulkan for Vulkan devices"
+            );
+            ensure!(
+                cudarc::cublas::sys::is_culib_present(),
+                "cuBLAS 12 unavailable"
+            );
+            ensure!(
+                cudarc::nvrtc::sys::is_culib_present(),
+                "NVRTC 12 unavailable"
+            );
+        }
         let ctx = CudaContext::new(index)?;
         // Keep event tracking enabled, including for pinned host transfers.
         let stream = ctx.new_stream()?;
@@ -96,6 +117,12 @@ impl Cuda {
             data,
             counter: self.counter.clone(),
         })
+    }
+    // Account for stream-local scratch and output before the output is promoted
+    // into a tracked allocation. Excludes pinned host memory and driver pools.
+    fn temporary(&self, bytes: usize) {
+        let (now, peak) = self.counter.get();
+        self.counter.set((now, peak.max(now + bytes as u64)));
     }
     fn check(&self, a: &Allocation) -> Result<()> {
         ensure!(
@@ -183,6 +210,7 @@ impl Backend for Cuda {
                 s.clone_htod(bytes)?
             };
             let mut out = s.alloc::<f16>(n as usize)?;
+            self.temporary(2 * bytes.len());
             let f = self.module.load_function("bf16_to_half")?;
             s.launch_builder(&f)
                 .arg(&temp)
@@ -260,6 +288,13 @@ impl Backend for Cuda {
         // No buffer crosses streams and no output aliases any operand.
         unsafe {
             let mut out = s.alloc::<f32>(len)?;
+            let scratch = match op {
+                Gemm { m, k, .. } => 2 * m * k,
+                Ggml { m, n, k, .. } if m > 1 => 2 * (m + n) * k,
+                Int8 { m, n, k, group } => 2 * (m + n) * k + if group != 0 { 4 * m * k } else { 0 },
+                _ => 0,
+            };
+            self.temporary(4 * len + scratch);
             let warp_cfg = |rows: usize| LaunchConfig {
                 grid_dim: (rows.div_ceil(4) as u32, 1, 1),
                 block_dim: (128, 1, 1),
