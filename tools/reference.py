@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -396,6 +396,7 @@ def options():
     parser.add_argument("--width", type=int, default=512)
     parser.add_argument("--height", type=int, default=512)
     parser.add_argument("--benchmark", action="store_true", help="Disable tensor dumps")
+    parser.add_argument("--math-sdpa", action="store_true", help="Calibrate reduction-order error")
     args = parser.parse_args()
     weights = args.forge / "models"
     args.model = args.model or weights / "Stable-diffusion/anima-base-v1.0.safetensors"
@@ -423,7 +424,9 @@ def main():
     with trace.measure("lora"):
         hits = [attach_lora(model.dit, args.forge, spec) for spec in args.lora]
     print(f"Loaded {len(model.dit.blocks)} DiT blocks in {trace.stages['load']:.2f}s", flush=True)
-    generate(model, args, trace)
+    with (torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)
+          if args.math_sdpa else nullcontext()):
+        generate(model, args, trace)
     stats = {
         "args": vars(args), "torch": torch.__version__, "device": torch.cuda.get_device_name(),
         "sources": SOURCES, "shapes": trace.shapes, "seconds": trace.stages, "lora_matches": hits,

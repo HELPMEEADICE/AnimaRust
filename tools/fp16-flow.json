@@ -1,0 +1,14 @@
+{
+  "qwen_ids": { "max_abs": 0.0 },
+  "t5_ids": { "max_abs": 0.0 },
+  "noise": { "max_abs": 0.000001 },
+  "text": { "cosine": 0.9999, "relative_rmse": 0.015 },
+  "cond": { "cosine": 0.9999, "relative_rmse": 0.015 },
+  "rope": { "cosine": 0.99999, "relative_rmse": 0.005 },
+  "attn": { "cosine": 0.99999, "relative_rmse": 0.005 },
+  "block": { "cosine": 0.99995, "relative_rmse": 0.01 },
+  "pred": { "cosine": 0.99999, "relative_rmse": 0.002 },
+  "step": { "cosine": 0.9998, "relative_rmse": 0.02 },
+  "vae": { "cosine": 0.995, "relative_rmse": 0.08 },
+  "rgb": { "psnr_db": 32.0, "ssim": 0.95 }
+}

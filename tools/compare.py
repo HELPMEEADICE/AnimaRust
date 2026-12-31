@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 from pathlib import Path
@@ -130,12 +131,21 @@ def main():
     p.add_argument("--stages", nargs="+", help="Explicit diagnostic subset of stage names")
     p.add_argument("--png", type=Path, help="Check the saved PNG as the RGB stage")
     p.add_argument("--report", type=Path, help="Write a machine-readable report")
+    p.add_argument("--csv", type=Path, help="Export per-stage metrics without local model paths")
     p.add_argument("--limits", type=Path, help="JSON thresholds by group, e.g. step, block, rgb")
     args = p.parse_args()
     limits = json.loads(args.limits.read_text("utf-8")) if args.limits else None
     report = compare(args.reference, args.candidate, args.stages, args.png, limits)
     if args.report:
         args.report.write_text(json.dumps(report, indent=2, allow_nan=False), "utf-8")
+    if args.csv:
+        with args.csv.open("w", encoding="utf-8", newline="") as out:
+            writer = csv.DictWriter(out, fieldnames=[
+                "stage", "max_abs", "mean_abs", "rmse", "relative_rmse", "cosine", "psnr_db", "ssim"
+            ])
+            writer.writeheader()
+            for key, row in report["metrics"].items():
+                writer.writerow({"stage": key, **row})
     print(f"{'stage':16} {'max_abs':>11} {'mean_abs':>11} {'rmse':>11} {'relative':>11} {'cosine':>11}")
     for key, r in report["metrics"].items():
         rel = r["relative_rmse"]
