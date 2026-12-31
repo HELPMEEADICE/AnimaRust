@@ -9,7 +9,10 @@
 layout(local_size_x=128) in;
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
 layout(binding=1,std430) readonly buffer X { float x[]; };
-#include "weights.glsl"
+// The host dispatches complete 64x64 FP16 tiles only. Keep quantization
+// branches and non-uniform edge stores out of cooperative matrix code.
+layout(binding=2,std430) readonly buffer W { uint weights[]; };
+layout(push_constant) uniform Params { uint m, n, k; };
 shared float16_t lhs[64*16];
 shared float16_t rhs[64*16];
 #define A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
@@ -22,8 +25,9 @@ void main() {
     for(uint t=0;t<k;t+=16) {
         for(uint i=gl_LocalInvocationIndex;i<64*16;i+=128) {
             uint j=i/16, col=t+i%16;
-            lhs[i]=float16_t(r0+j<m?x[(r0+j)*k+col]:0.0);
-            rhs[i]=float16_t(c0+j<n?get_weight(c0+j,col):0.0);
+            lhs[i]=float16_t(x[(r0+j)*k+col]);
+            uint w=(c0+j)*k+col;
+            rhs[i]=float16_t(unpackHalf2x16(weights[w/2])[w%2]);
         }
         barrier();
         A a0, a1;
@@ -39,8 +43,8 @@ void main() {
         barrier();
     }
     uint r=r0+subr,c=c0+subc;
-    if(r<m && c<n) coopMatStore(c00,dst,r*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
-    if(r<m && c+16<n) coopMatStore(c01,dst,r*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
-    if(r+16<m && c<n) coopMatStore(c10,dst,(r+16)*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
-    if(r+16<m && c+16<n) coopMatStore(c11,dst,(r+16)*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c00,dst,r*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c01,dst,r*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c10,dst,(r+16)*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c11,dst,(r+16)*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
 }

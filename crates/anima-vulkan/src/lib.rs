@@ -17,7 +17,7 @@ pub struct Vulkan {
 }
 
 impl Vulkan {
-    /// Whether FP16 cooperative matrix kernels are active for 16-aligned GEMM.
+    /// Whether FP16 cooperative matrix kernels are active for complete GEMM tiles.
     pub fn cooperative_matrix(&self) -> bool {
         self.device.cooperative
     }

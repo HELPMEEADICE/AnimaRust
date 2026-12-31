@@ -16,7 +16,7 @@ cargo build --release -p anima-cli --no-default-features --features vulkan
 - 模型、激活和权重进入相同的 `Backend` 接口。FP32 激活仅在进入矩阵乘法时舍入为 FP16，累加和残差使用 FP32。通用 GEMM 的工作组为 16×16，每个线程计算 4×4 输出，步进为 16 个输入通道。两个操作数打包后写入共享内存，保证着色器编译器无法直接消去半精度舍入。
 - INT8 ConvRot 按 256 个特征分组，在共享内存执行四级 Hadamard 旋转。GEMM 直接读取带符号字节和逐行缩放系数。Q8_0、Q4_K、Q5_K、Q6_K 也在 GEMM 分块读取时解包，量化矩阵常驻数据保持紧凑。布局依据 GGML 的 [块定义](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h) 和 [参考解码](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-quants.c)。
 - 注意力通过在线 softmax 累加，避免生成完整的序列长度平方矩阵。32 通道子组支持算术归约时，按 64、128、384 三种 head dimension 编译专用内核。相邻子组计算同一个头的相邻查询，复用 K/V 缓存。其他宽度使用工作组共享内存归约，最大支持 384。Intel UHD 770 在驱动 101.6129 上执行 384 维专用内核时出现部分输出缺失，因此 Intel GPU 在该维度上使用通用归约。
-- 通过 `--features vulkan,anima-vulkan/cooperative-matrix` 可以在独立 CLI 构建中启用实验性 [VK_KHR_cooperative_matrix](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_cooperative_matrix.html)。运行时检查 FP16 算术、Vulkan 内存模型、32 通道子组和设备枚举的 16×16×16 FP16 乘数、FP32 累加矩阵。只对 M、N、K 均为 16 的倍数的 GEMM 启用。其他形状及不支持的设备继续走通用 GPU 内核。该功能默认关闭。
+- 通过 `--features vulkan,anima-vulkan/cooperative-matrix` 可以在独立 CLI 构建中启用实验性 [VK_KHR_cooperative_matrix](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_cooperative_matrix.html)。运行时检查 FP16 算术、Vulkan 内存模型、32 通道子组和设备枚举的 16×16×16 FP16 乘数、FP32 累加矩阵。只对 M、N 均为 64 的倍数且 K 为 16 的倍数的 FP16 GEMM 启用。量化权重、其他形状及不支持的设备继续走通用 GPU 内核。该功能默认关闭。
 
 ## 显存与同步
 
@@ -44,4 +44,12 @@ cargo run --release -p anima-vulkan --features cooperative-matrix --example benc
 
 默认 Vulkan 构建在 RTX 4080 SUPER 上完成了标准版、2.9B、2.9B INT8 ConvRot 三个真实权重及分别开启风格 LoRA 的 512×512 固定噪声逐层比较。六次均通过 [数值验证](numerical-validation.md) 中的判据。
 
-Intel UHD Graphics 770（驱动 101.6129）使用同一 Vulkan 独立构建，直接加载 `anima-base-v1.0-Q4_K_S.gguf`（混合 Q4_K 和 Q5_K）、Qwen3 0.6B 和 Qwen Image VAE。256×256、Euler、Uniform、2 步、CFG 4、shift 1、种子 1234 的运行完成了 PNG 输出，跟踪到的分配峰值为 3299.57 MiB。45 份转储均为有限值，PNG 与 RGB 转储逐值相等。与相同提示词和外置 Qwen3 编码器的参考比较，正负提示词的两组 token ID 均完全一致，正负文本嵌入的余弦相似度分别为 0.99999960 和 0.99999995。此项仅验证 Intel 设备运行和文本编码。GGUF 整图的同权重参考差分、AMD 设备及实验性协作矩阵的整图数值比较仍需独立验证。
+早期协作矩阵内核在 RTX 4080 SUPER（驱动 621.14）上通过短算子测试后，仍会在整图生成中触发 `nvgpucomp64.dll` 编译器工作线程的访问异常。当前内核只处理完整 FP16 分块，避免在该着色器中混入量化解码和不完整分块的写回条件。标准版 512×512、12 步的全层比较和 PNG 回读已通过，PSNR 40.610 dB，SSIM 0.992067。相同规格连续三张的基准运行也已正常完成。变更协作矩阵内核时，应在有参考转储的环境同时复测完整推理与连续生成。
+
+```powershell
+cargo build --release -p anima-cli --no-default-features --features vulkan,anima-vulkan/cooperative-matrix
+./tools/matrix.ps1 -Cases standard -Backends vulkan -Out artifacts/coop
+./tools/benchmark.ps1 -Models "$forge/models" -Cases vulkan -Directory artifacts/coopbench -Count 3
+```
+
+Intel UHD Graphics 770（驱动 101.6129）使用通用 Vulkan 独立构建，直接加载 `anima-base-v1.0-Q4_K_S.gguf`（混合 Q4_K 和 Q5_K）、Qwen3 0.6B 和 Qwen Image VAE。256×256、Euler、Uniform、2 步、CFG 4、shift 1、种子 1234 的运行完成了 PNG 输出，跟踪到的分配峰值为 3299.57 MiB。45 份转储均为有限值，PNG 与 RGB 转储逐值相等。与相同提示词和外置 Qwen3 编码器的参考比较，正负提示词的两组 token ID 均完全一致，正负文本嵌入的余弦相似度分别为 0.99999960 和 0.99999995。此项仅验证 Intel 设备运行和文本编码。GGUF 整图的同权重参考差分、AMD 设备以及协作矩阵构建下其余模型的整图数值比较仍需独立验证。

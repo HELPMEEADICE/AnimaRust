@@ -108,7 +108,11 @@ impl Backend for Vulkan {
                 };
                 let params = [m as u32, n as u32, k as u32, format_id, 0, 0, 0, 0];
                 let tiles = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, 1];
-                if self.cooperative_matrix() && (m | n | k).is_multiple_of(16) {
+                if self.cooperative_matrix()
+                    && format_id == 0
+                    && (m | n).is_multiple_of(64)
+                    && k.is_multiple_of(16)
+                {
                     launch!("cooperative", params, tiles);
                 } else {
                     launch!("gemm", params, tiles);
