@@ -35,7 +35,24 @@
 - [Euler A](validation/euler-a-sdpa.csv) 的末步 latent 相对 RMSE 为 0.011428，RGB 得到 30.267 dB 和 0.937566。
 - [DPM++ 2M](validation/dpmpp-2m-sdpa.csv) 的 latent 相对 RMSE 从第 5 步的 0.001168 放大到第 6 步的 0.022684，再到第 7 步的 0.104965。末步 0.103858，RGB 得到 25.527 dB 和 0.947814。Rust 与默认参考的对应第 5 到第 7 步为 0.001271、0.045836、0.175658。
 
-上述对照说明这两条短轨迹对注意力实现带来的小扰动敏感。DPM++ 2M 在两种对照中均从第 6 步开始明显放大误差，跨实现差异更大。仍须在共享每一步输入的条件下分辨网络预测、积分和随机增量各自的贡献。
+上述对照说明这两条短轨迹对注意力实现带来的小扰动敏感。DPM++ 2M 在两种对照中均从第 6 步开始明显放大误差，跨实现差异更大。
+
+## 逐步重放
+
+保留上面的 Rust 完整轨迹，再用 Forge 和 Python 参考模型逐步计算同一输入的输出。每次调用 DiT 前，先保存参考积分器上一次独立计算的输出，再把当前输入替换为 Rust 的初始噪声或上一步 latent。参考侧重新计算正负预测、CFG 和积分。DPM++ 2M 的上一次去噪估计由参考网络在相同的前一步输入上独立计算。Euler A 在覆盖首个 latent 前照常消耗一次初始噪声，使后续增量的随机流位置保持一致。
+
+下表对比两侧输出的相对 RMSE。自由运行使用原始 Python 轨迹作为参考，单步重放使用 Python 在共享输入上得到的结果作为参考。各行链接包含每次输入的 SHA256、采样时间和八步完整数据。
+
+| 采样器 | 步数 | 自由运行 | 单步重放 |
+|---|---:|---:|---:|
+| [Euler A / Simple](validation/euler-a-local.csv) | 6 | 0.000848 | 0.000259 |
+| Euler A / Simple | 7 | 0.002807 | 0.000466 |
+| Euler A / Simple | 8 | 0.010135 | 0.001331 |
+| [DPM++ 2M / Normal](validation/dpmpp-2m-local.csv) | 6 | 0.045836 | 0.001027 |
+| DPM++ 2M / Normal | 7 | 0.175658 | 0.003918 |
+| DPM++ 2M / Normal | 8 | 0.174160 | 0.000044 |
+
+DPM++ 2M 第 7 步的 sigma 从 0.337972 降到 0.008929。若 `h = ln(sigma / sigma_next)`，此处二阶修正项的系数 `h / (2 * h_previous)` 为 3.7585。两侧当前和历史去噪估计的差异都可能被放大。共享输入后，第 8 步的误差显著下降，说明该步自由运行时的主要差异已在之前的轨迹中形成。单步结果仍包含网络、积分与随机数值偏差，无法仅凭这些数据将误差归结为某个算子。端到端的两个未通过结果保持不变。
 
 ## 复现
 
@@ -55,4 +72,10 @@ $weights = @('--model',$m.model,'--text-encoder',$m.text_encoder,'--vae',$m.vae)
 & $py -B tools/isolate_vae.py "$run/ref" "$run/native" "$run/replay" --png "$run/native.png" --report "$run/isolation.json"
 & $py -B tools/reference.py --forge $forge --output "$run/math" --math-sdpa @common
 & $py -B tools/compare.py "$run/ref" "$run/math" --stages noise cond block0 pred step5 step6 step7 step8 vae rgb
+if ($solver -in 'euler-a', 'dpmpp-2m') {
+    & $py -B tools/reference.py --forge $forge --output "$run/local" --step-inputs "$run/native" @common
+    & $py -B tools/isolate_steps.py "$run/ref" "$run/native" "$run/local" --csv "$run/local.csv"
+}
 ```
+
+逐步重放目录只用于诊断，不应作为独立参考目录传给原生验证器。DPM++ SDE 每个非末步还有一次中点求值，当前转储没有对应输入，故不做此项重放。
