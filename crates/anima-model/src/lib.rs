@@ -283,7 +283,7 @@ impl<B: Backend> Engine<B> {
             rows: phases.len() / 64,
             cols: 128,
         };
-        let x = anima_sampler::sample(
+        let x = anima_sampler::sample_with_math(
             req.sampler,
             req.scheduler,
             req.steps,
@@ -318,6 +318,7 @@ impl<B: Backend> Engine<B> {
                 ensure!(progress(step, req.steps), "cancelled");
                 Ok(())
             },
+            |grid| net.gpu.dpm_coefficients(grid),
         )?;
         drop((branches, rope));
         let denoise = start.elapsed();

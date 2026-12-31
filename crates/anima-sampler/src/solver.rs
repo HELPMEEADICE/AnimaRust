@@ -162,7 +162,46 @@ pub fn sample(
     predict: &mut Predict<'_>,
     after: &mut After<'_>,
 ) -> Result<Vec<f32>> {
+    sample_with_math(
+        sampler,
+        scheduler,
+        steps,
+        shift,
+        initial,
+        noise,
+        predict,
+        after,
+        |_| Ok(None),
+    )
+}
+
+/// Evaluate all DPM++ 2M log-time coefficients in the selected device's
+/// math library in a single call. The callback sees only positive sigmas.
+/// Returning None selects the portable scalar calculation used by sample.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_with_math(
+    sampler: Sampler,
+    scheduler: Scheduler,
+    steps: usize,
+    shift: f32,
+    initial: Vec<f32>,
+    noise: &mut dyn FnMut(usize) -> Vec<f32>,
+    predict: &mut Predict<'_>,
+    after: &mut After<'_>,
+    math: impl FnOnce(&[f32]) -> Result<Option<Vec<[f32; 3]>>>,
+) -> Result<Vec<f32>> {
     let mut times = sigmas(scheduler, steps, shift)?;
+    let coeff = if sampler == Sampler::Dpm2m && steps > 1 {
+        math(&times[..steps])?
+    } else {
+        None
+    };
+    if let Some(grid) = &coeff {
+        ensure!(
+            grid.len() == steps - 1 && grid.iter().flatten().all(|v| v.is_finite()),
+            "invalid DPM++ coefficient table"
+        );
+    }
     if sampler == Sampler::DpmSde {
         times[0] = shifted(1. - 1e-4, shift);
         ensure!(
@@ -207,14 +246,23 @@ pub fn sample(
                 denoise(&x, &mut v, s);
                 // Keep the log-time construction and expm1. Using a ratio
                 // followed by subtraction is inaccurate for close endpoints.
-                let now = -s.ln();
-                let next = -t.ln();
-                let h = next - now;
-                let a = (-next).exp() / (-now).exp();
-                let b = dpm_weight(h);
+                let [a, b, k] = if let Some(grid) = &coeff {
+                    grid[i]
+                } else {
+                    let now = -s.ln();
+                    let next = -t.ln();
+                    let h = next - now;
+                    let a = (-next).exp() / (-now).exp();
+                    let b = dpm_weight(h);
+                    let k = if i == 0 {
+                        0.
+                    } else {
+                        let r = (now + times[i - 1].ln()) / h;
+                        1. / (2. * r)
+                    };
+                    [a, b, k]
+                };
                 if let Some(old) = previous {
-                    let r = (now + times[i - 1].ln()) / h;
-                    let k = 1. / (2. * r);
                     for ((xi, &d), last) in x.iter_mut().zip(&v).zip(old) {
                         *xi = a * *xi + b * ((1. + k) * d - k * last);
                     }
@@ -257,6 +305,27 @@ pub fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_coefficients_are_checked_before_prediction() {
+        for table in [vec![], vec![[1., f32::NAN, 0.]]] {
+            let r = sample_with_math(
+                Sampler::Dpm2m,
+                Scheduler::Uniform,
+                2,
+                1.,
+                vec![1.],
+                &mut |_| unreachable!(),
+                &mut |_, _, _| unreachable!(),
+                &mut |_, _| unreachable!(),
+                |grid| {
+                    assert_eq!(grid, [1., 0.5]);
+                    Ok(Some(table))
+                },
+            );
+            assert!(r.is_err());
+        }
+    }
 
     #[test]
     fn dpm_weight_rounding() {

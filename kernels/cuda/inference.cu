@@ -1,4 +1,15 @@
 // NVRTC, no CUDA include path required. All activations are row major.
+// Match the device scalar operations of the DPM++ 2M normal grid. The
+// last update is a direct denoise and never takes the logarithm of zero.
+extern "C" __global__ void dpm_coefficients(const float *grid,float *out,int n) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    float now=-logf(grid[i]), next=-logf(grid[i+1]), h=next-now;
+    out[3*i]=expf(-next)/expf(-now);
+    out[3*i+1]=-expm1f(-h);
+    out[3*i+2]=i?1.f/(2.f*((now+logf(grid[i-1]))/h)):0.f;
+}
+
 extern "C" __global__ void pack(const float *x, unsigned short *y, unsigned len) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<len) asm("cvt.rn.f16.f32 %0, %1;" : "=h"(y[i]) : "f"(x[i]));

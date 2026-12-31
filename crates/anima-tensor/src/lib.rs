@@ -97,6 +97,11 @@ pub trait Backend {
         let table = spatial_table(phases)?;
         self.upload(&table)
     }
+    /// Coefficients [state, denoised, history] for adjacent positive sigmas.
+    /// None selects the sampler's host math on this backend.
+    fn dpm_coefficients(&self, _grid: &[f32]) -> Result<Option<Vec<[f32; 3]>>> {
+        Ok(None)
+    }
     /// Cosmos sinusoidal time input, before either modulation branch.
     fn time_features(&self, t: f32) -> Result<Self::Buf> {
         anyhow::ensure!(t.is_finite(), "invalid time");

@@ -265,6 +265,36 @@ impl Backend for Cuda {
             Ok(self.track(Data::Float(dst)))
         }
     }
+    fn dpm_coefficients(&self, grid: &[f32]) -> Result<Option<Vec<[f32; 3]>>> {
+        ensure!(
+            (2..=1 << 24).contains(&grid.len())
+                && grid
+                    .windows(2)
+                    .all(|w| w[0].is_finite() && w[0] > w[1] && w[1] > 0.),
+            "invalid DPM++ sigma grid"
+        );
+        let n = grid.len() - 1;
+        let f = self.module.load_function("dpm_coefficients")?;
+        let input = self.stream.clone_htod(grid)?;
+        // SAFETY: n+1 ordered, positive entries. One thread writes three
+        // coefficients for each interval, with a guarded history lookup.
+        unsafe {
+            let mut output = self.stream_alloc::<f32>(n * 3)?;
+            self.stream
+                .launch_builder(&f)
+                .arg(&input)
+                .arg(&mut output)
+                .arg(&(n as i32))
+                .launch(LaunchConfig::for_num_elems(n as u32))?;
+            Ok(Some(
+                self.stream
+                    .clone_dtoh(&output)?
+                    .chunks_exact(3)
+                    .map(|a| [a[0], a[1], a[2]])
+                    .collect(),
+            ))
+        }
+    }
     fn time_features(&self, t: f32) -> Result<Self::Buf> {
         ensure!(t.is_finite(), "invalid time");
         let f = self.module.load_function("timestep")?;
@@ -726,6 +756,12 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn gpu() -> Result<()> {
         let gpu = Cuda::new(0)?;
+        // CUDA Forge reference for the first two Normal intervals. In the
+        // second interval host logf differs by one ULP on Windows.
+        let grid = [1., f32::from_bits(0x3f729225), f32::from_bits(0x3f61fe60)];
+        let coeff = gpu.dpm_coefficients(&grid)?.unwrap();
+        assert_eq!(coeff[1], [0.9316603, 0.06833971, 0.65685254]);
+        assert!(gpu.dpm_coefficients(&[1., 0.]).is_err());
         let x = gpu.upload(&[1.; 512])?;
         let weights = gpu.upload(&[2.; 128])?;
         let trig = gpu.spatial_angles(&[0.; 128])?;
