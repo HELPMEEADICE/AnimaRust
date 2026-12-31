@@ -270,7 +270,61 @@ pub(super) fn parse(file: &[u8]) -> Result<BTreeMap<String, Tensor>> {
         end = t.bytes.end;
         t.bytes = t.bytes.start + start..t.bytes.end + start;
     }
+    restore_video_convolutions(&mut catalog)?;
     Ok(catalog)
+}
+
+/// sd.cpp folds the two channel axes of 5-D video convolutions into a
+/// single dimension to fit GGML's four-axis limit. The output bias provides
+/// the missing factor. Normal image convolutions already have that axis.
+fn restore_video_convolutions(catalog: &mut BTreeMap<String, Tensor>) -> Result<()> {
+    if !matches!(
+        catalog.get("conv2.weight").map(|t| t.shape.as_slice()),
+        Some([256, 1, 1, 1])
+    ) || !matches!(
+        catalog
+            .get("decoder.conv1.weight")
+            .map(|t| t.shape.as_slice()),
+        Some([6144, 3, 3, 3])
+    ) {
+        return Ok(());
+    }
+    let mut restored = Vec::new();
+    for (name, t) in catalog.iter() {
+        let Some(p) = name.strip_suffix(".weight") else {
+            continue;
+        };
+        if !(matches!(p, "conv1" | "conv2")
+            || p.starts_with("encoder.")
+            || p.starts_with("decoder."))
+        {
+            continue;
+        }
+        let [oi, time, h, w] = t.shape[..] else {
+            continue;
+        };
+        let Some([out]) = catalog
+            .get(&format!("{p}.bias"))
+            .map(|t| t.shape.as_slice())
+        else {
+            continue;
+        };
+        if oi == *out {
+            continue;
+        }
+        ensure!(
+            *out > 0 && oi.is_multiple_of(*out) && matches!(time, 1 | 3) && h == w,
+            "{name}: cannot recover video convolution channels"
+        );
+        restored.push((name.clone(), vec![*out, oi / out, time, h, w]));
+    }
+    for (key, shape) in restored {
+        catalog
+            .get_mut(&key)
+            .context("missing VAE convolution")?
+            .shape = shape;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
