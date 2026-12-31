@@ -85,3 +85,9 @@ GPU 为 RTX 4080 SUPER，驱动 621.14，参考使用 PyTorch 2.10.0+cu130。Qwe
 - Vulkan 单后端构建 `c56a677041ea3c01e274a5e9e207e60782166451022a3e1e63a17fc24f0694b5`
 
 验收期间存在并发任务和磁盘转储。上表只比较数值，性能测试应关闭转储并独占 GPU。
+
+## 其他分辨率与采样器的诊断
+
+CUDA 标准版还做了 [384×256 的 Euler A / Simple 测试](validation/diagnostic-euler-a.csv)，8 步、shift 3、CFG 4、CPU 随机源、seed 1234。两端独立生成噪声，包括每一步的随机增量。参考与 CLI 都可通过附加 `--sampler euler-a --scheduler simple --steps 8 --width 384 --height 256 --shift 3` 并去掉 `--noise` 来复现，需替换原有的步数和尺寸选项。
+
+此组未通过上述 512×512 Euler 的阈值。初始噪声最大绝对误差 2.38e-7，首步正向速度相对 RMSE 0.000132，末步 latent 相对 RMSE 0.010135。VAE 相对 RMSE 0.092452 超过 0.08，RGB 为 31.478 dB 和 0.945681，分别低于 32 dB、0.95。这组结果尚需对照相同 VAE 输入并隔离随机增量、采样和解码误差。DPM++ 2M 和 SDE 暂仅完成积分器轨迹对照。
