@@ -5,11 +5,11 @@ use half::f16;
 #[derive(Clone, Copy, Debug)]
 pub enum Op {
     /// X[m,k] @ W[n,k].T
-    Gemm { m:usize, n:usize, k:usize },
+    Gemm { m: usize, n: usize, k: usize },
     /// X + alpha * Y[i % width]
-    Add { width:usize, alpha:f32 },
+    Add { width: usize, alpha: f32 },
     /// X + Y * Z[2*width+i%width]
-    Gate { width:usize },
+    Gate { width: usize },
     /// X * sigmoid(X)
     Silu,
     /// X * sigmoid(X) * Y
@@ -17,27 +17,179 @@ pub enum Op {
     /// Exact Gaussian error linear unit
     Gelu,
     /// rmsnorm(X) * Y, contiguous width, epsilon inside sqrt
-    Rms { width:usize, eps:f32 },
+    Rms { width: usize, eps: f32 },
     /// Layer norm X, eps=1e-6, then *(1+Y[width..]) + Y[..width]
-    Ada { width:usize },
+    Ada { width: usize },
     /// X[seq,heads,dim] rotate_half (split halves), Y[seq,dim] = cat(cos,sin)
-    Rope { heads:usize, dim:usize },
+    Rope { heads: usize, dim: usize },
     /// Q,K,V [seq, heads, dim], GQA k/v heads=kv, scale=1/sqrt(dim)
-    Attention { q:usize, k:usize, heads:usize, kv:usize, dim:usize, causal:bool },
+    Attention {
+        q: usize,
+        k: usize,
+        heads: usize,
+        kv: usize,
+        dim: usize,
+        causal: bool,
+    },
     /// X[h,w,c] nearest upsample by factor (1 or 2) then 3x3 im2col padding=1.
     /// Return [h*factor,w*factor,3,3,c] in row-major order.
-    Im2Col { h:usize,w:usize,c:usize,factor:usize },
+    Im2Col {
+        h: usize,
+        w: usize,
+        c: usize,
+        factor: usize,
+        offset: usize,
+    },
     /// X[rows,stride] -> X[:,start..start+width]
-    Slice { stride:usize,start:usize,width:usize },
+    Slice {
+        stride: usize,
+        start: usize,
+        width: usize,
+    },
 }
 
 pub trait Backend {
     type Buf: Clone;
-    fn upload(&self, data:&[f32]) -> Result<Self::Buf>;
-    fn weight(&self, data:&[f16]) -> Result<Self::Buf>;
-    fn read(&self, buf:&Self::Buf, len:usize) -> Result<Vec<f32>>;
-    fn run(&self, op:Op, args:&[&Self::Buf], len:usize) -> Result<Self::Buf>;
+    fn upload(&self, data: &[f32]) -> Result<Self::Buf>;
+    fn weight(&self, data: &[f16]) -> Result<Self::Buf>;
+    fn read(&self, buf: &Self::Buf, len: usize) -> Result<Vec<f32>>;
+    fn run(&self, op: Op, args: &[&Self::Buf], len: usize) -> Result<Self::Buf>;
+    fn concat(&self, chunks: &[(&Self::Buf, usize)]) -> Result<Self::Buf>;
     fn sync(&self) -> Result<()>;
     /// Currently allocated and high-water bytes tracked by the runtime.
-    fn memory(&self) -> (u64,u64);
+    fn memory(&self) -> (u64, u64);
+}
+
+impl Op {
+    /// Reject malformed commands before entering driver code. Sizes are element
+    /// counts. A true flag means packed half. Shaders use signed 32-bit offsets.
+    pub fn validate(&self, inputs: &[(usize, bool)], len: usize) -> Result<()> {
+        use Op::*;
+        use anyhow::ensure;
+        let limit = i32::MAX as usize;
+        ensure!(len > 0 && len <= limit, "invalid output size {len}");
+        let product = |dims: &[usize]| -> Result<usize> {
+            dims.iter().try_fold(1usize, |a, &b| {
+                a.checked_mul(b)
+                    .filter(|&x| x > 0 && x <= limit)
+                    .ok_or_else(|| anyhow::anyhow!("invalid dimensions {dims:?}"))
+            })
+        };
+        let (sizes, count) = match *self {
+            Gemm { m, n, k } => {
+                ensure!(len == product(&[m, n])?, "matrix output shape mismatch");
+                ([product(&[m, k])?, product(&[n, k])?, 0], 2)
+            }
+            Add { width, alpha } => {
+                ensure!(
+                    width > 0 && len.is_multiple_of(width) && alpha.is_finite(),
+                    "invalid broadcast"
+                );
+                ([len, width, 0], 2)
+            }
+            Gate { width } => {
+                ensure!(width > 0 && len.is_multiple_of(width), "invalid gate");
+                ([len, len, product(&[3, width])?], 3)
+            }
+            Silu | Gelu => ([len, 0, 0], 1),
+            Swiglu => ([len, len, 0], 2),
+            Rms { width, eps } => {
+                ensure!(
+                    width > 0 && len.is_multiple_of(width) && eps.is_finite() && eps >= 0.,
+                    "invalid rmsnorm"
+                );
+                ([len, width, 0], 2)
+            }
+            Ada { width } => {
+                ensure!(width > 0 && len.is_multiple_of(width), "invalid layer norm");
+                ([len, product(&[2, width])?, 0], 2)
+            }
+            Rope { heads, dim } => {
+                ensure!(
+                    dim.is_multiple_of(2) && len.is_multiple_of(product(&[heads, dim])?),
+                    "invalid rotary embedding"
+                );
+                ([len, len / heads, 0], 2)
+            }
+            Attention {
+                q,
+                k,
+                heads,
+                kv,
+                dim,
+                causal,
+            } => {
+                ensure!(
+                    len == product(&[q, heads, dim])?
+                        && kv > 0
+                        && heads.is_multiple_of(kv)
+                        && (!causal || q == k),
+                    "invalid attention shape"
+                );
+                let v = product(&[k, kv, dim])?;
+                ([len, v, v], 3)
+            }
+            Im2Col {
+                h,
+                w,
+                c,
+                factor,
+                offset,
+            } => {
+                let pix = product(&[h, w, factor, factor])?;
+                let patch = product(&[9, c])?;
+                ensure!(
+                    (1..=2).contains(&factor)
+                        && len.is_multiple_of(patch)
+                        && offset < pix
+                        && len / patch <= pix - offset,
+                    "invalid convolution tile"
+                );
+                ([product(&[h, w, c])?, 0, 0], 1)
+            }
+            Slice {
+                stride,
+                start,
+                width,
+            } => {
+                ensure!(
+                    width > 0
+                        && start < stride
+                        && width <= stride - start
+                        && len.is_multiple_of(width),
+                    "invalid row slice"
+                );
+                ([product(&[len / width, stride])?, 0, 0], 1)
+            }
+        };
+        ensure!(inputs.len() == count, "wrong operand count for {self:?}");
+        for (i, &(size, half)) in inputs.iter().enumerate() {
+            ensure!(
+                size >= sizes[i] && half == (matches!(self, Gemm { .. }) && i == 1),
+                "operand {i} size/type mismatch for {self:?}, expected at least {} elements, got {size}",
+                sizes[i]
+            );
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_bad_buffers() {
+        let op = Op::Gemm { m: 3, n: 4, k: 2 };
+        assert!(op.validate(&[(6, false), (8, true)], 12).is_ok());
+        assert!(op.validate(&[(5, false), (8, true)], 12).is_err());
+        assert!(op.validate(&[(6, false), (8, false)], 12).is_err());
+        assert!(
+            Op::Gemm {
+                m: usize::MAX,
+                n: 4,
+                k: 2
+            }
+            .validate(&[], 1)
+            .is_err()
+        );
+    }
 }
