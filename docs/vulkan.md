@@ -11,12 +11,35 @@ cargo build --release -p anima-cli --no-default-features --features vulkan
 
 生成时指定 `--backend vulkan --device 0`。设备列表优先列出独立 GPU，过滤 Vulkan CPU 实现。要求 Vulkan 1.1、计算队列、每工作组至少 256 个调用，且 X 维支持 256 个调用。单个缓冲区受设备的 `maxStorageBufferRange` 限制。设备不满足要求时会报错。
 
+默认设置优先考虑吞吐量。要复测 Forge 的逐步输出，使用 `--backend vulkan --vulkan-precise` 或 Rust 的 `Vulkan::with_precision(index, true)`。精确模式需要 32 通道子组、子组算术和交换、FP16 协作矩阵的 16×16×16 和 16×8×8 两种形状、FP32 累加、至少 20 KiB 共享内存。设备缺少能力时明确报错。精确模式用于缩小与特定参考实现的数值差异，无法保证任意模型、驱动及分辨率的逐位一致性。
+
 ## 计算路径
 
 - 模型、激活和权重进入相同的 `Backend` 接口。FP32 激活仅在进入矩阵乘法时舍入为 FP16，累加和残差使用 FP32。通用 GEMM 的工作组为 16×16，每个线程计算 4×4 输出，步进为 16 个输入通道。两个操作数打包后写入共享内存，保证着色器编译器无法直接消去半精度舍入。
 - INT8 ConvRot 按 256 个特征分组，在共享内存执行四级 Hadamard 旋转。GEMM 直接读取带符号字节和逐行缩放系数。Q8_0、Q4_K、Q5_K、Q6_K 也在 GEMM 分块读取时解包，量化矩阵常驻数据保持紧凑。布局依据 GGML 的 [块定义](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h) 和 [参考解码](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-quants.c)。
 - 注意力通过在线 softmax 累加，避免生成完整的序列长度平方矩阵。32 通道子组支持算术归约时，按 64、128、384 三种 head dimension 编译专用内核。相邻子组计算同一个头的相邻查询，复用 K/V 缓存。其他宽度使用工作组共享内存归约，最大支持 384。Intel UHD 770 在驱动 101.6129 上执行 384 维专用内核时出现部分输出缺失，因此 Intel GPU 在该维度上使用通用归约。
-- 通过 `--features vulkan,anima-vulkan/cooperative-matrix` 可以在独立 CLI 构建中启用实验性 [VK_KHR_cooperative_matrix](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_cooperative_matrix.html)。运行时检查 FP16 算术、Vulkan 内存模型、32 通道子组和设备枚举的 16×16×16 FP16 乘数、FP32 累加矩阵。只对 M、N 均为 64 的倍数且 K 为 16 的倍数的 FP16 GEMM 启用。量化权重、其他形状及不支持的设备继续走通用 GPU 内核。该功能默认关闭。
+- 在 NVIDIA 设备上，后端自动检测 [VK_KHR_cooperative_matrix](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_cooperative_matrix.html)、FP16 算术、Vulkan 内存模型、32 通道子组和设备枚举的 16×16×16 FP16 乘数、FP32 累加矩阵。其他厂商的设备可在构建时用 `--features vulkan,anima-vulkan/cooperative-matrix` 试用同样的能力检测。设置 `ANIMA_VULKAN_PORTABLE=1` 可在进程内强制选择通用 GPU 路径。库调用者可通过 `Vulkan::cooperative_matrix()` 查询设备执行路径。
+- 启用协作矩阵后，FP16 GEMM 需要 M 大于 1，N 为 64 的倍数，K 为 32 的倍数。每个工作组计算 64×64 输出，以 16 字节向量读取权重，分块存入共享内存。每行 32 个半精度数后留出一个向量的填充，避免相邻行总是访问相同存储组。N 不超过 8192 时，允许 M 的最后一个分块不足 64 行，设备分配留出写回空间，对外仅暴露原始逻辑长度。量化权重、其他形状及不支持的设备继续走通用 GPU 内核。
+- 输入投影 K=68 使用专用加载。最前面的四个通道与四个零组成第一个分组，最后一个不完整分块仍保留所有有效值。时间嵌入和调制层的单行投影采用 8、16 或 32 通道的并行点积。
+- 默认路径对 128 维非因果注意力使用 FP32 分块内核。每个子组计算同一头的四行查询，每次读取两行键和值并更新在线 softmax。查询数不能被 4 整除或键数为奇数时沿用单行子组内核。
+
+### 精确模式
+
+支持 16×8×8 的设备默认在不超过 64 个查询和 64 个键的等头数文本适配器注意力中使用补偿乘积。精确模式进一步将其用于 DiT 的 128 维等头数非因果注意力，并为已测尺寸选取与参考对应的 K 轴分段方式。每个子组以 16 个查询为单位分块处理 64 或 128 个键及其值，在线合并最大值、分母及未归一化的输出。
+
+补偿乘积将每个 FP32 输入拆为高位和余数。在 FP32 累加器中依次加入余数乘高位、高位乘余数、高位乘高位三项。每项均使用两次互补掩码的 16×8×8 FP16 协作矩阵乘法，重现参考端 TF32 每四个乘积的舍入位置。用二次幂动态调整输入范围，softmax 权重单独放大 32768 倍，减小极小概率下溢的影响。内核与验证方法见 [SDPA](sdpa.md)。
+
+精确模式的额外乘加、共享内存访问和分段求和增加了耗时。可通过 `Vulkan::compensated_attention(dim)` 查看设备是否启用了对应宽度的内核。运行时 `ANIMA_VULKAN_SDPA=1` 等同于 CLI 的精确模式开关，`ANIMA_VULKAN_SDPA=0` 可在默认模式中关闭文本适配器补偿乘积以复测前一路径。
+
+### 文本与归一化的舍入顺序
+
+支持协作矩阵和 32 通道子组交换的设备还启用下列路径。
+
+- 连续四个标量组成一次向量读取，AdaLN 使用 Welford 均值和平方差合并。仅当每个线程处理的元素数相同时启用该 AdaLN 路径。RMSNorm 可处理向量末尾的空线程。
+- 位置表在 GPU 上按象限约减角度。Qwen 的频率根据拆成两个 FP32 的 `log2(theta)` 求幂，适配器只上传在主机生成的 32 项逆频率常量。Qwen 和适配器分别使用融合和分离的旋转乘加。
+- Qwen 的短因果注意力由一个子组计算一行，Q/K 对称缩放。2 至 16 个词元时将点积分成 16 组，值向量分成四段。17 至 32 个词元时按原顺序累加。SiLU 和短序列 softmax 在求指数前约减参数，并用余数修正浮点除法。
+- 17 至 32 行、输出宽度 1024、输入宽度 2048 或 3072 的 Qwen 投影分两段沿 K 轴并行求积，以 FP32 相加。在当前机器上，直接累加整行与参考结果的最大绝对差为 9.06×10⁻⁶，分两段求积后首层输出投影完全一致。该求和顺序取自 RTX 4080 SUPER 上的 PyTorch 2.10 对照，其他驱动、矩阵尺寸和设备可能选择不同的归约算法。
+- DiT 的融合 RMSNorm 和 RoPE 将 128 个元素分成四组。先合并每个 32 元素分组内的平方和，再合并组间结果。调制与门控残差保持独立舍入。DPM++ 2M 在设备端计算非零 sigma 区间的三项 FP32 系数。在 RTX 4080 SUPER 上，Normal、Uniform、Simple、Karras 共 52,052 个采样区间的 156,156 个系数均与 PyTorch CUDA 参考逐位相等。
 
 ## 显存与同步
 
@@ -40,16 +63,42 @@ cargo run --release -p anima-vulkan --example bench -- 0
 cargo run --release -p anima-vulkan --features cooperative-matrix --example bench -- 0
 ```
 
-测试需要真实 GPU。两种构建都在 RTX 4080 SUPER 和 Intel UHD 770 上完成了算子差分。RTX 在实验构建中启用了协作矩阵，Intel 使用通用 GPU 路径。测试覆盖不整齐的矩阵边缘、符号扩展、分组旋转、全部 GGML 码位、GQA 与因果掩码、调制、分块卷积索引、600 次连续上传及内存池清理。微基准先预热并检查结果，循环末尾同步。微基准无法代表端到端生成用时。
+测试需要真实 GPU。RTX 4080 SUPER 自动启用协作矩阵，Intel UHD 770 使用通用 GPU 路径。测试覆盖不整齐的矩阵边缘、符号扩展、分组旋转、全部 GGML 码位、GQA 与因果掩码、分块注意力的查询和键边界、调制、分块卷积索引、600 次连续上传及内存池清理。微基准先预热并检查结果，循环末尾同步。微基准无法代表端到端生成用时。
 
-默认 Vulkan 构建在 RTX 4080 SUPER 上完成了标准版、2.9B、2.9B INT8 ConvRot 三个真实权重及分别开启风格 LoRA 的 512×512 固定噪声逐层比较。六次均通过 [数值验证](numerical-validation.md) 中的判据。
+Vulkan 通用路径在 RTX 4080 SUPER 上完成了标准版、2.9B、2.9B INT8 ConvRot 三个真实权重及分别开启风格 LoRA 的 512×512 固定噪声逐层比较。六次均通过 [数值验证](numerical-validation.md) 中的判据。
+
+开发过程中，标准版 384×256、8 步、CFG 4、shift 3、种子 1234 的精确模式在 RTX 4080 SUPER 上通过了两条原始噪声轨迹。Euler A / Simple 的八次 latent 均逐值相等，最终 PSNR 57.093 dB、SSIM 0.999673。DPM++ 2M / Normal 的前五次 latent 逐值相等，第八步相对 RMSE 为 0.003304，最终 PSNR 51.043 dB、SSIM 0.999473。两条轨迹的正负文本、适配器输出、首个模型预测均逐值相等。图像仍有 VAE 等阶段的浮点差异。
 
 早期协作矩阵内核在 RTX 4080 SUPER（驱动 621.14）上通过短算子测试后，仍会在整图生成中触发 `nvgpucomp64.dll` 编译器工作线程的访问异常。当前内核只处理完整 FP16 分块，避免在该着色器中混入量化解码和不完整分块的写回条件。标准版 512×512、12 步的全层比较和 PNG 回读已通过，PSNR 40.610 dB，SSIM 0.992067。相同规格连续三张的基准运行也已正常完成。变更协作矩阵内核时，应在有参考转储的环境同时复测完整推理与连续生成。
 
+## 512×512 整图对照
+
+提交 `057909a` 包含新的向量化 GEMM 和四行查询注意力。在 RTX 4080 SUPER 上，标准版、2.9B、INT8 ConvRot 的 12 步 Euler 逐层验证通过，最终 PSNR 分别为 38.271、41.551、35.166 dB，SSIM 为 0.987269、0.994062、0.977054。384×256 的 8 步 Euler A 和 DPM++ 2M 同时在通用、优化路径超出参考阈值。此处的三组通过结果不适用于短步数采样器。
+
+采用 [同卡基准](benchmark.md) 的模型与参数，使用同一份 Vulkan 独立程序，先运行通用路径，再运行自动选择路径。每组首张写出 PNG，后两张复用文本条件取平均。迭代速度按 24 步除以两张去噪时间之和计算。热运行样本较少，数据仅适用于当前设备与设置。
+
+第二轮对应 `910836e`，含 CFG 两分支共享前段和 Qwen 文本对齐。该轮自动选择路径的 512×512 标准图为 40.028 dB、SSIM 0.992139，正负文本嵌入在这条轨迹上逐值相等。热去噪吞吐较同程序的通用路径提高到 3.73 倍。这里记录的是两次开发检查点，后续算子变更需独立测量。
+
+| 计量 | 第一轮通用 | 第一轮自动 | 第二轮通用 | 第二轮自动 |
+| --- | ---: | ---: | ---: | ---: |
+| 启动至首张 PNG，秒 | 16.811 | 9.318 | 16.753 | 8.088 |
+| 第二张去噪，秒 | 12.183 | 3.722 | 11.622 | 3.087 |
+| 第三张去噪，秒 | 12.301 | 3.784 | 11.684 | 3.168 |
+| 热运行去噪，秒 | 12.242 | 3.753 | 11.653 | 3.128 |
+| 热运行迭代速度，it/s | 0.980 | 3.198 | 1.030 | 3.837 |
+| 热运行整张，秒 | 12.434 | 3.926 | 11.881 | 3.289 |
+| 进程峰值工作集，MiB | 5173 | 5175 | 5162 | 5158 |
+| 后端跟踪分配峰值，MiB | 6711 | 6711 | 6711 | 6710 |
+
 ```powershell
-cargo build --release -p anima-cli --no-default-features --features vulkan,anima-vulkan/cooperative-matrix
-./tools/matrix.ps1 -Cases standard -Backends vulkan -Out artifacts/coop
+cargo build --release -p anima-cli --no-default-features --features vulkan
+./tools/matrix.ps1 -Cases standard,29,8 -Backends vulkan -Out artifacts/coop
+$env:ANIMA_VULKAN_PORTABLE = '1'
+./tools/benchmark.ps1 -Models "$forge/models" -Cases vulkan -Directory artifacts/portable -Count 3
+Remove-Item Env:ANIMA_VULKAN_PORTABLE
 ./tools/benchmark.ps1 -Models "$forge/models" -Cases vulkan -Directory artifacts/coopbench -Count 3
 ```
+
+## Intel 集成显卡
 
 Intel UHD Graphics 770（驱动 101.6129）使用通用 Vulkan 独立构建，直接加载 `anima-base-v1.0-Q4_K_S.gguf`（混合 Q4_K 和 Q5_K）、Qwen3 0.6B 和 Qwen Image VAE。256×256、Euler、Uniform、2 步、CFG 4、shift 1、种子 1234 的运行完成了 PNG 输出，跟踪到的分配峰值为 3299.57 MiB。45 份转储均为有限值，PNG 与 RGB 转储逐值相等。与相同提示词和外置 Qwen3 编码器的参考比较，正负提示词的两组 token ID 均完全一致，正负文本嵌入的余弦相似度分别为 0.99999960 和 0.99999995。此项仅验证 Intel 设备运行和文本编码。GGUF 整图的同权重参考差分、AMD 设备以及协作矩阵构建下其余模型的整图数值比较仍需独立验证。
