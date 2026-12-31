@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 pub use gguf::GgmlBlock;
 pub use lora::{Layer, Lora, load_lora, parse_tags};
-pub use quant::Int8;
+pub use quant::{Fp8, Int8};
 
 #[derive(Debug)]
 struct Tensor {

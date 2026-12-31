@@ -8,7 +8,77 @@ pub struct Int8<'a> {
     pub group: usize,
 }
 
+/// Raw row-major FP8 bytes. Each element is multiplied by its output row's
+/// scale. The format is E4M3FN unless `e5m2` is true.
+pub struct Fp8<'a> {
+    pub data: &'a [u8],
+    pub scales: Vec<f32>,
+    pub e5m2: bool,
+}
+
 impl Weights {
+    /// Return a borrowed packed matrix. Non-matrices and non-FP8 tensors are
+    /// not candidates for this GEMM path.
+    pub fn packed_fp8(&self, name: &str) -> Result<Option<Fp8<'_>>> {
+        let t = self.tensor(name)?;
+        if !matches!(t.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2) || t.shape.len() != 2 {
+            return Ok(None);
+        }
+        Ok(Some(self.fp8_view(name, t)?))
+    }
+
+    fn fp8_view(&self, name: &str, t: &Tensor) -> Result<Fp8<'_>> {
+        let data = self.raw(name)?;
+        ensure!(!data.is_empty(), "{name}: empty fp8 tensor");
+        let rows = t.shape.first().copied().unwrap_or(1);
+        let e5m2 = t.dtype == Dtype::F8_E5M2;
+        let prefix = name.strip_suffix(".weight").unwrap_or(name);
+        let desc = format!("{prefix}.comfy_quant");
+        if let Some(q) = self.tensors.get(&desc) {
+            ensure!(
+                q.bytes.len() <= 65536 && q.dtype == Dtype::U8 && q.block.is_none(),
+                "{name}: invalid comfy_quant descriptor"
+            );
+            let info: Value = serde_json::from_slice(self.raw(&desc)?)
+                .with_context(|| format!("{name}: malformed comfy_quant descriptor"))?;
+            let expected = if e5m2 { "float8_e5m2" } else { "float8_e4m3fn" };
+            ensure!(
+                info["format"] == expected,
+                "{name}: expected {expected}, got {}",
+                info["format"]
+            );
+            for (key, val) in info.as_object().context("expected FP8 descriptor object")? {
+                match key.as_str() {
+                    "format" => (),
+                    "full_precision_matrix_mult" if val.is_boolean() => (),
+                    "params" if val.as_object().is_some_and(|p| p.is_empty()) => (),
+                    _ => bail!("{name}: unsupported FP8 descriptor field {key}"),
+                }
+            }
+        }
+        for suffix in [
+            "input_scale",
+            "pre_quant_scale",
+            "weight_scale_2",
+            "weight_scale_inv",
+        ] {
+            ensure!(
+                !self.tensors.contains_key(&format!("{prefix}.{suffix}")),
+                "{name}: unsupported FP8 transform {suffix}"
+            );
+        }
+        ensure!(
+            !(self.tensors.contains_key(&format!("{prefix}.weight_scale"))
+                && self.tensors.contains_key(&format!("{prefix}.scale_weight"))),
+            "{name}: ambiguous FP8 weight scale"
+        );
+        Ok(Fp8 {
+            data,
+            scales: self.scales(name, rows, false)?,
+            e5m2,
+        })
+    }
+
     fn scales(&self, name: &str, rows: usize, required: bool) -> Result<Vec<f32>> {
         for scale in [
             format!("{name}_scale"),
@@ -86,13 +156,10 @@ impl Weights {
     }
 
     pub(super) fn fp8(&self, name: &str) -> Result<Vec<f32>> {
-        let t = self.tensor(name)?;
-        let rows = t.shape.first().copied().unwrap_or(1);
-        let data = self.raw(name)?;
-        ensure!(!data.is_empty(), "{name}: empty fp8 tensor");
-        let scales = self.scales(name, rows, false)?;
+        let Fp8 { data, scales, e5m2 } = self.fp8_view(name, self.tensor(name)?)?;
+        let rows = scales.len();
         let lut: [f32; 256] = std::array::from_fn(|x| {
-            if t.dtype == Dtype::F8_E5M2 {
+            if e5m2 {
                 f16::from_bits((x as u16) << 8).to_f32()
             } else {
                 e4m3(x as u8)

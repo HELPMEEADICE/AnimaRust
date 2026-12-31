@@ -107,6 +107,12 @@ fn integrated_checkpoint_and_scaled_fp8() -> Result<()> {
     data.extend([0x80, 0x3f, 0x3c, 0x00, 0x40]);
     let f = fixture(&data)?;
     let w = Weights::open(f.path())?;
+    let packed = w.packed_fp8("blocks.0.self_attn.k_proj.weight")?.unwrap();
+    assert_eq!(packed.data, [0x38, 0xb8, 0x40, 0x30]);
+    assert_eq!(packed.scales, [2., 3.]);
+    assert!(!packed.e5m2);
+    assert!(w.packed_fp8("model.norm.weight")?.is_none());
+    assert!(w.packed_fp8("decoder.conv1.bias")?.is_none());
     assert_eq!(
         w.f32("blocks.0.self_attn.k_proj.weight")?,
         [2., -2., 6., 1.5]
@@ -115,6 +121,102 @@ fn integrated_checkpoint_and_scaled_fp8() -> Result<()> {
     assert_eq!(w.f32("model.norm.weight")?, [1.]);
     assert_eq!(w.f32("model.layers.0.self_attn.q_norm.weight")?, [2.]);
     assert!(w.f32("unknown").is_err());
+    Ok(())
+}
+
+fn fp8_file(dtype: &str, descriptor: &str, scale: Option<f32>) -> Result<NamedTempFile> {
+    let mut payload = vec![0x3c, 0xbc, 0x40, 0x38];
+    let mut header = serde_json::json!({
+        "net.a.weight":{"dtype":dtype, "shape":[2,2],"data_offsets":[0,4]}
+    });
+    if !descriptor.is_empty() {
+        payload.extend(descriptor.as_bytes());
+        header["net.a.comfy_quant"] = serde_json::json!({
+            "dtype":"U8", "shape":[descriptor.len()], "data_offsets":[4,payload.len()]
+        });
+    }
+    if let Some(v) = scale {
+        let start = payload.len();
+        payload.extend(v.to_le_bytes());
+        header["net.a.weight_scale"] = serde_json::json!({
+            "dtype":"F32","shape":[],"data_offsets":[start,payload.len()]
+        });
+    }
+    let header = header.to_string();
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header.as_bytes());
+    bytes.extend(payload);
+    fixture(&bytes)
+}
+
+#[test]
+fn packed_fp8_scalar_and_unit_scales() -> Result<()> {
+    for (ty, fmt, e5m2) in [
+        ("F8_E4M3", "float8_e4m3fn", false),
+        ("F8_E5M2", "float8_e5m2", true),
+    ] {
+        let desc = serde_json::json!({"format":fmt,"full_precision_matrix_mult":true}).to_string();
+        for (descriptor, scale) in [("", None), (desc.as_str(), Some(2.))] {
+            let file = fp8_file(ty, descriptor, scale)?;
+            let w = Weights::open(file.path())?;
+            let packed = w.packed_fp8("a.weight")?.unwrap();
+            assert_eq!(packed.e5m2, e5m2);
+            let multiplier = scale.unwrap_or(1.);
+            assert_eq!(packed.scales, [multiplier, multiplier]);
+            assert_eq!(packed.data.as_ptr(), w.raw("a.weight")?.as_ptr());
+            let plain = if e5m2 {
+                [1., -1., 2., 0.5]
+            } else {
+                [1.5, -1.5, 2., 1.]
+            };
+            assert_eq!(w.f32("a.weight")?, plain.map(|x| x * multiplier));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_inconsistent_fp8_metadata() -> Result<()> {
+    for desc in [
+        r#"{"format":"float8_e5m2"}"#,
+        r#"{"format":"mxfp8"}"#,
+        r#"{"format":"float8_e4m3fn","convrot":true}"#,
+        r#"{"format":"float8_e4m3fn","params":{"group_size":32}}"#,
+        "{}",
+        "not JSON",
+    ] {
+        let file = fp8_file("F8_E4M3", desc, None)?;
+        let w = Weights::open(file.path())?;
+        assert!(w.packed_fp8("a.weight").is_err());
+        assert!(w.f32("a.weight").is_err());
+    }
+    let file = fp8_file("F8_E4M3", "", Some(f32::NAN))?;
+    let w = Weights::open(file.path())?;
+    assert!(w.packed_fp8("a.weight").is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ANIMA_FP8 pointing to the scaled E4M3 Anima v1.0 file"]
+fn fp8_model() -> Result<()> {
+    let w = Weights::open(&PathBuf::from(std::env::var("ANIMA_FP8")?))?;
+    let mut count = 0;
+    for name in w.names() {
+        if let Some(matrix) = w.packed_fp8(name)? {
+            let shape = w.shape(name).unwrap();
+            assert!(!matrix.e5m2);
+            assert_eq!(matrix.data.len(), shape[0] * shape[1]);
+            assert_eq!(matrix.scales.len(), shape[0]);
+            assert!(
+                matrix
+                    .scales
+                    .iter()
+                    .all(|s| *s == matrix.scales[0] && *s > 0.)
+            );
+            count += 1;
+        }
+    }
+    assert_eq!(count, 250);
     Ok(())
 }
 
