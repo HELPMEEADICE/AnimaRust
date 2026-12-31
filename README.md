@@ -4,6 +4,8 @@ Anima 系列的 Rust 原生文生图引擎。当前为 **0.1.0-dev**，提供命
 
 标准版、2.9B、2.9B INT8 ConvRot 在 RTX 4080 SUPER 的 CUDA、Vulkan 上均已跑通。固定 Euler 样例包含各自开启与关闭 LoRA 的 12 组逐层对照。另有 FP8 E4M3FN、独立 GGUF、三合一 Turbo GGUF 加 LoRA 的双端逐层对照。完整范围见 [兼容矩阵](docs/compatibility.md)。新一轮[逐层复验](docs/regression.md)覆盖 22 组模型与适配器组合。两种 GPU 都已通过起初失败的 Euler A / Simple 与 DPM++ 2M / Normal 用例。Vulkan 使用 `--vulkan-precise` 复现相关测试，范围和残余偏差见[采样器复验](docs/solver-matrix.md)。
 
+Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的加权提示。CUDA 与 Vulkan 精确模式通过 20 组对照。Vulkan 快速模式在一组长提示 DPM++ 2M 测试中未达到原阈值。需要复现时使用支持精确模式的显卡并指定 `--vulkan-precise`。
+
 ## 快速生成
 
 在 PowerShell 中将 `$models` 设为包含三个模型子目录的位置。示例使用本机 Forge 的原始文件。发布包解压后在程序所在目录执行。源码构建时，可将 `$cli` 改为 `./target/release/anima-cli.exe`。
