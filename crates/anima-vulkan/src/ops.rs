@@ -396,6 +396,11 @@ impl Backend for Vulkan {
                         launch!("causal_short", params, subgroups)
                     }
                     (true, 128)
+                        if self.device.aligned && causal && (33..=1024).contains(&k) && q == k =>
+                    {
+                        launch!("causal_long", params, subgroups)
+                    }
+                    (true, 128)
                         if !causal
                             && self.device.cooperative
                             && q.is_multiple_of(4)
@@ -407,8 +412,7 @@ impl Backend for Vulkan {
                         if self.compensated_attention(64)
                             && !causal
                             && heads == kv
-                            && q <= 64
-                            && k <= 64 =>
+                            && (self.device.aligned || (q <= 64 && k <= 64)) =>
                     {
                         launch!("sdpa64", params, grid(q.div_ceil(16) * heads))
                     }

@@ -1,0 +1,48 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Qwen GQA, 33..1024 tokens. Each subgroup owns one query and its
+// unmasked prefix. No sequence-square scores or expanded K/V heads.
+layout(local_size_x=128) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer Q { vec4 query[]; };
+layout(binding=2,std430) readonly buffer K { vec4 key[]; };
+layout(binding=3,std430) readonly buffer V { float value[]; };
+layout(push_constant) uniform Params { uint rows, keys, heads, kv; };
+#include "math.glsl"
+shared float scores[4*1024];
+void main() {
+    uint task=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    uint row=4*task+gl_SubgroupID, lane=gl_SubgroupInvocationID;
+    uint base=row*128, stride=kv*128, offset=(row%heads/(heads/kv))*128;
+    uint n=row<rows ? row/heads+1 : 0, block=1024*gl_SubgroupID;
+    float scale=sqrt(inversesqrt(128.0));
+    float top=-3.402823e38;
+    for(uint j=lane;j<n;j+=32) {
+        float score=0.0;
+        for(uint i=0;i<32;++i) {
+            vec4 a=query[base/4+i]*scale;
+            vec4 b=key[(j*stride+offset)/4+i]*scale;
+            for(uint d=0;d<4;++d) score=fma(a[d],b[d],score);
+        }
+        scores[block+j]=score;
+        top=max(top,score);
+    }
+    for(uint step=16;step>0;step>>=1) top=max(top,subgroupShuffleXor(top,step));
+    precise float total=0.0;
+    for(uint j=lane;j<n;j+=32) {
+        float e=accurate_exp(scores[block+j]-top);
+        scores[block+j]=e;
+        total+=e;
+    }
+    for(uint step=16;step>0;step>>=1) total+=subgroupShuffleXor(total,step);
+    for(uint j=lane;j<n;j+=32) scores[block+j]=accurate_div(scores[block+j],total);
+    // All subgroups must reach the barrier, including those past rows.
+    barrier();
+    if(row>=rows) return;
+    vec4 sum=vec4(0.0);
+    for(uint j=0;j<n;++j) {
+        float p=scores[block+j];
+        for(uint d=0;d<4;++d) sum[d]=fma(p,value[j*stride+offset+lane+d*32],sum[d]);
+    }
+    for(uint d=0;d<4;++d) dst[base+lane+d*32]=sum[d];
+}

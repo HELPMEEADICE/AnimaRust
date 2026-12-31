@@ -36,6 +36,7 @@ fn main() {
         "patch68",
         "attention",
         "causal_short",
+        "causal_long",
         "sdpa64",
         "sdpa128",
         "attention_tile",

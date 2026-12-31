@@ -345,6 +345,39 @@ fn attention(gpu: &Vulkan, dim: usize, causal: bool, q: usize, k: usize, kv: usi
     Ok(())
 }
 
+// Zero queries give a uniform distribution over each causal prefix. Three
+// heads leave an incomplete four-subgroup workgroup for odd row counts.
+fn causal_prefix(gpu: &Vulkan, n: usize) -> Result<()> {
+    let heads = 3;
+    let q = gpu.upload(&vec![0.; n * heads * 128])?;
+    let k = gpu.upload(&sequence(n * 128))?;
+    let mut values = vec![0.; n * 128];
+    for i in 0..n {
+        values[i * 128 + i % 128] = 1.;
+    }
+    let y = gpu.run(
+        Op::Attention {
+            q: n,
+            k: n,
+            heads,
+            kv: 1,
+            dim: 128,
+            causal: true,
+        },
+        &[&q, &k, &gpu.upload(&values)?],
+        n * heads * 128,
+    )?;
+    for (row, actual) in gpu.read(&y, n * heads * 128)?.chunks_exact(128).enumerate() {
+        let count = row / heads + 1;
+        let mut expected = [0.; 128];
+        for (channel, value) in expected.iter_mut().enumerate() {
+            *value = count.saturating_sub(channel).div_ceil(128) as f32 / count as f32;
+        }
+        check(actual, &expected, 1e-7);
+    }
+    Ok(())
+}
+
 fn norm(gpu: &Vulkan, width: usize, ada: bool) -> Result<()> {
     let x = sequence(7 * width);
     let w = sequence(if ada { 3 * width } else { width });
@@ -549,6 +582,13 @@ fn full_compute() -> Result<()> {
                 assert!(precise.compensated_attention(128));
                 attention_tail(&precise)?;
                 attention_padding(&precise)?;
+                for n in [33, 687, 1024] {
+                    causal_prefix(&precise, n)?;
+                }
+                attention(&precise, 128, true, 137, 137, 2)?;
+                for (q, k) in [(65, 64), (17, 687), (781, 65)] {
+                    attention(&precise, 64, false, q, k, 4)?;
+                }
                 for (q, k) in [(17, 65), (31, 128), (16, 129), (19, 384)] {
                     attention(&precise, 128, false, q, k, 4)?;
                 }
