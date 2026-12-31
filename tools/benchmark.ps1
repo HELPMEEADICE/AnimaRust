@@ -5,7 +5,7 @@ param([Parameter(Mandatory)][string]$Models,
       [string[]]$Cases = @("cuda", "online", "vulkan"),
       [int]$Count = 3,
       [ValidateSet("euler","euler-a","dpmpp-2m")][string]$Solver = "euler",
-      [switch]$VulkanPrecise)
+      [switch]$VulkanPrecise, [switch]$VulkanFast)
 $ErrorActionPreference = "Stop"
 [void](New-Item -ItemType Directory -Force $Directory)
 $common = @("--model", "$Models/Stable-diffusion/anima-base-v1.0.safetensors",
@@ -30,6 +30,9 @@ foreach($case in $Cases) {
     }
     foreach ($argument in (@("benchmark","--backend",$backend,"--output","$Directory/$case.png") + $common)) {
         $start.ArgumentList.Add($argument)
+    }
+    if ($VulkanFast -and $backend -eq "vulkan") {
+        $start.ArgumentList.Add("--vulkan-fast")
     }
     if ($VulkanPrecise -and $backend -eq "vulkan") {
         $start.ArgumentList.Add("--vulkan-precise")

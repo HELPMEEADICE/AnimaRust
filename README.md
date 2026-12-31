@@ -24,7 +24,7 @@ $cli = './anima-cli.exe'
     --sampler euler --scheduler uniform --shift 1 --output lake.png
 ```
 
-换用 Vulkan 时设置 `--backend vulkan` 并按 `devices` 选择设备编号。默认优先吞吐量。若需对齐本机参考实现，再加 `--vulkan-precise`。该模式需要支持相应协作矩阵和子组操作的设备，能力不足时会报错。使用三组件整合 GGUF 时可省略 `--text-encoder` 和 `--vae`。独立 GGUF 仍需要外置组件。详见 [权重说明](docs/weights.md)。不附模型权重，使用期间保持模型文件只读。
+换用 Vulkan 时设置 `--backend vulkan` 并按 `devices` 选择设备编号。CLI 对 Euler A 和 DPM++ 2M 会在设备支持时自动启用精确模式，其他采样器默认使用快速路径。`--vulkan-precise` 强制要求精确模式，硬件缺少所需的协作矩阵或子组能力时明确报错。`--vulkan-fast` 则优先吞吐量。两种模式都在 GPU 上执行。使用三组件整合 GGUF 时可省略 `--text-encoder` 和 `--vae`。独立 GGUF 仍需要外置组件。详见 [权重说明](docs/weights.md)。不附模型权重，使用期间保持模型文件只读。
 
 ### 命令与参数
 

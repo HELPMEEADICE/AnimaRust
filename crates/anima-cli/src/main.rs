@@ -52,6 +52,9 @@ struct Options {
     /// Returns an error on devices without the required matrix capabilities.
     #[arg(long)]
     vulkan_precise: bool,
+    /// Prefer throughput over reference rounding for Vulkan DiT attention.
+    #[arg(long, conflicts_with = "vulkan_precise")]
+    vulkan_fast: bool,
     #[arg(long, default_value_t = 0)]
     device: usize,
     #[arg(long)]
@@ -307,13 +310,10 @@ fn main() -> Result<()> {
             }
         }
         Action::Generate(opt) | Action::Benchmark(opt) | Action::Validate(opt) => {
-            let mut opt = opt;
             ensure!(
-                !opt.vulkan_precise || opt.backend == "vulkan",
-                "--vulkan-precise requires --backend vulkan"
+                !(opt.vulkan_precise || opt.vulkan_fast) || opt.backend == "vulkan",
+                "Vulkan precision flags require --backend vulkan"
             );
-            opt.vulkan_precise |= opt.backend == "vulkan"
-                && std::env::var_os("ANIMA_VULKAN_SDPA").is_some_and(|v| v == "1");
             ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
             let start = Instant::now();
             match opt.backend.as_str() {
@@ -326,13 +326,32 @@ fn main() -> Result<()> {
                     start,
                 )?,
                 #[cfg(feature = "vulkan")]
-                "vulkan" => run(
-                    anima_vulkan::Vulkan::with_precision(opt.device, opt.vulkan_precise)?,
-                    &opt,
-                    bench,
-                    validate,
-                    start,
-                )?,
+                "vulkan" => {
+                    use anima_vulkan::Vulkan;
+                    let mut opt = opt;
+                    let configured = std::env::var_os("ANIMA_VULKAN_SDPA");
+                    let sensitive = matches!(
+                        opt.sampler,
+                        anima_model::Sampler::EulerA | anima_model::Sampler::Dpm2m
+                    );
+                    let gpu = if opt.vulkan_precise || opt.vulkan_fast {
+                        Vulkan::with_precision(opt.device, opt.vulkan_precise)?
+                    } else if sensitive && configured.is_none() {
+                        Vulkan::prefer_precision(opt.device)?
+                    } else {
+                        Vulkan::new(opt.device)?
+                    };
+                    opt.vulkan_precise = gpu.compensated_attention(128);
+                    eprintln!(
+                        "Vulkan DiT attention: {}",
+                        if opt.vulkan_precise {
+                            "compensated"
+                        } else {
+                            "standard"
+                        }
+                    );
+                    run(gpu, &opt, bench, validate, start)?
+                }
                 _ => bail!("unavailable backend {}", opt.backend),
             }
         }

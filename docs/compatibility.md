@@ -4,7 +4,7 @@
 
 ## 本轮结果
 
-[22 组模型回归](regression.md)涵盖以下模型、LoRA 和量化组合。两端的 1,322 个校验节点均达到既有误差要求。新增 [Qwen 文本 LoRA](text-lora.md)、[独立 GGUF 与 LoRA](gguf-lora.md)、[原生随机流采样](solver-matrix.md) 对照。短步数 DPM++ 2M 对舍入次序敏感，Vulkan 默认快速模式的 Euler 数值结果不能直接推广至其他求解器。
+[22 组模型回归](regression.md)涵盖以下模型、LoRA 和量化组合。两端的 1,322 个校验节点均达到既有误差要求。新增 [Qwen 文本 LoRA](text-lora.md)、[独立 GGUF 与 LoRA](gguf-lora.md)、[原生随机流采样](solver-matrix.md) 对照。短步数 DPM++ 2M 对舍入次序敏感，Vulkan 快速模式的 Euler 数值结果不能直接推广至其他求解器。CLI 对 Euler A 和 DPM++ 2M 自动检测精确路径的硬件能力。
 
 ## RTX 4080 SUPER 双后端初次复验
 

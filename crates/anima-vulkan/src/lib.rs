@@ -46,7 +46,17 @@ impl Vulkan {
     /// Select the DiT compensated attention and reference GEMM reductions.
     /// An explicit precision request fails on unsupported GPUs.
     pub fn with_precision(index: usize, precise: bool) -> Result<Self> {
-        let device = Device::open(index, precise)?;
+        Self::open(index, Some(precise))
+    }
+
+    /// Prefer compensated attention where hardware permits. Only feature
+    /// availability selects the path. Driver and shader failures propagate.
+    pub fn prefer_precision(index: usize) -> Result<Self> {
+        Self::open(index, None)
+    }
+
+    fn open(index: usize, requested: Option<bool>) -> Result<Self> {
+        let device = Device::open(index, requested)?;
         let queue = RefCell::new(Queue::new(device.clone())?);
         Ok(Self {
             device,

@@ -136,7 +136,7 @@ pub(crate) struct Device {
 }
 
 impl Device {
-    pub fn open(index: usize, precise: bool) -> Result<Rc<Self>> {
+    pub fn open(index: usize, requested: Option<bool>) -> Result<Rc<Self>> {
         let instance = Instance::new()?;
         let (gpu, props, family) = instance
             .gpus()?
@@ -204,11 +204,11 @@ impl Device {
             && subgroup
                 .supported_operations
                 .contains(vk::SubgroupFeatureFlags::SHUFFLE);
+        let available =
+            shuffle && matrix_8 && props.limits.max_compute_shared_memory_size >= 20 * 1024;
+        let precise = requested.unwrap_or(available);
         ensure!(
-            !precise
-                || (shuffle
-                    && matrix_8
-                    && props.limits.max_compute_shared_memory_size >= 20 * 1024),
+            !precise || available,
             "precise Vulkan mode requires 32-lane subgroups with shuffle, 16x16x16 and 16x8x8 FP16 cooperative matrices with FP32 accumulators, and 20 KiB shared memory"
         );
         let mut matrix =
