@@ -72,9 +72,13 @@ impl<B: Backend> Network<B> {
             stream,
         };
         ensure!(
-            matches!(net.dit.blocks("blocks."), 28 | 40 | 52)
+            matches!(net.dit.blocks("blocks."), 28 | 40)
+                && !net
+                    .dit
+                    .names()
+                    .any(|n| n.starts_with("anima_v2_connector."))
                 && net.dit.shape("x_embedder.proj.1.weight") == Some(&[2048, 68]),
-            "expected an Anima 28/40/52-block checkpoint with 2048 hidden channels"
+            "expected 28- or 40-block Anima with 2048 channels. The 3.8B v2 connector is unsupported"
         );
         ensure!(
             net.te().shape("model.embed_tokens.weight") == Some(&[151936, 1024])
@@ -330,6 +334,11 @@ impl<B: Backend> Network<B> {
                     host.insert(name.clone(), data);
                     Ok(w)
                 } else {
+                    if let Some(raw) = src.bf16_bytes(&name)?
+                        && let Some(w) = self.gpu.upload_bf16(raw)?
+                    {
+                        return Ok(w);
+                    }
                     let mut scratch = self.scratch.borrow_mut();
                     src.fill_f16(&name, &mut scratch)?;
                     self.gpu.weight(&scratch)

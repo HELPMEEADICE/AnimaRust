@@ -63,6 +63,7 @@ pub struct Cuda {
     stream: Arc<CudaStream>,
     blas: CudaBlas,
     module: Arc<CudaModule>,
+    staging: std::cell::RefCell<std::collections::HashMap<usize, PinnedHostSlice<u8>>>,
     counter: Counter,
 }
 impl Cuda {
@@ -79,6 +80,7 @@ impl Cuda {
             stream,
             blas,
             module,
+            staging: Default::default(),
             counter: Rc::default(),
         })
     }
@@ -151,6 +153,48 @@ impl Cuda {
 }
 impl Backend for Cuda {
     type Buf = Rc<Allocation>;
+    fn upload_bf16(&self, bytes: &[u8]) -> Result<Option<Self::Buf>> {
+        ensure!(
+            !bytes.is_empty() && bytes.len().is_multiple_of(2) && bytes.len() <= u32::MAX as usize,
+            "invalid BF16 byte count"
+        );
+        let n = (bytes.len() / 2) as u32;
+        let s = &self.stream;
+        let mut staging = self.staging.borrow_mut();
+        // SAFETY: pinned allocations are filled before copying. cudarc's host
+        // event synchronizes reuse. Both device buffers outlive their commands
+        // on the same ordered stream. Every invocation writes exactly n halves.
+        unsafe {
+            if (524288..=33554432).contains(&bytes.len())
+                && !staging.contains_key(&bytes.len())
+                && staging.keys().sum::<usize>() + bytes.len() <= 96 << 20
+            {
+                if let Ok(host) = s.context().alloc_pinned::<u8>(bytes.len()) {
+                    staging.insert(bytes.len(), host);
+                }
+            }
+            let temp = if let Some(host) = staging.get_mut(&bytes.len()) {
+                host.as_mut_slice()?.copy_from_slice(bytes);
+                s.clone_htod(host)?
+            } else {
+                s.clone_htod(bytes)?
+            };
+            let mut out = s.alloc::<f16>(n as usize)?;
+            let f = self.module.load_function("bf16_to_half")?;
+            s.launch_builder(&f)
+                .arg(&temp)
+                .arg(&mut out)
+                .arg(&n)
+                .launch(LaunchConfig::for_num_elems(n))?;
+            Ok(Some(self.track(Data::Half(out))))
+        }
+    }
+    fn trim(&self) -> Result<()> {
+        self.sync()?;
+        self.staging.borrow_mut().clear();
+        Ok(())
+    }
+
     fn available_bytes(&self) -> Option<u64> {
         self.stream
             .context()

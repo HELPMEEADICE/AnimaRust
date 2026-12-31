@@ -74,6 +74,14 @@ pub trait Backend {
     fn run(&self, op: Op, args: &[&Self::Buf], len: usize) -> Result<Self::Buf>;
     fn concat(&self, chunks: &[(&Self::Buf, usize)]) -> Result<Self::Buf>;
     fn sync(&self) -> Result<()>;
+    /// Finish pending work and relinquish reusable idle allocations, if present.
+    fn trim(&self) -> Result<()> {
+        self.sync()
+    }
+    /// Native BF16 file upload. Backends can convert to half inside the device.
+    fn upload_bf16(&self, _bytes: &[u8]) -> Result<Option<Self::Buf>> {
+        Ok(None)
+    }
     /// Currently allocated and high-water bytes tracked by the runtime.
     fn memory(&self) -> (u64, u64);
 }

@@ -101,3 +101,11 @@ extern "C" __global__ void convrot(const float* x,float* out){
     __syncthreads();
     for(int j=i;j<256;j+=64)out[base+j]=a[j]*0.0625f;
 }
+// Bit-exact staged BF16 -> FP32 -> FP16 on all supported architectures.
+extern "C" __global__ void bf16_to_half(const unsigned short* x,unsigned short* y,unsigned n) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n){
+        float value=__uint_as_float(((unsigned)x[i])<<16);
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(y[i]) : "f"(value));
+    }
+}

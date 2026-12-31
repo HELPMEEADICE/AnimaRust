@@ -222,8 +222,12 @@ impl Weights {
         })
     }
 
-    pub fn bf16_bytes(&self,name:&str)->Result<Option<&[u8]>> {
-        if self.tensor(name)?.dtype==Dtype::BF16 {Ok(Some(self.raw(name)?))} else {Ok(None)}
+    pub fn bf16_bytes(&self, name: &str) -> Result<Option<&[u8]>> {
+        if self.tensor(name)?.dtype == Dtype::BF16 {
+            Ok(Some(self.raw(name)?))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn f16(&self, name: &str) -> Result<Vec<f16>> {
