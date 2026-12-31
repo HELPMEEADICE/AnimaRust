@@ -24,6 +24,7 @@ fn main() {
         "point",
         "norm",
         "gemm",
+        "cooperative",
         "attention",
         "attn64",
         "attn128",

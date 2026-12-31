@@ -21,6 +21,42 @@ struct Instance {
 }
 
 impl Instance {
+    fn supports_matrix(&self, gpu: vk::PhysicalDevice) -> Result<bool> {
+        use vk::ComponentTypeKHR as Component;
+        let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+        let mut half = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+        let mut model = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut matrix)
+            .push_next(&mut half)
+            .push_next(&mut model);
+        let mut stages = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut stages);
+        // SAFETY: called only after extension enumeration on the current
+        // instance. All extension feature/property destinations stay alive.
+        let ext = ash::khr::cooperative_matrix::Instance::new(&self._entry, &self.vk);
+        let shapes = unsafe {
+            self.vk.get_physical_device_features2(gpu, &mut features);
+            self.vk.get_physical_device_properties2(gpu, &mut props);
+            ext.get_physical_device_cooperative_matrix_properties(gpu)?
+        };
+        Ok(matrix.cooperative_matrix == vk::TRUE
+            && half.shader_float16 == vk::TRUE
+            && model.vulkan_memory_model == vk::TRUE
+            && stages
+                .cooperative_matrix_supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            && shapes.iter().any(|shape| {
+                shape.scope == vk::ScopeKHR::SUBGROUP
+                    && (shape.m_size, shape.n_size, shape.k_size) == (16, 16, 16)
+                    && shape.a_type == Component::FLOAT16
+                    && shape.b_type == Component::FLOAT16
+                    && shape.c_type == Component::FLOAT32
+                    && shape.result_type == Component::FLOAT32
+                    && shape.saturating_accumulation == vk::FALSE
+            }))
+    }
+
     fn new() -> Result<Self> {
         let info = vk::ApplicationInfo::default()
             .application_name(c"AnimaRust")
@@ -83,6 +119,7 @@ pub(crate) struct Device {
     pub limits: vk::PhysicalDeviceLimits,
     pub subgroup32: bool,
     pub wide_subgroup32: bool,
+    pub cooperative: bool,
     physical: vk::PhysicalDevice,
     memory_budget: bool,
     alloc: RefCell<Option<Allocator>>,
@@ -126,10 +163,6 @@ impl Device {
         }
         let features = vk::PhysicalDeviceFeatures::default()
             .robust_buffer_access(supported.robust_buffer_access == vk::TRUE);
-        let info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queues)
-            .enabled_features(&features)
-            .enabled_extension_names(&enabled);
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
         // SAFETY: query is a Vulkan 1.1 core command and gpu is live.
@@ -145,6 +178,31 @@ impl Device {
             && subgroup
                 .supported_operations
                 .contains(vk::SubgroupFeatureFlags::ARITHMETIC);
+        let matrix_extensions = [
+            ash::khr::cooperative_matrix::NAME,
+            ash::khr::shader_float16_int8::NAME,
+            ash::khr::vulkan_memory_model::NAME,
+        ];
+        let cooperative = cfg!(feature = "cooperative-matrix")
+            && subgroup32
+            && matrix_extensions.iter().all(|&name| has(name))
+            && instance.supports_matrix(gpu)?;
+        let mut matrix =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        let mut half = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
+        let mut model =
+            vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
+        let mut info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_features(&features);
+        if cooperative {
+            enabled.extend(matrix_extensions.iter().map(|name| name.as_ptr()));
+            info = info
+                .push_next(&mut matrix)
+                .push_next(&mut half)
+                .push_next(&mut model);
+        }
+        info = info.enabled_extension_names(&enabled);
         // SAFETY: gpu and family belong to this instance, queue index zero exists.
         let vk = unsafe { instance.vk.create_device(gpu, &info, None)? };
         let dev = Self {
@@ -155,6 +213,7 @@ impl Device {
             // Intel UHD 770 (101.6129) returns incomplete 384-wide rows
             // with the unrolled arithmetic shader. Use workgroup sums there.
             wide_subgroup32: subgroup32 && props.vendor_id != 0x8086,
+            cooperative,
             physical: gpu,
             memory_budget,
             alloc: RefCell::new(None),

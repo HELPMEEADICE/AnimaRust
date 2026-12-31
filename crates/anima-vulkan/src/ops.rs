@@ -101,11 +101,12 @@ impl Backend for Vulkan {
                     _ => 0,
                 };
                 let params = [m as u32, n as u32, k as u32, format_id, 0, 0, 0, 0];
-                launch!(
-                    "gemm",
-                    params,
-                    [n.div_ceil(64) as u32, m.div_ceil(64) as u32, 1]
-                );
+                let tiles = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, 1];
+                if self.cooperative_matrix() && (m | n | k).is_multiple_of(16) {
+                    launch!("cooperative", params, tiles);
+                } else {
+                    launch!("gemm", params, tiles);
+                }
             }
             Rms { width, .. } | Ada { width } => {
                 let (ada, eps) = if let Rms { eps, .. } = op {

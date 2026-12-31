@@ -3,6 +3,9 @@ name = "anima-vulkan"
 version = "0.1.0-dev"
 edition = "2024"
 
+[features]
+cooperative-matrix = []
+
 [dependencies]
 anima-tensor = { path = "../anima-tensor" }
 anyhow = "1"

@@ -45,7 +45,7 @@ fn gemm(gpu: &Vulkan, m: usize, n: usize, k: usize) -> Result<()> {
 }
 
 fn int8(gpu: &Vulkan, group: usize) -> Result<()> {
-    let (m, n, k) = (3, 5, 512);
+    let (m, n, k) = (16, 16, 512);
     let mut x = sequence(m * k);
     let input = gpu.upload(&x)?;
     if group == 256 {
@@ -67,7 +67,7 @@ fn int8(gpu: &Vulkan, group: usize) -> Result<()> {
         }
     }
     let w = (0..n * k).map(|i| (i * 23) as i8).collect::<Vec<_>>();
-    let scales = [0.005, 0.007, 0.009, 0.001, 0.0125];
+    let scales = std::array::from_fn::<_, 16, _>(|i| (i + 1) as f32 / 2000.);
     let packed = w
         .chunks_exact(2)
         .map(|a| f16::from_le_bytes([a[0] as u8, a[1] as u8]))
@@ -97,7 +97,7 @@ fn int8(gpu: &Vulkan, group: usize) -> Result<()> {
 // Multiply identity by packed blocks. Every code and metadata field is
 // independently generated here, so no GPU output is used to set expectations.
 fn ggml(gpu: &Vulkan, ty: u32) -> Result<()> {
-    let (n, k) = (3, 256);
+    let (n, k) = (16, 256);
     let mut bytes = Vec::new();
     let mut expected = vec![0.; k * n];
     let identity = (0..k * k)
@@ -299,6 +299,7 @@ fn full_compute() -> Result<()> {
     for (index, name) in gpus.iter().enumerate() {
         eprintln!("Vulkan {index} {name}");
         let gpu = Vulkan::new(index)?;
+        eprintln!("Cooperative matrix: {}", gpu.cooperative_matrix());
         eprintln!("Available {} MiB", gpu.available_bytes().unwrap() >> 20);
         point(&gpu)?;
         int8(&gpu, 0)?;
@@ -307,6 +308,7 @@ fn full_compute() -> Result<()> {
             ggml(&gpu, ty)?;
         }
         gemm(&gpu, 67, 71, 63)?;
+        gemm(&gpu, 80, 96, 128)?;
         gemm(&gpu, 1, 256, 1024)?;
         for d in [7, 64, 128, 384] {
             eprintln!("Testing attention {d}");

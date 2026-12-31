@@ -1,0 +1,46 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#pragma use_vulkan_memory_model
+// Four subgroups compute four 32x32 quadrants. A and B are both staged
+// row-major, so B uses a column-major load to perform the transpose.
+layout(local_size_x=128) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer X { float x[]; };
+#include "weights.glsl"
+shared float16_t lhs[64*16];
+shared float16_t rhs[64*16];
+#define A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define B coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define C coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+void main() {
+    uint r0=gl_WorkGroupID.y*64, c0=gl_WorkGroupID.x*64;
+    uint subr=(gl_SubgroupID/2)*32, subc=(gl_SubgroupID%2)*32;
+    C c00=C(0.0), c01=C(0.0), c10=C(0.0), c11=C(0.0);
+    for(uint t=0;t<k;t+=16) {
+        for(uint i=gl_LocalInvocationIndex;i<64*16;i+=128) {
+            uint j=i/16, col=t+i%16;
+            lhs[i]=float16_t(r0+j<m?x[(r0+j)*k+col]:0.0);
+            rhs[i]=float16_t(c0+j<n?get_weight(c0+j,col):0.0);
+        }
+        barrier();
+        A a0, a1;
+        B b0, b1;
+        coopMatLoad(a0,lhs,subr*16,16,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1,lhs,(subr+16)*16,16,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0,rhs,subc*16,16,gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1,rhs,(subc+16)*16,16,gl_CooperativeMatrixLayoutColumnMajor);
+        c00=coopMatMulAdd(a0,b0,c00);
+        c01=coopMatMulAdd(a0,b1,c01);
+        c10=coopMatMulAdd(a1,b0,c10);
+        c11=coopMatMulAdd(a1,b1,c11);
+        barrier();
+    }
+    uint r=r0+subr,c=c0+subc;
+    if(r<m && c<n) coopMatStore(c00,dst,r*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
+    if(r<m && c+16<n) coopMatStore(c01,dst,r*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
+    if(r+16<m && c<n) coopMatStore(c10,dst,(r+16)*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
+    if(r+16<m && c+16<n) coopMatStore(c11,dst,(r+16)*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
+}

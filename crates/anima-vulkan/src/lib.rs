@@ -17,6 +17,11 @@ pub struct Vulkan {
 }
 
 impl Vulkan {
+    /// Whether FP16 cooperative matrix kernels are active for 16-aligned GEMM.
+    pub fn cooperative_matrix(&self) -> bool {
+        self.device.cooperative
+    }
+
     pub fn new(index: usize) -> Result<Self> {
         let device = Device::open(index)?;
         let queue = RefCell::new(Queue::new(device.clone())?);

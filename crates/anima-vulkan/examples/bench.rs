@@ -13,6 +13,7 @@ fn main() -> Result<()> {
         .unwrap_or(0);
     let gpu = Vulkan::new(index)?;
     println!("{}", devices()?[index]);
+    println!("Cooperative matrix: {}", gpu.cooperative_matrix());
     for (m, n, k, reps) in [
         (1, 6144, 2048, 32),
         (512, 2048, 2048, 32),
