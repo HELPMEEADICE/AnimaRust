@@ -136,10 +136,12 @@ impl Backend for Vulkan {
                     0,
                     0,
                 ];
-                if self.device.subgroup32 && dim.is_multiple_of(32) {
-                    launch!("attention_subgroup", params, grid(rows.div_ceil(4)));
-                } else {
-                    launch!("attention", params, grid(rows));
+                let subgroups = grid(rows.div_ceil(4));
+                match (self.device.subgroup32, dim) {
+                    (true, 64) => launch!("attn64", params, subgroups),
+                    (true, 128) => launch!("attn128", params, subgroups),
+                    (true, 384) => launch!("attn384", params, subgroups),
+                    _ => launch!("attention", params, grid(rows)),
                 }
             }
             _ => {

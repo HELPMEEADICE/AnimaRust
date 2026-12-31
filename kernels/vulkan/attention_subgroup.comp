@@ -7,14 +7,17 @@ layout(binding=0,std430) writeonly buffer Output { float dst[]; };
 layout(binding=1,std430) readonly buffer Q { float query[]; };
 layout(binding=2,std430) readonly buffer K { float key[]; };
 layout(binding=3,std430) readonly buffer V { float value[]; };
-layout(push_constant) uniform Params { uint rows, keys, heads, kv, dim, causal; };
+layout(push_constant) uniform Params { uint rows, keys, heads, kv, runtime_dim, causal; };
+const uint dim=HEAD_DIM;
 void main() {
-    uint row=(gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x)*4+gl_SubgroupID;
-    if(row>=rows) return;
+    uint task=(gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x)*4+gl_SubgroupID;
+    if(task>=rows) return;
+    // Neighboring subgroups consume the same K/V tile at the same time.
+    uint seq=rows/heads, row=(task%seq)*heads+task/seq;
     uint lane=gl_SubgroupInvocationID, base=row*dim+lane;
     uint count=(causal!=0)?row/heads+1:keys;
     uint offset=(row%heads/(heads/kv))*dim+lane;
-    float q[12], acc[12];
+    float q[dim/32], acc[dim/32];
     for(uint j=0;j<dim/32;++j) {
         q[j]=query[base+j*32];
         acc[j]=0.0;

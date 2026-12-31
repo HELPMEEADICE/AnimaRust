@@ -25,14 +25,22 @@ fn main() {
         "norm",
         "gemm",
         "attention",
-        "attention_subgroup",
+        "attn64",
+        "attn128",
+        "attn384",
         "convrot",
     ] {
-        let path = source_dir.join(format!("{name}.comp"));
+        let dim = name.strip_prefix("attn");
+        let path = source_dir.join(if dim.is_some() {
+            "attention_subgroup.comp".to_owned()
+        } else {
+            format!("{name}.comp")
+        });
         println!("cargo:rerun-if-changed={}", path.display());
         let source = ShaderSource::from(
             fs::read_to_string(&path)
                 .unwrap()
+                .replace("HEAD_DIM", dim.unwrap_or(""))
                 .replace(r#"#include "weights.glsl""#, &weights),
         );
         let input = ShaderInput::new(&source, ShaderStage::Compute, &options, None, None).unwrap();
