@@ -76,6 +76,7 @@ impl<B: Backend> Network<B> {
         ctx: &Mat<B>,
         (h, w): (usize, usize),
         trace: bool,
+        mut cache: Option<&mut crate::network::Kv<B>>,
     ) -> Result<Vec<f32>> {
         ensure!(latent.len() == h * w * 64, "invalid latent");
         let mut x = self.linear(
@@ -101,9 +102,11 @@ impl<B: Backend> Network<B> {
                 let p = format!("{block}.{sub}");
                 let out = match sub {
                     "self_attn" => {
-                        self.attention(&y, &y, &p, Some((&rope, &rope)), trace && i == 0)?
+                        self.attention(&y, &y, &p, Some((&rope, &rope)), trace && i == 0, None)?
                     }
-                    "cross_attn" => self.attention(&y, ctx, &p, None, false)?,
+                    "cross_attn" => {
+                        self.attention(&y, ctx, &p, None, false, cache.as_deref_mut())?
+                    }
                     _ => {
                         let act =
                             self.unary(Op::Gelu, &self.linear(&y, &format!("{p}.layer1"))?)?;

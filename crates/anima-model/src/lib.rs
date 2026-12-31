@@ -263,6 +263,11 @@ impl<B: Backend> Engine<B> {
         net.trace.save("noise", &x)?;
         let start = Instant::now();
         let mut first = true;
+        // Keys and values are constant across all evaluations of the same
+        // conditioning. Never share them between CFG branches or requests.
+        let cache = self.memory == Memory::High && positive.rows.max(negative.rows) <= 1024;
+        let mut pos_kv = cache.then(network::Kv::<B>::new);
+        let mut neg_kv = cache.then(network::Kv::<B>::new);
         let x = anima_sampler::sample(
             req.sampler,
             req.scheduler,
@@ -271,8 +276,12 @@ impl<B: Backend> Engine<B> {
             x,
             &mut rng,
             &mut |_, x, t| {
-                let p = net.predict(x, t, &positive, (h / 16, w / 16), first)?;
-                let n = net.predict(x, t, &negative, (h / 16, w / 16), false)?;
+                let p = net.predict(x, t, &positive, (h / 16, w / 16), first, pos_kv.as_mut())?;
+                if req.cfg == 1. && net.trace.0.is_none() {
+                    first = false;
+                    return Ok(p);
+                }
+                let n = net.predict(x, t, &negative, (h / 16, w / 16), false, neg_kv.as_mut())?;
                 if first {
                     net.trace.save("pred", &p)?;
                     net.trace.save("neg_pred", &n)?;
@@ -293,6 +302,7 @@ impl<B: Backend> Engine<B> {
                 Ok(())
             },
         )?;
+        drop((pos_kv, neg_kv));
         let denoise = start.elapsed();
         if self.memory == Memory::Normal {
             net.clear_cache();

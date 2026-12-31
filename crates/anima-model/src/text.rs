@@ -28,6 +28,7 @@ impl<B: Backend> Network<B> {
                 &format!("{p}.self_attn"),
                 Some((&rope, &rope)),
                 false,
+                None,
             )?;
             x = self.add(&x, &a)?;
             let h = self.norm(&x, &format!("{p}.post_attention_layernorm.weight"))?;
@@ -54,7 +55,14 @@ impl<B: Backend> Network<B> {
         for i in 0..self.dit.blocks("llm_adapter.blocks.") {
             let p = format!("llm_adapter.blocks.{i}");
             let h = self.norm(&x, &format!("{p}.norm_self_attn.weight"))?;
-            let a = self.attention(&h, &h, &format!("{p}.self_attn"), Some((&qr, &qr)), false)?;
+            let a = self.attention(
+                &h,
+                &h,
+                &format!("{p}.self_attn"),
+                Some((&qr, &qr)),
+                false,
+                None,
+            )?;
             x = self.add(&x, &a)?;
             let h = self.norm(&x, &format!("{p}.norm_cross_attn.weight"))?;
             let a = self.attention(
@@ -63,6 +71,7 @@ impl<B: Backend> Network<B> {
                 &format!("{p}.cross_attn"),
                 Some((&qr, &kr)),
                 false,
+                None,
             )?;
             x = self.add(&x, &a)?;
             let h = self.norm(&x, &format!("{p}.norm_mlp.weight"))?;

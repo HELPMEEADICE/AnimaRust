@@ -11,6 +11,7 @@ pub(crate) struct Matrix<T> {
     pub(crate) cols: usize,
 }
 pub(crate) type Mat<B> = Matrix<<B as Backend>::Buf>;
+pub(crate) type Kv<B> = HashMap<String, (Mat<B>, Mat<B>)>;
 impl<T> Matrix<T> {
     pub(crate) fn len(&self) -> usize {
         self.rows * self.cols
@@ -385,6 +386,7 @@ impl<B: Backend> Network<B> {
         name: &str,
         rot: Option<(&Mat<B>, &Mat<B>)>,
         trace: bool,
+        cache: Option<&mut Kv<B>>,
     ) -> Result<Mat<B>> {
         let dit = name.starts_with("blocks.");
         let dim = if name.starts_with("llm_adapter.") {
@@ -397,8 +399,16 @@ impl<B: Backend> Network<B> {
             self.norm(&p, &format!("{name}.{which}_norm.weight"))
         };
         let mut q = project(x, "q")?;
-        let mut k = project(ctx, "k")?;
-        let v = self.linear(ctx, &format!("{name}.v_proj"))?;
+        let (mut k, v) = if let Some(pair) = cache.as_deref().and_then(|c| c.get(name)) {
+            pair.clone()
+        } else {
+            let k = project(ctx, "k")?;
+            let v = self.linear(ctx, &format!("{name}.v_proj"))?;
+            if let Some(cache) = cache {
+                cache.insert(name.to_owned(), (k.clone(), v.clone()));
+            }
+            (k, v)
+        };
         if let Some((qr, kr)) = rot {
             q = self.rotate(&q, qr)?;
             k = self.rotate(&k, kr)?;

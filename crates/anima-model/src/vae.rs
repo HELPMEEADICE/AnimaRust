@@ -21,9 +21,9 @@ impl<B: Backend> Network<B> {
         let shape = vae
             .shape(&name)
             .with_context(|| format!("missing convolution {name}"))?;
-        let (n, c, t, r) = match shape {
-            &[n, c, t, r, s] if r == s && (t == 1 || t == 3) => (n, c, t, r),
-            &[n, c, r, s] if r == s => (n, c, 1, r),
+        let (n, c, t, r) = match *shape {
+            [n, c, t, r, s] if r == s && (t == 1 || t == 3) => (n, c, t, r),
+            [n, c, r, s] if r == s => (n, c, 1, r),
             _ => anyhow::bail!("invalid convolution {name} {shape:?}"),
         };
         ensure!(
