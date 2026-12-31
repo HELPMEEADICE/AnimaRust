@@ -1,0 +1,227 @@
+//! Immutable file-backed tensor catalog. Shapes follow PyTorch order (out, in).
+
+mod quant;
+
+use std::{collections::BTreeMap, fs::File, ops::Range, path::Path};
+
+use anyhow::{Context, Result, bail, ensure};
+use half::{bf16, f16, slice::HalfFloatSliceExt};
+use memmap2::Mmap;
+use safetensors::{Dtype, SafeTensors};
+use serde_json::{Value, json};
+
+pub use quant::Int8;
+
+#[derive(Debug)]
+struct Tensor {
+    dtype: Dtype,
+    shape: Vec<usize>,
+    bytes: Range<usize>,
+}
+
+/// The underlying file must remain immutable and must not be truncated while mapped.
+pub struct Weights {
+    data: Mmap,
+    tensors: BTreeMap<String, Tensor>,
+}
+
+fn canonical(name: &str) -> String {
+    let mut n = name;
+    for prefix in [
+        "model.diffusion_model.",
+        "diffusion_model.",
+        "net.",
+        "first_stage_model.",
+        "vae.",
+        "text_encoders.qwen3_06b.",
+        "text_encoder.",
+        "cond_stage_model.",
+        "transformer.",
+    ] {
+        if let Some(s) = n.strip_prefix(prefix) {
+            n = s;
+        }
+    }
+    if n.starts_with("layers.") || n == "embed_tokens.weight" || n == "norm.weight" {
+        return format!("model.{n}");
+    }
+    n.to_owned()
+}
+
+impl Weights {
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        // SAFETY: mapping is read-only, its owner lives as long as all returned slices,
+        // and callers must keep the on-disk model immutable during use. No pointer
+        // casts to aligned floats are made, including for packed/unaligned tensors.
+        let data = unsafe { Mmap::map(&file)? };
+        let (header, meta) = SafeTensors::read_metadata(&data)
+            .with_context(|| format!("invalid SafeTensors file {}", path.display()))?;
+        let start = 8 + header;
+        let mut tensors = BTreeMap::new();
+        for (name, info) in meta.tensors() {
+            let (a, b) = info.data_offsets;
+            let tensor = Tensor {
+                dtype: info.dtype,
+                shape: info.shape.clone(),
+                bytes: start + a..start + b,
+            };
+            ensure!(
+                tensors.insert(canonical(&name), tensor).is_none(),
+                "ambiguous tensor after stripping checkpoint prefixes: {name}"
+            );
+        }
+        ensure!(!tensors.is_empty(), "checkpoint contains no tensors");
+        Ok(Self { data, tensors })
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    pub fn shape(&self, name: &str) -> Option<&[usize]> {
+        Some(&self.tensors.get(name)?.shape)
+    }
+
+    fn tensor(&self, name: &str) -> Result<&Tensor> {
+        self.tensors
+            .get(name)
+            .with_context(|| format!("missing tensor {name}"))
+    }
+
+    pub fn raw(&self, name: &str) -> Result<&[u8]> {
+        Ok(&self.data[self.tensor(name)?.bytes.clone()])
+    }
+
+    pub fn f32(&self, name: &str) -> Result<Vec<f32>> {
+        let buf = self.raw(name)?;
+        Ok(match self.tensor(name)?.dtype {
+            Dtype::BF16 => buf
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| bf16::from_le_bytes(b).to_f32())
+                .collect(),
+            Dtype::F16 => buf
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| f16::from_le_bytes(b).to_f32())
+                .collect(),
+            Dtype::F32 => buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect(),
+            Dtype::F64 => buf
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&b| f64::from_le_bytes(b) as f32)
+                .collect(),
+            Dtype::I64 => buf
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&b| i64::from_le_bytes(b) as f32)
+                .collect(),
+            Dtype::I32 => buf
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| i32::from_le_bytes(b) as f32)
+                .collect(),
+            Dtype::F8_E4M3 | Dtype::F8_E5M2 => self.fp8(name)?,
+            Dtype::I8 => self.int8(name)?.context("expected int8")?.decode(),
+            ty => bail!("{name}: unsupported floating-point conversion from {ty}"),
+        })
+    }
+
+    pub fn f16(&self, name: &str) -> Result<Vec<f16>> {
+        if self.tensor(name)?.dtype == Dtype::F16 {
+            return Ok(self
+                .raw(name)?
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(f16::from_le_bytes)
+                .collect());
+        }
+        let values = self.f32(name)?;
+        let mut dst = vec![f16::ZERO; values.len()];
+        dst.convert_from_f32_slice(&values);
+        Ok(dst)
+    }
+
+    pub fn blocks(&self, prefix: &str) -> usize {
+        self.names()
+            .filter_map(|n| {
+                n.strip_prefix(prefix)?
+                    .split_once('.')?
+                    .0
+                    .parse::<usize>()
+                    .ok()
+            })
+            .max()
+            .and_then(|v| v.checked_add(1))
+            .unwrap_or(0)
+    }
+
+    /// Infer architecture from tensor names and measured dimensions, never the filename.
+    pub fn inspect(&self) -> Value {
+        let mut dtypes = BTreeMap::<String, usize>::new();
+        let mut params = 0usize;
+        for (name, t) in &self.tensors {
+            *dtypes.entry(t.dtype.to_string()).or_default() += 1;
+            if !name.ends_with(".comfy_quant") && !name.ends_with("_scale") {
+                params += t.shape.iter().product::<usize>();
+            }
+        }
+        let mut components = Vec::new();
+        let dim = |name, i| self.shape(name)?.get(i).copied();
+        let heads = |d: Option<usize>, hd| d?.checked_div(hd?);
+        let depth = self.blocks("blocks.");
+        let hidden = dim("x_embedder.proj.1.weight", 0);
+        let head_dim = dim("blocks.0.self_attn.q_norm.weight", 0);
+        if hidden.is_some()
+            && head_dim.is_some()
+            && self.shape("final_layer.linear.weight").is_some()
+        {
+            let version = match (depth, hidden, head_dim) {
+                (28, Some(2048), Some(128)) => "standard",
+                (40, Some(2048), Some(128)) => "2.9B",
+                (52, Some(2048), Some(128)) => "3.8B",
+                _ => "unknown",
+            };
+            components.push(
+                json!({"type":"Anima/Cosmos", "version":version, "blocks":depth,
+                "hidden":hidden, "head_dim":head_dim, "heads":heads(hidden,head_dim),
+                "context_dim":dim("blocks.0.cross_attn.k_proj.weight",1),
+                "adapter_blocks":self.blocks("llm_adapter.blocks.")}),
+            );
+        }
+        if let Some(shape) = self.shape("model.embed_tokens.weight") {
+            let d = dim("model.layers.0.self_attn.q_norm.weight", 0);
+            components.push(
+                json!({"type":"Qwen", "embedding":shape, "blocks":self.blocks("model.layers."),
+                "heads":heads(dim("model.layers.0.self_attn.q_proj.weight",0),d),
+                "kv_heads":heads(dim("model.layers.0.self_attn.k_proj.weight",0),d), "head_dim":d}),
+            );
+        }
+        if let Some(shape) = self.shape("decoder.conv1.weight") {
+            components
+                .push(json!({"type":"VAE", "decoder_input":shape, "latent_channels":shape.get(1)}));
+        }
+        if self
+            .names()
+            .any(|k| k.contains("lora_") || k.contains(".lokr_"))
+        {
+            components.push(json!({"type":"adapter"}));
+        }
+        json!({"format":"SafeTensors","file_bytes":self.data.len(),"tensors":self.tensors.len(),
+            "elements":params,"dtypes":dtypes,"components":components})
+    }
+}

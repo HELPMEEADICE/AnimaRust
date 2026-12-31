@@ -1,0 +1,89 @@
+use std::{io::Write, path::PathBuf};
+
+use anima_loader::Weights;
+use anyhow::Result;
+use tempfile::NamedTempFile;
+
+fn fixture(bytes: &[u8]) -> Result<NamedTempFile> {
+    let mut file = NamedTempFile::new()?;
+    file.write_all(bytes)?;
+    Ok(file)
+}
+
+#[test]
+fn malformed_data_is_rejected() -> Result<()> {
+    for broken in [&b""[..], &[255; 8], &[0; 16], b"this is not a tensor"] {
+        let f = fixture(broken)?;
+        assert!(Weights::open(f.path()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn integrated_checkpoint_and_scaled_fp8() -> Result<()> {
+    let header = serde_json::json!({
+        "model.diffusion_model.net.blocks.0.self_attn.k_proj.weight":
+            {"dtype":"F8_E4M3","shape":[2,2],"data_offsets":[0,4]},
+        "model.diffusion_model.net.blocks.0.self_attn.k_proj.weight_scale":
+            {"dtype":"F32","shape":[2,1],"data_offsets":[4,12]},
+        "first_stage_model.decoder.conv1.bias":
+            {"dtype":"BF16","shape":[1],"data_offsets":[12,14]},
+        "text_encoders.qwen3_06b.transformer.model.norm.weight":
+            {"dtype":"F8_E5M2","shape":[1],"data_offsets":[14,15]}
+    })
+    .to_string();
+    let mut data = (header.len() as u64).to_le_bytes().to_vec();
+    data.extend(header.as_bytes());
+    data.extend([0x38, 0xb8, 0x40, 0x30]);
+    data.extend(2f32.to_le_bytes());
+    data.extend(3f32.to_le_bytes());
+    data.extend([0x80, 0x3f, 0x3c]);
+    let f = fixture(&data)?;
+    let w = Weights::open(f.path())?;
+    assert_eq!(
+        w.f32("blocks.0.self_attn.k_proj.weight")?,
+        [2., -2., 6., 1.5]
+    );
+    assert_eq!(w.f32("decoder.conv1.bias")?, [1.]);
+    assert_eq!(w.f32("model.norm.weight")?, [1.]);
+    assert!(w.f32("unknown").is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ANIMA_MODELS pointing to Forge's models directory"]
+fn native_models() -> Result<()> {
+    let root = PathBuf::from(std::env::var("ANIMA_MODELS")?);
+    for (file, depth) in [
+        ("anima-base-v1.0.safetensors", 28),
+        ("Anima-2.9B-preview-v1.safetensors", 40),
+        ("Anima-2.9B-preview-v1_int8_convrot.safetensors", 40),
+        ("silvermoonmixAnimaEvolved_v2329B_bf16.safetensors", 40),
+    ] {
+        let w = Weights::open(&root.join("Stable-diffusion").join(file))?;
+        println!("{}", w.inspect());
+        assert_eq!(w.blocks("blocks."), depth);
+        assert_eq!(w.blocks("llm_adapter.blocks."), 6);
+        let name = "blocks.0.self_attn.q_proj.weight";
+        assert_eq!(w.shape(name), Some([2048, 2048].as_slice()));
+        if file.contains("int8") {
+            let q = w.int8(name)?.unwrap();
+            assert_eq!(q.group, 256);
+            assert_eq!(q.scales.len(), 2048);
+            let plain =
+                Weights::open(&root.join("Stable-diffusion/Anima-2.9B-preview-v1.safetensors"))?;
+            let reference = plain.f32(name)?;
+            let actual = w.f32(name)?;
+            let (mut aa, mut ab, mut bb) = (0f64, 0f64, 0f64);
+            for (&a, &b) in actual.iter().zip(&reference) {
+                aa += (a * a) as f64;
+                ab += (a * b) as f64;
+                bb += (b * b) as f64;
+            }
+            let cosine = ab / (aa * bb).sqrt();
+            println!("decoded INT8 vs BF16 {name} cosine={cosine}");
+            assert!(cosine > 0.995);
+        }
+    }
+    Ok(())
+}
