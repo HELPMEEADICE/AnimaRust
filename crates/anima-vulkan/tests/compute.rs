@@ -308,6 +308,7 @@ fn full_compute() -> Result<()> {
         gemm(&gpu, 67, 71, 63)?;
         gemm(&gpu, 1, 256, 1024)?;
         for d in [7, 64, 128, 384] {
+            eprintln!("Testing attention {d}");
             attention(&gpu, d, true)?;
             attention(&gpu, d, false)?;
         }

@@ -140,7 +140,9 @@ impl Backend for Vulkan {
                 match (self.device.subgroup32, dim) {
                     (true, 64) => launch!("attn64", params, subgroups),
                     (true, 128) => launch!("attn128", params, subgroups),
-                    (true, 384) => launch!("attn384", params, subgroups),
+                    (true, 384) if self.device.wide_subgroup32 => {
+                        launch!("attn384", params, subgroups)
+                    }
                     _ => launch!("attention", params, grid(rows)),
                 }
             }

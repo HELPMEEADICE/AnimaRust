@@ -82,6 +82,7 @@ pub(crate) struct Device {
     pub family: u32,
     pub limits: vk::PhysicalDeviceLimits,
     pub subgroup32: bool,
+    pub wide_subgroup32: bool,
     alloc: RefCell<Option<Allocator>>,
     pub current: Cell<u64>,
     pub peak: Cell<u64>,
@@ -127,6 +128,9 @@ impl Device {
             family,
             limits: props.limits,
             subgroup32,
+            // Intel UHD 770 (101.6129) returns incomplete 384-wide rows
+            // with the unrolled arithmetic shader. Use workgroup sums there.
+            wide_subgroup32: subgroup32 && props.vendor_id != 0x8086,
             alloc: RefCell::new(None),
             current: Cell::new(0),
             peak: Cell::new(0),
