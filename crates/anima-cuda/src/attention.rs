@@ -58,7 +58,7 @@ impl Cuda {
         // head starts at h*dim. Work uses exactly heads*count*keys floats and
         // each command follows the previous write on the same stream.
         unsafe {
-            let mut work = s.alloc::<f32>(block * heads * keys)?;
+            let mut work = self.stream_alloc::<f32>(block * heads * keys)?;
             self.temporary(4 * (y.len() + work.len()));
             let (qp, _q) = q.device_ptr(s);
             let (kp, _k) = k.device_ptr(s);

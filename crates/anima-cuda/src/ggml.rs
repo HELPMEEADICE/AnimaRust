@@ -33,7 +33,7 @@ impl Cuda {
                     })?;
                 return Ok(());
             }
-            let mut tmp = s.alloc::<f16>(n * k)?;
+            let mut tmp = self.stream_alloc::<f16>(n * k)?;
             let len = (n * k) as u32;
             let f = self.module.load_function("ggml_unpack")?;
             s.launch_builder(&f)

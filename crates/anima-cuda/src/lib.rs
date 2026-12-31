@@ -1,4 +1,5 @@
 //! CUDA Driver, NVRTC and cuBLAS. One ordered stream per engine.
+mod allocation;
 mod attention;
 mod ggml;
 use anima_tensor::{Backend, Op};
@@ -73,6 +74,7 @@ pub struct Cuda {
     register_softmax: bool,
     large_l2: bool,
     score_capacity: usize,
+    track_all: bool,
     staging: std::cell::RefCell<std::collections::HashMap<usize, PinnedHostSlice<u8>>>,
     counter: Counter,
 }
@@ -118,6 +120,7 @@ impl Cuda {
                 .unwrap_or(0)
                 >= (64 << 20),
             score_capacity: 16 * 1024 * 1024,
+            track_all: std::env::var_os("ANIMA_CUDA_TRACK_ALL").is_some(),
             staging: Default::default(),
             counter: Rc::default(),
         })
@@ -159,7 +162,7 @@ impl Cuda {
         // elements before cuBLAS consumes them on this same stream. Column-major
         // cuBLAS sees Y^T[n,m]=W[n,k] @ X^T[k,m]. Output is fresh, beta=0.
         unsafe {
-            let mut temp = s.alloc::<f16>(len as usize)?;
+            let mut temp = self.stream_alloc::<f16>(len as usize)?;
             let pack = self.module.load_function("pack")?;
             s.launch_builder(&pack)
                 .arg(x)
@@ -222,7 +225,7 @@ impl Backend for Cuda {
             } else {
                 s.clone_htod(bytes)?
             };
-            let mut out = s.alloc::<f16>(n as usize)?;
+            let mut out = self.stream_alloc::<f16>(n as usize)?;
             self.temporary(2 * bytes.len());
             let f = self.module.load_function("bf16_to_half")?;
             s.launch_builder(&f)
@@ -276,7 +279,7 @@ impl Backend for Cuda {
         }
         ensure!(len > 0, "empty concatenation");
         // SAFETY: chunks sum to len, initialized in order before returning.
-        let mut out = unsafe { self.stream.alloc::<f32>(len)? };
+        let mut out = unsafe { self.stream_alloc::<f32>(len)? };
         let mut start = 0;
         for &(buf, n) in chunks {
             self.stream.memcpy_dtod(
@@ -300,7 +303,7 @@ impl Backend for Cuda {
         // signed index range. Every successful branch writes exactly len f32s.
         // No buffer crosses streams and no output aliases any operand.
         unsafe {
-            let mut out = s.alloc::<f32>(len)?;
+            let mut out = self.stream_alloc::<f32>(len)?;
             let scratch = match op {
                 Gemm { m, k, .. } => 2 * m * k,
                 Ggml { m, n, k, .. } if m > 1 => 2 * (m + n) * k,
@@ -331,7 +334,7 @@ impl Backend for Cuda {
                     let Data::Half(w) = &args[1].data else {
                         bail!("expected packed FP8")
                     };
-                    let mut tmp = s.alloc::<f16>(n * k)?;
+                    let mut tmp = self.stream_alloc::<f16>(n * k)?;
                     let fun = self.module.load_function("dequant_fp8")?;
                     s.launch_builder(&fun)
                         .arg(w)
@@ -347,7 +350,7 @@ impl Backend for Cuda {
                     let Data::Half(w) = &args[1].data else {
                         bail!("expected packed int8")
                     };
-                    let mut tmp = s.alloc::<f16>(n * k)?;
+                    let mut tmp = self.stream_alloc::<f16>(n * k)?;
                     let fun = self.module.load_function("dequant_i8")?;
                     s.launch_builder(&fun)
                         .arg(w)
@@ -358,7 +361,7 @@ impl Backend for Cuda {
                         .launch(LaunchConfig::for_num_elems((n * k) as u32))?;
                     let mut rot;
                     let src = if group == 256 {
-                        rot = s.alloc::<f32>(m * k)?;
+                        rot = self.stream_alloc::<f32>(m * k)?;
                         let fun = self.module.load_function("convrot")?;
                         s.launch_builder(&fun)
                             .arg(x)
