@@ -48,6 +48,10 @@ struct Options {
     vae: Option<PathBuf>,
     #[arg(long,default_value=if cfg!(feature="cuda") {"cuda"} else {"vulkan"})]
     backend: String,
+    /// Use compensated Vulkan attention and reference projection reductions.
+    /// Returns an error on devices without the required matrix capabilities.
+    #[arg(long)]
+    vulkan_precise: bool,
     #[arg(long, default_value_t = 0)]
     device: usize,
     #[arg(long)]
@@ -240,7 +244,11 @@ fn run<B: Backend>(
                 .iter()
                 .map(|(p, w)| (p.file_name().unwrap_or_default(), w))
                 .collect::<Vec<_>>(),
-            opt.backend,
+            if opt.vulkan_precise {
+                "vulkan-precise"
+            } else {
+                &opt.backend
+            },
             if req.noise.is_some() {
                 "injected"
             } else if req.nv_rng {
@@ -259,7 +267,7 @@ fn run<B: Backend>(
         let s = &image.stats;
         println!(
             "{}",
-            json!({"backend":opt.backend,"seed":req.seed,"load_s":load,"lora_s":switch,"text_s":s.text.as_secs_f64(),"denoise_s":s.denoise.as_secs_f64(),"vae_s":s.decode.as_secs_f64(),"image_s":now.elapsed().as_secs_f64(),"elapsed_s":start.elapsed().as_secs_f64(),"it_s":opt.steps as f64/s.denoise.as_secs_f64(),"live_mib":s.live as f64/1048576.,"peak_mib":s.peak as f64/1048576.})
+            json!({"backend":opt.backend,"vulkan_precise":opt.vulkan_precise,"seed":req.seed,"load_s":load,"lora_s":switch,"text_s":s.text.as_secs_f64(),"denoise_s":s.denoise.as_secs_f64(),"vae_s":s.decode.as_secs_f64(),"image_s":now.elapsed().as_secs_f64(),"elapsed_s":start.elapsed().as_secs_f64(),"it_s":opt.steps as f64/s.denoise.as_secs_f64(),"live_mib":s.live as f64/1048576.,"peak_mib":s.peak as f64/1048576.})
         );
     }
     Ok(())
@@ -299,6 +307,13 @@ fn main() -> Result<()> {
             }
         }
         Action::Generate(opt) | Action::Benchmark(opt) | Action::Validate(opt) => {
+            let mut opt = opt;
+            ensure!(
+                !opt.vulkan_precise || opt.backend == "vulkan",
+                "--vulkan-precise requires --backend vulkan"
+            );
+            opt.vulkan_precise |= opt.backend == "vulkan"
+                && std::env::var_os("ANIMA_VULKAN_SDPA").is_some_and(|v| v == "1");
             ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
             let start = Instant::now();
             match opt.backend.as_str() {
@@ -312,7 +327,7 @@ fn main() -> Result<()> {
                 )?,
                 #[cfg(feature = "vulkan")]
                 "vulkan" => run(
-                    anima_vulkan::Vulkan::new(opt.device)?,
+                    anima_vulkan::Vulkan::with_precision(opt.device, opt.vulkan_precise)?,
                     &opt,
                     bench,
                     validate,

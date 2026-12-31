@@ -48,6 +48,8 @@ def run(args):
             opts = [str(args.exe.resolve()), "validate", "--backend", device,
                     "--dump", str(folder / "trace"), "--output", str(folder / "result.png"),
                     "--reference", str(ref)]
+            if args.vulkan_precise and device == "vulkan":
+                opts.append("--vulkan-precise")
             for key in ("model", "text_encoder", "vae", "prompt", "negative", "seed",
                         "steps", "cfg", "shift", "width", "height", "sampler", "scheduler"):
                 opts += ["--" + key.replace("_", "-"), str(params[key])]
@@ -86,6 +88,6 @@ if __name__ == "__main__":
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--devices", nargs="+", choices=["cuda", "vulkan"], default=["cuda", "vulkan"])
     p.add_argument("--exe", type=Path, required=True)
+    p.add_argument("--vulkan-precise", action="store_true")
     p.add_argument("--exact-steps", action="store_true", help="Additionally require identical latents")
     sys.exit(run(p.parse_args()))
-
