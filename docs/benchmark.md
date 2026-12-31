@@ -45,3 +45,9 @@ $models = 'G:\sd-webui-forge-neo-aki-v1\sd-webui-forge-classic\models'
 ```
 
 [计时与常驻分配](benchmark/timing.csv)及[连续生成抽样](benchmark/memory.csv)为真实原始采集值。对照命令见[数值验证](numerical-validation.md)，性能基准给参考脚本添加 `--benchmark`，原生使用 `benchmark`，均关闭中间转储。
+
+## 补充设备记录
+
+Vulkan 独立构建按相同的 256²、4 步和 seed 序列连续生成了 100 张。每张结束时跟踪的分配均为 5330.19 MiB，峰值为 6367.77 MiB。输出第 10–19 张与第 90–99 张的进程工作集中位数为 5167.83 / 5166.84 MiB，私有字节中位数为 7851.54 / 7849.83 MiB，详见 [Vulkan 采样](benchmark/memory-vulkan.csv)。两次稳定性测试各自按解码像素去重均得到 100 张。复现可使用 `./tools/stress.ps1 -Models $models -Backend vulkan -Out artifacts/new-vk-stress`。
+
+可选的 Vulkan cooperative-matrix 构建最初在驱动异步编译中崩溃，修复后仅对完整的 64×64 块启用半精度协作矩阵。[修复后计时](benchmark/cooperative.csv)记录的两次热去噪为 6.704 与 8.866 秒。存在并行编译负载，故只作补充测试。通用 GPU 内核仍是默认路径。

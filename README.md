@@ -1,0 +1,102 @@
+# AnimaRust
+
+Anima 系列的 Rust 原生文生图引擎。当前为 **0.1.0-dev**，提供命令行和可嵌入的 Rust 库。两种 GPU 后端共用词元化、条件编码、DiT、采样和解码代码。推理无需 Python、WebUI、模型转换或浏览器。
+
+标准版、2.9B、2.9B INT8 ConvRot 在 RTX 4080 SUPER 的 CUDA、Vulkan 上均已跑通。固定 Euler 样例包含各自开启与关闭 LoRA 的 12 组逐层对照。完整范围见 [兼容矩阵](docs/compatibility.md)。另两组短步数采样器测试仍有偏差，见 [误差分析](docs/samplers.md)。
+
+## 快速生成
+
+在 PowerShell 中将 `$models` 设为包含三个模型子目录的位置。示例使用本机 Forge 的原始文件。发布包解压后在程序所在目录执行。源码构建时，可将 `$cli` 改为 `./target/release/anima-cli.exe`。
+
+```powershell
+$models = 'G:\sd-webui-forge-neo-aki-v1\sd-webui-forge-classic\models'
+$cli = './anima-cli.exe'
+& $cli devices
+& $cli inspect --model "$models/Stable-diffusion/anima-base-v1.0.safetensors"
+& $cli generate `
+    --backend cuda --device 0 `
+    --model "$models/Stable-diffusion/anima-base-v1.0.safetensors" `
+    --text-encoder "$models/text_encoder/qwen_3_06b_base.safetensors" `
+    --vae "$models/VAE/qwen_image_vae.safetensors" `
+    --prompt "masterpiece, best quality, scenery, a small red cabin beside a lake, mountains, pine trees, blue sky, clouds, sunlight, reflection" `
+    --negative "low quality, blurry, worst quality" `
+    --width 512 --height 512 --steps 12 --cfg 4 --seed 1234 `
+    --sampler euler --scheduler uniform --shift 1 --output lake.png
+```
+
+换用 Vulkan 时设置 `--backend vulkan` 并按 `devices` 选择设备编号。使用三组件整合 GGUF 时可省略 `--text-encoder` 和 `--vae`。独立 GGUF 仍需要外置组件。详见 [权重说明](docs/weights.md)。不附模型权重，使用期间保持模型文件只读。
+
+### 命令与参数
+
+| 选项 | 用途 |
+| --- | --- |
+| `devices` | 枚举当前构建可用的 CUDA 与 Vulkan 设备 |
+| `inspect --model FILE [--tensors]` | 读取原生模型目录、架构、存储类型，可列出规范化名称和形状 |
+| `generate` | 写出带 UTF-8 parameters 的 RGB PNG，Ctrl+C 在采样步边界取消 |
+| `benchmark --batch-size 3` | 输出逐张 JSON 统计，保存第一张图。加载与热运行口径见 [性能记录](docs/benchmark.md) |
+| `validate --dump DIR --reference REF` | 导出逐层数据，与 REF 的 manifest 和 FP32 文件逐项比较。超阈值返回非零。省略 reference 时只生成诊断数据 |
+| `--noise FILE` | 注入小端 FP32、NCHW 布局的初始噪声，形状为 1×16×H/8×W/8 |
+| `--nv-rng` | 使用 Forge NV Philox。默认采用 Torch CPU 风格 MT19937，均由 Rust 生成 |
+| `--sampler` | euler、euler-a、dpmpp-2m、dpmpp-sde |
+| `--scheduler` | uniform、simple、normal、karras。shift 默认 1，建议显式指定以便对照 |
+| `--batch-size N` | 在同一引擎内依次生成 N 张，seed 每张加 1，文件名加序号 |
+| `--memory` | auto 根据预算选择模式。high 常驻并缓存 K/V，normal 按阶段释放，low 按需流式载入，cpu-offload 在主存缓存转换后的矩阵。所有模式的核心网络都在 GPU 上运行 |
+
+图像宽高须为 16 的倍数。可输入 `(mountains:1.25)` 和嵌套括号。长提示不会在 512 个词元处截断。单条提示限制 32768 词元，实际可用尺寸和长度由设备资源决定。
+
+### LoRA
+
+`--lora "D:/adapters/style.safetensors:0.85"` 可重复，支持 0、负值和大于 1 的强度。也可以在正向提示中写 `<lora:style:0.85>` 配合 `--lora-dir D:/adapters`，子目录名可写成相对路径。程序会报告命中数和未匹配模块。默认在原始输入上执行低秩增量。浮点底模可用 `--merge-lora` 生成独立的合并缓存。量化底模保持打包存储，使用默认低秩分支。LoKr 和 DoRA 会明确拒绝。
+
+## 构建
+
+使用稳定 Rust 与系统 C++17 编译器。Vulkan 着色器由构建脚本在编译期生成，使用时只需要系统 Vulkan 1.1 以上驱动。CUDA 后端动态加载 NVIDIA 驱动、CUDA 12 的 cuBLAS、NVRTC 及其依赖。可使用现有 CUDA 12.6 安装。Vulkan-only 构建不需要 NVIDIA 组件。Windows GNU 已实测，Linux x86_64 已交叉类型检查，其他环境详见兼容矩阵。
+
+```sh
+cargo build --locked --release -p anima-cli
+cargo build --locked --release -p anima-cli --no-default-features --features vulkan
+cargo build --locked --release -p anima-cli --no-default-features --features cuda
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+三条构建命令输出到同一个目录，按目标任选一条。设备测试需要在真实硬件上额外执行 `cargo test --release -p anima-cuda -- --ignored` 或 `cargo test --release -p anima-vulkan -- --ignored`。
+
+## Rust 集成
+
+在你的项目中使用 path 依赖引入 `anima-model`、`anima-cuda` 或 `anima-vulkan` 和 `anyhow`。示例展示一个常驻实例。
+
+```rust
+use anima_model::{Engine, Memory, Request};
+use std::path::Path;
+
+fn main() -> anyhow::Result<()> {
+    let gpu = anima_cuda::Cuda::new(0)?;
+    let mut engine = Engine::open(
+        gpu,
+        Path::new("anima-base-v1.0.safetensors"),
+        Some(Path::new("qwen_3_06b_base.safetensors")),
+        Some(Path::new("qwen_image_vae.safetensors")),
+        Memory::Auto,
+    )?;
+    engine.set_loras(&[("style.safetensors".into(), 0.6)])?;
+    let req = Request { prompt: "watercolor, sunrise over a lake".into(),
+                        seed: 114514, ..Request::default() };
+    let image = engine.generate(&req, |done, total| {
+        eprintln!("{done}/{total}");
+        true
+    })?;
+    image.save(Path::new("lake.png"), &req.prompt)?;
+    engine.set_loras(&[])?;
+    engine.trim()?;
+    Ok(())
+}
+```
+
+返回 false 会取消生成。用 `set_loras` 替换或卸载适配器，`merge_loras` 走合并缓存，`memory` 返回跟踪的当前和峰值字节数。API 在开发期间可能变化。
+
+## 文档
+
+[架构与安全约束](docs/architecture.md) · [逐层验证](docs/numerical-validation.md) · [采样器](docs/samplers.md) · [Vulkan](docs/vulkan.md) · [版本记录](CHANGELOG.md) · [路线](ROADMAP.md) · [第三方说明](THIRD_PARTY.md)
+

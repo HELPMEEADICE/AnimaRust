@@ -26,7 +26,8 @@
 | LoRA | up/down、A/B、负权重、大于 1、热切换、合并缓存 | LoKr、DoRA、LoCon 中间卷积权重会报错。含文本编码器的适配器已核对映射，完整图像差分未测 |
 | Vulkan 协作矩阵 | 实验构建通过标准版 512²，40.610 dB / .992067 | 其他权重仍使用或混用通用 GPU 路径，见 [Vulkan](vulkan.md) |
 | 3.8B | 只识别权重目录 | 52 层专用连接器未按 28/40 层执行 |
-| 非 Euler 采样 | DPM++ SDE/Karras 的一组全模型通过；Euler A 与 DPM++ 2M 的短步数例未通过 | [诊断与逐步隔离](samplers.md)，未放宽阈值 |
-| 设备及平台 | Windows x86_64 RTX 4080 SUPER，Intel UHD 770 部分测试 | RTX 2080 Ti 22GB、AMD、Linux 实机、ARM64 及其他显存容量未验证 |
+| 非 Euler 采样 | DPM++ SDE/Karras 的一组全模型通过，Euler A 与 DPM++ 2M 的短步数例未通过 | [诊断与逐步隔离](samplers.md)，未放宽阈值 |
+| 设备及平台 | Windows x86_64 RTX 4080 SUPER，Intel UHD 770 部分测试 | RTX 2080 Ti 22GB、AMD、Linux 实机（x86_64 已通过 cargo check）、ARM64 及其他显存容量未验证 |
 
 运行 `./tools/matrix.ps1` 可在已有六份参考 manifest 的本机重跑两后端并为失败组合返回非零状态。转储会占用数 GiB 存储，使用独立的输出目录。
+
