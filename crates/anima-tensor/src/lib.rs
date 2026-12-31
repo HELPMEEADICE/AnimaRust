@@ -6,6 +6,13 @@ use half::f16;
 pub enum Op {
     /// X[m,k] @ W[n,k].T
     Gemm { m: usize, n: usize, k: usize },
+    /// X, GGML blocks as raw pairs of bytes (Q8_0 or K-quants).
+    Ggml {
+        m: usize,
+        n: usize,
+        k: usize,
+        ty: u32,
+    },
     /// X, packed signed int8 weights (two bytes per half), row scales.
     Int8 {
         m: usize,
@@ -86,6 +93,20 @@ impl Op {
             Gemm { m, n, k } => {
                 ensure!(len == product(&[m, n])?, "matrix output shape mismatch");
                 ([product(&[m, k])?, product(&[n, k])?, 0], 2)
+            }
+            Ggml { m, n, k, ty } => {
+                let (block, words) = match ty {
+                    8 => (32, 17),
+                    12 => (256, 72),
+                    13 => (256, 88),
+                    14 => (256, 105),
+                    _ => anyhow::bail!("unsupported GGML type {ty}"),
+                };
+                ensure!(
+                    len == product(&[m, n])? && k.is_multiple_of(block),
+                    "invalid GGML dimensions"
+                );
+                ([product(&[m, k])?, product(&[n, k])? / block * words, 0], 2)
             }
             Int8 { m, n, k, group } => {
                 ensure!(
@@ -181,7 +202,8 @@ impl Op {
         ensure!(inputs.len() == count, "wrong operand count for {self:?}");
         for (i, &(size, half)) in inputs.iter().enumerate() {
             ensure!(
-                size >= sizes[i] && half == (matches!(self, Gemm { .. } | Int8 { .. }) && i == 1),
+                size >= sizes[i]
+                    && half == (matches!(self, Gemm { .. } | Int8 { .. } | Ggml { .. }) && i == 1),
                 "operand {i} size/type mismatch for {self:?}, expected at least {} elements, got {size}",
                 sizes[i]
             );
