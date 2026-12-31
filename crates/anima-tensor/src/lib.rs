@@ -6,6 +6,13 @@ use half::f16;
 pub enum Op {
     /// X[m,k] @ W[n,k].T
     Gemm { m: usize, n: usize, k: usize },
+    /// X, packed signed int8 weights (two bytes per half), row scales.
+    Int8 {
+        m: usize,
+        n: usize,
+        k: usize,
+        group: usize,
+    },
     /// X + alpha * Y[i % width]
     Add { width: usize, alpha: f32 },
     /// X + Y * Z[2*width+i%width]
@@ -79,6 +86,15 @@ impl Op {
             Gemm { m, n, k } => {
                 ensure!(len == product(&[m, n])?, "matrix output shape mismatch");
                 ([product(&[m, k])?, product(&[n, k])?, 0], 2)
+            }
+            Int8 { m, n, k, group } => {
+                ensure!(
+                    len == product(&[m, n])?
+                        && k.is_multiple_of(2)
+                        && (group == 0 || (group == 256 && k.is_multiple_of(256))),
+                    "invalid int8 dimensions"
+                );
+                ([product(&[m, k])?, product(&[n, k])? / 2, n], 3)
             }
             Add { width, alpha } => {
                 ensure!(
@@ -165,7 +181,7 @@ impl Op {
         ensure!(inputs.len() == count, "wrong operand count for {self:?}");
         for (i, &(size, half)) in inputs.iter().enumerate() {
             ensure!(
-                size >= sizes[i] && half == (matches!(self, Gemm { .. }) && i == 1),
+                size >= sizes[i] && half == (matches!(self, Gemm { .. } | Int8 { .. }) && i == 1),
                 "operand {i} size/type mismatch for {self:?}, expected at least {} elements, got {size}",
                 sizes[i]
             );

@@ -80,3 +80,24 @@ ATTN(attn64,2)
 ATTN(attn128,4)
 ATTN(attn384,12)
 
+extern "C" __global__ void dequant_i8(const signed char* w,const float* scales,unsigned short* out,unsigned len,unsigned k){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<len){
+        float v=(float)w[i]*scales[i/k];
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out[i]) : "f"(v));
+    }
+}
+extern "C" __global__ void convrot(const float* x,float* out){
+    __shared__ float a[256];
+    int i=threadIdx.x,base=blockIdx.x*256;
+    a[i]=x[base+i];a[i+64]=x[base+i+64];a[i+128]=x[base+i+128];a[i+192]=x[base+i+192];
+    #pragma unroll
+    for(int s=1;s<256;s*=4){
+        __syncthreads();
+        int j=i/s*(4*s)+i%s;
+        float p=a[j],q=a[j+s],r=a[j+2*s],t=a[j+3*s],v=p+q+r+t;
+        a[j]=v-2*t;a[j+s]=v-2*r;a[j+2*s]=v-2*q;a[j+3*s]=v-2*p;
+    }
+    __syncthreads();
+    for(int j=i;j<256;j+=64)out[base+j]=a[j]*0.0625f;
+}

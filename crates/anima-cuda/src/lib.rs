@@ -215,6 +215,37 @@ impl Backend for Cuda {
                     };
                     self.gemm(x, w, &mut out, m as i32, n as i32, k as i32)?;
                 }
+                Int8 { m, n, k, group } => {
+                    let Data::Half(w) = &args[1].data else {
+                        bail!("expected packed int8")
+                    };
+                    let mut tmp = s.alloc::<f16>(n * k)?;
+                    let fun = self.module.load_function("dequant_i8")?;
+                    s.launch_builder(&fun)
+                        .arg(w)
+                        .arg(input(2)?)
+                        .arg(&mut tmp)
+                        .arg(&((n * k) as u32))
+                        .arg(&(k as u32))
+                        .launch(LaunchConfig::for_num_elems((n * k) as u32))?;
+                    let mut rot;
+                    let src = if group == 256 {
+                        rot = s.alloc::<f32>(m * k)?;
+                        let fun = self.module.load_function("convrot")?;
+                        s.launch_builder(&fun)
+                            .arg(x)
+                            .arg(&mut rot)
+                            .launch(LaunchConfig {
+                                grid_dim: ((m * k / 256) as u32, 1, 1),
+                                block_dim: (64, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                        &rot
+                    } else {
+                        x
+                    };
+                    self.gemm(src, &tmp, &mut out, m as i32, n as i32, k as i32)?;
+                }
                 Attention {
                     q,
                     k,
