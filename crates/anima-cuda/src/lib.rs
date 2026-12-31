@@ -71,6 +71,7 @@ pub struct Cuda {
 impl Cuda {
     pub fn new(index: usize) -> Result<Self> {
         let ctx = CudaContext::new(index)?;
+        // Keep event tracking enabled, including for pinned host transfers.
         let stream = ctx.new_stream()?;
         let blas = CudaBlas::new(stream.clone())?;
         let module = ctx.load_module(compile_ptx(concat!(
@@ -82,7 +83,7 @@ impl Cuda {
             stream,
             blas,
             module,
-            sliced: std::env::var_os("ANIMA_SLICED").is_some(),
+            sliced: std::env::var_os("ANIMA_ONLINE_ATTENTION").is_none(),
             staging: Default::default(),
             counter: Rc::default(),
         })
@@ -171,10 +172,9 @@ impl Backend for Cuda {
             if (524288..=33554432).contains(&bytes.len())
                 && !staging.contains_key(&bytes.len())
                 && staging.keys().sum::<usize>() + bytes.len() <= 96 << 20
+                && let Ok(host) = s.context().alloc_pinned::<u8>(bytes.len())
             {
-                if let Ok(host) = s.context().alloc_pinned::<u8>(bytes.len()) {
-                    staging.insert(bytes.len(), host);
-                }
+                staging.insert(bytes.len(), host);
             }
             let temp = if let Some(host) = staging.get_mut(&bytes.len()) {
                 host.as_mut_slice()?.copy_from_slice(bytes);
@@ -406,6 +406,39 @@ impl Backend for Cuda {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn reused_pinned_uploads() -> Result<()> {
+        let cuda = Cuda::new(0)?;
+        let mut matrices = Vec::new();
+        // All copies use the same staging slot. Changing the host source after
+        // each upload must not change another matrix still queued for DMA.
+        for step in 1..=12 {
+            let raw = half::bf16::from_f32(step as f32)
+                .to_le_bytes()
+                .repeat(1024 * 1024);
+            matrices.push(cuda.upload_bf16(&raw)?.unwrap());
+        }
+        let x = cuda.upload(&vec![1.; 1024])?;
+        for (i, w) in matrices.iter().enumerate() {
+            let y = cuda.run(
+                Op::Gemm {
+                    m: 1,
+                    n: 1024,
+                    k: 1024,
+                },
+                &[&x, w],
+                1024,
+            )?;
+            ensure!(
+                cuda.read(&y, 1024)?
+                    .iter()
+                    .all(|&v| v == ((i + 1) * 1024) as f32),
+                "staging overwritten before matrix {i} finished uploading"
+            );
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "requires CUDA"]
     fn gpu() -> Result<()> {
