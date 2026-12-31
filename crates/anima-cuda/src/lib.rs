@@ -2,6 +2,8 @@
 mod allocation;
 mod attention;
 mod ggml;
+#[cfg(test)]
+mod graph_test;
 #[cfg(not(anima_embedded_ptx))]
 mod source;
 use anima_tensor::{Backend, Op};
