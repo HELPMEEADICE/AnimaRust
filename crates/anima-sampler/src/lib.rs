@@ -207,3 +207,5 @@ mod tests {
         );
     }
 }
+mod solver;
+pub use solver::{Sampler, Scheduler, sample, sigmas};

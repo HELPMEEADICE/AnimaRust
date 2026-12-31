@@ -2,3 +2,6 @@
 name = "anima-sampler"
 version = "0.1.0-dev"
 edition = "2024"
+
+[dependencies]
+anyhow = "1"

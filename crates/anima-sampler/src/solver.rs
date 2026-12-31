@@ -1,0 +1,386 @@
+//! Rectified-flow solvers. The model callback returns CFG velocity, while
+//! DPM methods use the denoised estimate x0 = x - sigma * velocity.
+use anyhow::{Result, ensure};
+use std::str::FromStr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sampler {
+    Euler,
+    EulerA,
+    Dpm2m,
+    DpmSde,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheduler {
+    /// Linearly spaced flow times from 1 to 0 before applying the shift.
+    Uniform,
+    /// Reverse lookup from Forge's 1000-element shifted training schedule.
+    Simple,
+    /// Forge Normal with the model's minimum sigma as the last timestep.
+    Normal,
+    /// Karras ramp, rho = 7.
+    Karras,
+}
+
+impl FromStr for Sampler {
+    type Err = String;
+    fn from_str(raw: &str) -> Result<Self, String> {
+        match raw
+            .to_ascii_lowercase()
+            .replace([' ', '_', '-'], "")
+            .as_str()
+        {
+            "euler" => Ok(Self::Euler),
+            "eulera" | "eulerancestral" => Ok(Self::EulerA),
+            "dpm2m" | "dpmpp2m" | "dpm++2m" => Ok(Self::Dpm2m),
+            "dpmsde" | "dpmppsde" | "dpm++sde" => Ok(Self::DpmSde),
+            _ => Err(format!("unknown sampler {raw}")),
+        }
+    }
+}
+
+impl FromStr for Scheduler {
+    type Err = String;
+    fn from_str(raw: &str) -> Result<Self, String> {
+        match raw.to_ascii_lowercase().as_str() {
+            "uniform" => Ok(Self::Uniform),
+            "simple" => Ok(Self::Simple),
+            "normal" => Ok(Self::Normal),
+            "karras" => Ok(Self::Karras),
+            _ => Err(format!("unknown scheduler {raw}")),
+        }
+    }
+}
+
+fn shifted(t: f32, shift: f32) -> f32 {
+    shift * t / (1. + (shift - 1.) * t)
+}
+
+pub fn sigmas(scheduler: Scheduler, steps: usize, shift: f32) -> Result<Vec<f32>> {
+    ensure!(steps > 0 && steps <= 1 << 24, "steps outside f32 grid");
+    ensure!(
+        shift > 0. && shift.is_finite(),
+        "expected a positive finite shift"
+    );
+    if scheduler == Scheduler::Simple {
+        ensure!(
+            steps <= 1000,
+            "simple scheduler has only 1000 training times"
+        );
+    }
+    let low = shifted(0.001, shift);
+    let mut out = Vec::with_capacity(steps + 1);
+    for i in 0..steps {
+        let ramp = i as f32 / (steps - 1).max(1) as f32;
+        let s = if i == 0 {
+            1.
+        } else {
+            match scheduler {
+                Scheduler::Uniform => shifted((steps - i) as f32 / steps as f32, shift),
+                Scheduler::Simple => shifted((1000 - i * 1000 / steps) as f32 / 1000., shift),
+                // Anima's timestep(sigma) is identity, so Forge's "Normal"
+                // applies sigma() to a ramp ending at the already shifted min.
+                Scheduler::Normal => shifted(1. - ramp + low * ramp, shift),
+                Scheduler::Karras => (1. + ramp * (low.powf(1. / 7.) - 1.)).powi(7),
+            }
+        };
+        out.push(s);
+    }
+    out.push(0.);
+    ensure!(
+        out.windows(2).all(|p| p[0] > p[1]),
+        "degenerate sigma schedule"
+    );
+    Ok(out)
+}
+
+fn validate(x: &[f32], expected: usize) -> Result<()> {
+    ensure!(x.len() == expected && expected > 0, "invalid latent length");
+    ensure!(
+        x.iter().all(|v| v.is_finite()),
+        "non-finite latent or velocity"
+    );
+    Ok(())
+}
+
+// DPM++ SDE with eta=1. In half-log-SNR coordinates, exp(-lambda)=s/(1-s).
+// Express sigma_down via the ratio of the endpoints to avoid cancellation.
+fn sde_update(x: &[f32], denoised: &[f32], noise: &[f32], s: f32, t: f32) -> Vec<f32> {
+    let ratio = (t * (1. - s)) / (s * (1. - t));
+    let carry = (t / s) * ratio;
+    let clean = (1. - t) * (1. - ratio * ratio);
+    let stochastic = t * (1. - ratio * ratio).max(0.).sqrt();
+    x.iter()
+        .zip(denoised)
+        .zip(noise)
+        .map(|((&x, &d), &z)| carry * x + clean * d + stochastic * z)
+        .collect()
+}
+
+fn denoise(x: &[f32], v: &mut [f32], sigma: f32) {
+    for (&x, v) in x.iter().zip(v) {
+        *v = x - sigma * *v;
+    }
+}
+
+type Predict<'a> = dyn FnMut(usize, &[f32], f32) -> Result<Vec<f32>> + 'a;
+type After<'a> = dyn FnMut(usize, &[f32]) -> Result<()> + 'a;
+
+/// Integrate from noise to x0, invoking predict with the zero-based step and
+/// after with the completed step count. Noise requests specify element counts.
+/// DPM++ SDE evaluates two velocities per nonterminal step. Its Brownian
+/// increments share the correct covariance but do not use torchsde's seed tree.
+#[allow(clippy::too_many_arguments)]
+pub fn sample(
+    sampler: Sampler,
+    scheduler: Scheduler,
+    steps: usize,
+    shift: f32,
+    initial: Vec<f32>,
+    noise: &mut dyn FnMut(usize) -> Vec<f32>,
+    predict: &mut Predict<'_>,
+    after: &mut After<'_>,
+) -> Result<Vec<f32>> {
+    let mut times = sigmas(scheduler, steps, shift)?;
+    if sampler == Sampler::DpmSde {
+        times[0] = shifted(1. - 1e-4, shift);
+        ensure!(
+            times[0] < 1. && times[0] > times[1],
+            "invalid SDE start time"
+        );
+    }
+    let mut x = initial;
+    let n = x.len();
+    validate(&x, n)?;
+    let mut previous: Option<Vec<f32>> = None;
+    for (i, pair) in times.windows(2).enumerate() {
+        let (s, t) = (pair[0], pair[1]);
+        let mut v = predict(i, &x, s)?;
+        validate(&v, n)?;
+        match sampler {
+            Sampler::Euler => {
+                for (xi, vi) in x.iter_mut().zip(v) {
+                    *xi += vi * (t - s);
+                }
+            }
+            _ if t == 0. => {
+                denoise(&x, &mut v, s);
+                x = v;
+            }
+            Sampler::EulerA => {
+                // Forge sample_euler_ancestral_RF, eta=1.
+                let down = t * (t / s);
+                let scale = (1. - t) / (1. - down);
+                let up = (t * t - (down * scale).powi(2)).max(0.).sqrt();
+                let z = noise(n);
+                validate(&z, n)?;
+                for ((xi, vi), zi) in x.iter_mut().zip(v).zip(z) {
+                    *xi = scale * (*xi + (down - s) * vi) + up * zi;
+                }
+            }
+            Sampler::Dpm2m => {
+                denoise(&x, &mut v, s);
+                let a = t / s;
+                if let Some(old) = previous {
+                    let k = 0.5 * (s / t).ln() / (times[i - 1] / s).ln();
+                    for ((xi, &d), last) in x.iter_mut().zip(&v).zip(old) {
+                        *xi = a * *xi + (1. - a) * (d + k * (d - last));
+                    }
+                } else {
+                    for (xi, &d) in x.iter_mut().zip(&v) {
+                        *xi = a * *xi + (1. - a) * d;
+                    }
+                }
+                previous = Some(v);
+            }
+            Sampler::DpmSde => {
+                denoise(&x, &mut v, s);
+                let mid = 1. / (1. + (((1. - s) * (1. - t)) / (s * t)).sqrt());
+                ensure!(s > mid && mid > t, "SDE midpoint lost precision");
+                let mut z1 = noise(n);
+                validate(&z1, n)?;
+                let y = sde_update(&x, &v, &z1, s, mid);
+                validate(&y, n)?;
+                let mut mid_v = predict(i, &y, mid)?;
+                validate(&mid_v, n)?;
+                denoise(&y, &mut mid_v, mid);
+                // Brownian increments on [s,mid] and [mid,t] are independent.
+                // The full interval reuses the first increment.
+                let z2 = noise(n);
+                validate(&z2, n)?;
+                let a = ((s - mid) / (s - t)).sqrt();
+                let b = ((mid - t) / (s - t)).sqrt();
+                for (first, second) in z1.iter_mut().zip(z2) {
+                    *first = a * *first + b * second;
+                }
+                x = sde_update(&x, &mid_v, &z1, s, t);
+            }
+        }
+        validate(&x, n)?;
+        after(i + 1, &x)?;
+    }
+    Ok(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Exported from Forge's k_diffusion/sampling.py with x(1)=0.83,
+    // v(x,t)=sin(x+t), shift=3, six steps, eta=1, and individual Gaussian
+    // draws replaced by reproducible scalar inputs sin(0.9*j), j=1,2,...
+    // SDE combines the two increments by their relative interval lengths.
+    // Testing the integrator independently of the networks isolates ordering.
+    #[test]
+    fn forge_solver_traces() -> Result<()> {
+        use Sampler::*;
+        use Scheduler::*;
+        let cases = [
+            (
+                Euler,
+                Uniform,
+                [
+                    0.7695879, 0.6899758, 0.58286303, 0.4370889, 0.24338037, 0.02598679,
+                ],
+            ),
+            (
+                EulerA,
+                Simple,
+                [
+                    1.011022,
+                    1.2385585,
+                    1.0211909,
+                    0.37377876,
+                    -0.25780645,
+                    -0.30192894,
+                ],
+            ),
+            (
+                Dpm2m,
+                Normal,
+                [
+                    0.75590324, 0.6499347, 0.49969596, 0.30127326, 0.57173866, 0.5668406,
+                ],
+            ),
+            (
+                DpmSde,
+                Karras,
+                [
+                    0.34668854,
+                    0.11877184,
+                    -0.060499646,
+                    -0.050702043,
+                    -0.041119713,
+                    -0.041005593,
+                ],
+            ),
+        ];
+        for (solver, schedule, target) in cases {
+            let mut draws = 0;
+            let mut trace = Vec::new();
+            let mut calls = Vec::new();
+            let result = sample(
+                solver,
+                schedule,
+                6,
+                3.,
+                vec![0.83],
+                &mut |n| {
+                    draws += 1;
+                    vec![(0.9f64 * draws as f64).sin() as f32; n]
+                },
+                &mut |i, x, t| {
+                    calls.push(i);
+                    Ok(vec![(x[0] + t).sin()])
+                },
+                &mut |i, x| {
+                    assert_eq!(i, trace.len() + 1);
+                    trace.push(x[0]);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(trace.len(), 6);
+            assert_eq!(result[0], trace[5]);
+            assert_eq!(calls.len(), if solver == DpmSde { 11 } else { 6 });
+            assert_eq!(
+                draws,
+                match solver {
+                    DpmSde => 10,
+                    EulerA => 5,
+                    _ => 0,
+                }
+            );
+            for (measured, expected) in trace.into_iter().zip(target) {
+                assert!(
+                    (measured - expected).abs() < 2e-5,
+                    "{solver:?}: {measured} vs {expected}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_grids_and_predictions() {
+        assert!(sigmas(Scheduler::Normal, 0, 1.).is_err());
+        assert!(sigmas(Scheduler::Simple, 1001, 1.).is_err());
+        assert!(sigmas(Scheduler::Karras, 5, f32::NAN).is_err());
+        for solver in [
+            Sampler::Euler,
+            Sampler::EulerA,
+            Sampler::Dpm2m,
+            Sampler::DpmSde,
+        ] {
+            for bad in [vec![], vec![f32::INFINITY]] {
+                let result = sample(
+                    solver,
+                    Scheduler::Uniform,
+                    4,
+                    1.,
+                    vec![1.],
+                    &mut |_| unreachable!(),
+                    &mut |_, _, _| Ok(bad.clone()),
+                    &mut |_, _| unreachable!(),
+                );
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn complete_grids_and_cancellation() -> Result<()> {
+        for s in [
+            Scheduler::Uniform,
+            Scheduler::Simple,
+            Scheduler::Normal,
+            Scheduler::Karras,
+        ] {
+            assert_eq!(sigmas(s, 1, 3.)?, [1., 0.]);
+            let grid = sigmas(s, 28, 3.)?;
+            assert_eq!(grid.len(), 29);
+            assert_eq!(grid[0], 1.);
+            assert_eq!(grid[28], 0.);
+        }
+        let mut calls = 0;
+        let result = sample(
+            Sampler::Euler,
+            Scheduler::Uniform,
+            3,
+            1.,
+            vec![0.],
+            &mut |_| unreachable!(),
+            &mut |_, _, _| {
+                calls += 1;
+                Ok(vec![1.])
+            },
+            &mut |i, _| {
+                ensure!(i < 2, "stop");
+                Ok(())
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(result.unwrap_err().to_string(), "stop");
+        Ok(())
+    }
+}
