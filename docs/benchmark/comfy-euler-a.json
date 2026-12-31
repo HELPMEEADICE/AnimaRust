@@ -1,0 +1,247 @@
+{
+  "gpu": "NVIDIA GeForce RTX 4080 SUPER",
+  "torch": "2.9.1+cu130",
+  "python": "3.13.11 (tags/v3.13.11:6278944, Dec  5 2025, 16:26:58) [MSC v.1944 64 bit (AMD64)]",
+  "cuda": "13.0",
+  "comfyui": "0.45.0",
+  "flags": [
+    "--offline",
+    "--disable-all-custom-nodes",
+    "--disable-cuda-malloc",
+    "--disable-dynamic-vram",
+    "--preview-method",
+    "none",
+    "--fp16-unet",
+    "--fp16-vae",
+    "--fp16-text-enc",
+    "--use-pytorch-cross-attention"
+  ],
+  "models": [
+    "Stable-diffusion/anima-base-v1.0.safetensors",
+    "text_encoder/qwen_3_06b_base.safetensors",
+    "VAE/qwen_image_vae.safetensors"
+  ],
+  "engine": "Anima",
+  "tokenizer": "AnimaTokenizer",
+  "original_shift": 3.0,
+  "shift": 1.0,
+  "multiplier": 1.0,
+  "sampler": "euler_ancestral",
+  "scheduler": "simple",
+  "sampler_function": "sample_euler_ancestral_RF",
+  "prompt": "masterpiece, best quality, scenery, a small red cabin beside a lake, mountains, pine trees, blue sky, clouds, sunlight, reflection",
+  "negative": "low quality, blurry, worst quality",
+  "steps": 12,
+  "cfg": 4.0,
+  "width": 512,
+  "height": 512,
+  "batch_size": 1,
+  "initialize_seconds": 4.914317999995546,
+  "load_seconds": 1.641199300000153,
+  "images": [
+    {
+      "seed": 1234,
+      "processing_seconds": 2.694963000001735,
+      "png_seconds": 0.04850509999960195,
+      "conditioning_cached": false,
+      "sigmas": [
+        1.0,
+        0.9169999957084656,
+        0.8339999914169312,
+        0.75,
+        0.6669999957084656,
+        0.5839999914169312,
+        0.5,
+        0.4169999957084656,
+        0.33399999141693115,
+        0.25,
+        0.16699999570846558,
+        0.08399999886751175,
+        0.0
+      ],
+      "timesteps": [
+        1.0,
+        0.9169999957084656,
+        0.8339999914169312,
+        0.75,
+        0.6669999957084656,
+        0.5839999914169312,
+        0.5,
+        0.4169999957084656,
+        0.33399999141693115,
+        0.25,
+        0.16699999570846558,
+        0.08399999886751175
+      ],
+      "cfg_batches": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "dit_inputs": [
+        [
+          "cuda:0",
+          "torch.float16"
+        ]
+      ],
+      "stages_s": {
+        "text": 0.29732891845703124,
+        "denoise": 2.1907314453125,
+        "vae": 0.2067193298339844
+      },
+      "rgb_sha256": "e60920dd6ea5601649e800df433e89859c05f5b3e3dd73db7a1042bf31c3df6e",
+      "peak_allocated": 6011205632,
+      "peak_reserved": 6171918336
+    },
+    {
+      "seed": 1235,
+      "processing_seconds": 0.9235613000055309,
+      "png_seconds": 0,
+      "conditioning_cached": true,
+      "sigmas": [
+        1.0,
+        0.9169999957084656,
+        0.8339999914169312,
+        0.75,
+        0.6669999957084656,
+        0.5839999914169312,
+        0.5,
+        0.4169999957084656,
+        0.33399999141693115,
+        0.25,
+        0.16699999570846558,
+        0.08399999886751175,
+        0.0
+      ],
+      "timesteps": [
+        1.0,
+        0.9169999957084656,
+        0.8339999914169312,
+        0.75,
+        0.6669999957084656,
+        0.5839999914169312,
+        0.5,
+        0.4169999957084656,
+        0.33399999141693115,
+        0.25,
+        0.16699999570846558,
+        0.08399999886751175
+      ],
+      "cfg_batches": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "dit_inputs": [
+        [
+          "cuda:0",
+          "torch.float16"
+        ]
+      ],
+      "stages_s": {
+        "text": 1.0591999627649784e-05,
+        "denoise": 0.8904267578125,
+        "vae": 0.03306339263916016
+      },
+      "rgb_sha256": "0a102ea1f8de9f7de9a4ebf6984c9fc54b2828f9806a0c8c0ffbcc628b476d80",
+      "peak_allocated": 6011205632,
+      "peak_reserved": 6180306944
+    },
+    {
+      "seed": 1236,
+      "processing_seconds": 0.9206154000057722,
+      "png_seconds": 0,
+      "conditioning_cached": true,
+      "sigmas": [
+        1.0,
+        0.9169999957084656,
+        0.8339999914169312,
+        0.75,
+        0.6669999957084656,
+        0.5839999914169312,
+        0.5,
+        0.4169999957084656,
+        0.33399999141693115,
+        0.25,
+        0.16699999570846558,
+        0.08399999886751175,
+        0.0
+      ],
+      "timesteps": [
+        1.0,
+        0.9169999957084656,
+        0.8339999914169312,
+        0.75,
+        0.6669999957084656,
+        0.5839999914169312,
+        0.5,
+        0.4169999957084656,
+        0.33399999141693115,
+        0.25,
+        0.16699999570846558,
+        0.08399999886751175
+      ],
+      "cfg_batches": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "dit_inputs": [
+        [
+          "cuda:0",
+          "torch.float16"
+        ]
+      ],
+      "stages_s": {
+        "text": 2.8831999748945236e-05,
+        "denoise": 0.8875637817382812,
+        "vae": 0.03294655990600586
+      },
+      "rgb_sha256": "e7cffde9a76a17fb581f5120ccb2d091e7b8c2a2ec4acf1d5b39e6e62d3375bd",
+      "peak_allocated": 6011205632,
+      "peak_reserved": 6180306944
+    }
+  ],
+  "precision": {
+    "dit": {
+      "torch.float16": 2091068928
+    },
+    "text": {
+      "torch.float32": 1,
+      "torch.bfloat16": 596049920
+    },
+    "vae": {
+      "torch.float16": 126892531
+    }
+  },
+  "first_series_seconds": 11.171789499996521,
+  "peak_working_set": 9254686720,
+  "process_seconds": 12.088822799996706
+}
