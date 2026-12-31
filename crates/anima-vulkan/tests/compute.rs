@@ -299,6 +299,7 @@ fn full_compute() -> Result<()> {
     for (index, name) in gpus.iter().enumerate() {
         eprintln!("Vulkan {index} {name}");
         let gpu = Vulkan::new(index)?;
+        eprintln!("Available {} MiB", gpu.available_bytes().unwrap() >> 20);
         point(&gpu)?;
         int8(&gpu, 0)?;
         int8(&gpu, 256)?;

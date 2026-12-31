@@ -54,6 +54,10 @@ impl Backend for Vulkan {
         (self.device.current.get(), self.device.peak.get())
     }
 
+    fn available_bytes(&self) -> Option<u64> {
+        self.device.available()
+    }
+
     fn run(&self, op: Op, args: &[&Buf], len: usize) -> Result<Buf> {
         use Op::*;
         let mut inputs = Vec::with_capacity(args.len());

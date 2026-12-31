@@ -83,6 +83,8 @@ pub(crate) struct Device {
     pub limits: vk::PhysicalDeviceLimits,
     pub subgroup32: bool,
     pub wide_subgroup32: bool,
+    physical: vk::PhysicalDevice,
+    memory_budget: bool,
     alloc: RefCell<Option<Allocator>>,
     pub current: Cell<u64>,
     pub peak: Cell<u64>,
@@ -105,7 +107,29 @@ impl Device {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&[1.0])];
-        let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        // SAFETY: extension and core-feature queries use a live device handle.
+        let (extensions, supported) = unsafe {
+            (
+                instance.vk.enumerate_device_extension_properties(gpu)?,
+                instance.vk.get_physical_device_features(gpu),
+            )
+        };
+        let has = |name| {
+            extensions
+                .iter()
+                .any(|ext| ext.extension_name_as_c_str().ok() == Some(name))
+        };
+        let memory_budget = has(ash::ext::memory_budget::NAME);
+        let mut enabled = Vec::new();
+        if memory_budget {
+            enabled.push(ash::ext::memory_budget::NAME.as_ptr());
+        }
+        let features = vk::PhysicalDeviceFeatures::default()
+            .robust_buffer_access(supported.robust_buffer_access == vk::TRUE);
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .enabled_features(&features)
+            .enabled_extension_names(&enabled);
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
         // SAFETY: query is a Vulkan 1.1 core command and gpu is live.
@@ -131,6 +155,8 @@ impl Device {
             // Intel UHD 770 (101.6129) returns incomplete 384-wide rows
             // with the unrolled arithmetic shader. Use workgroup sums there.
             wide_subgroup32: subgroup32 && props.vendor_id != 0x8086,
+            physical: gpu,
+            memory_budget,
             alloc: RefCell::new(None),
             current: Cell::new(0),
             peak: Cell::new(0),
@@ -146,6 +172,36 @@ impl Device {
         })?;
         dev.alloc.replace(Some(allocator));
         Ok(Rc::new(dev))
+    }
+
+    pub fn available(&self) -> Option<u64> {
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default();
+        if self.memory_budget {
+            props = props.push_next(&mut budget);
+        }
+        // SAFETY: memory-budget queries are chained only if the extension
+        // is advertised. Heap indices are taken from the same call.
+        unsafe {
+            self._instance
+                .vk
+                .get_physical_device_memory_properties2(self.physical, &mut props);
+        }
+        let memory = props.memory_properties;
+        // Do not add BAR and ordinary device-local heaps: some GPUs report
+        // two windows onto the same physical memory.
+        let (i, heap) = memory.memory_heaps[..memory.memory_heap_count as usize]
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .max_by_key(|(_, h)| h.size)?;
+        Some(if self.memory_budget && budget.heap_budget[i] != 0 {
+            budget.heap_budget[i]
+                .min(heap.size)
+                .saturating_sub(budget.heap_usage[i])
+        } else {
+            heap.size.saturating_sub(self.current.get())
+        })
     }
 
     pub fn allocate(self: &Rc<Self>, size: u64, location: MemoryLocation) -> Result<Storage> {
