@@ -291,7 +291,9 @@ impl Backend for Cuda {
             Ok(Some(
                 self.stream
                     .clone_dtoh(&output)?
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|a| [a[0], a[1], a[2]])
                     .collect(),
             ))
@@ -808,7 +810,7 @@ mod tests {
                 &[&q, &k, &v],
                 len,
             )?;
-            for (i, head) in gpu.read(&y, len)?.chunks_exact(128).enumerate() {
+            for (i, head) in gpu.read(&y, len)?.as_chunks::<128>().0.iter().enumerate() {
                 let n = i / 4 + 1;
                 let offset = (i / 2 % 2) * 100;
                 // Match the operation order, including FP32 rounding on

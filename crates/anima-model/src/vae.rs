@@ -128,7 +128,7 @@ impl<B: Backend> Network<B> {
     }
     pub fn decode(&self, z: &[f32], mut h: usize, mut w: usize) -> Result<Vec<f32>> {
         let mut hwc = vec![0.; h * w * 16];
-        for (i, row) in hwc.chunks_exact_mut(16).enumerate() {
+        for (i, row) in hwc.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             for c in 0..16 {
                 row[c] = z[c * h * w + i] * STD[c] + MEAN[c];
             }

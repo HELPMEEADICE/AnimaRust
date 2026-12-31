@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn ssim_channels_are_separate() {
         let mut rows = vec![[0, 0]; 12 * 13 * 3];
-        for p in rows.chunks_exact_mut(3) {
+        for p in rows.as_chunks_mut::<3>().0 {
             p[0][1] = 255;
         }
         let score = ssim(&rows, 13, 12);

@@ -2,6 +2,7 @@
 
 ## 0.1.0-dev
 
+- 固定长度分块改用数组切片，修复 Rust 1.101 下 Windows 和 Linux CI 的 Clippy 报错。
 - 采用 AGPL-3.0-only，Windows 打包脚本随包附带 LICENSE。
 
 ### 数值和性能复验

@@ -150,7 +150,9 @@ fn fp8(gpu: &Vulkan, e5m2: bool) -> Result<()> {
         }
     }
     let packed = codes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| f16::from_le_bytes([pair[0], pair[1]]))
         .collect::<Vec<_>>();
     let out = gpu.run(
@@ -191,7 +193,9 @@ fn int8(gpu: &Vulkan, group: usize) -> Result<()> {
     let w = (0..n * k).map(|i| (i * 23) as i8).collect::<Vec<_>>();
     let scales = std::array::from_fn::<_, 16, _>(|i| (i + 1) as f32 / 2000.);
     let packed = w
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|a| f16::from_le_bytes([a[0] as u8, a[1] as u8]))
         .collect::<Vec<_>>();
     let mut expected = Vec::new();
@@ -283,7 +287,9 @@ fn ggml(gpu: &Vulkan, ty: u32) -> Result<()> {
         }
     }
     let packed = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|a| f16::from_le_bytes([a[0], a[1]]))
         .collect::<Vec<_>>();
     let out = gpu.run(
@@ -367,7 +373,13 @@ fn causal_prefix(gpu: &Vulkan, n: usize) -> Result<()> {
         &[&q, &k, &gpu.upload(&values)?],
         n * heads * 128,
     )?;
-    for (row, actual) in gpu.read(&y, n * heads * 128)?.chunks_exact(128).enumerate() {
+    for (row, actual) in gpu
+        .read(&y, n * heads * 128)?
+        .as_chunks::<128>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let count = row / heads + 1;
         let mut expected = [0.; 128];
         for (channel, value) in expected.iter_mut().enumerate() {

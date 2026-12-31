@@ -80,7 +80,7 @@ impl<B: Backend> Network<B> {
             "llm_adapter.norm.weight",
         )?;
         let mut out = self.read(&x)?;
-        for (row, w) in out.chunks_exact_mut(1024).zip(weights) {
+        for (row, w) in out.as_chunks_mut::<1024>().0.iter_mut().zip(weights) {
             for v in row {
                 *v *= w;
             }

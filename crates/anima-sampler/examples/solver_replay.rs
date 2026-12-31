@@ -16,8 +16,10 @@ fn tensor(path: &Path, count: usize) -> Result<Vec<f32>> {
         path.display()
     );
     let values: Vec<_> = data
-        .chunks_exact(4)
-        .map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|s| f32::from_le_bytes(*s))
         .collect();
     ensure!(
         values.iter().all(|x| x.is_finite()),

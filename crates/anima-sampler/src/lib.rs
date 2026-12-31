@@ -81,7 +81,7 @@ impl CpuRng {
             return (0..len).map(|_| self.scalar()).collect();
         }
         let mut result = vec![0.0; len];
-        for block in result.chunks_exact_mut(16) {
+        for block in result.as_chunks_mut::<16>().0 {
             self.block(block);
         }
         if !len.is_multiple_of(16) {

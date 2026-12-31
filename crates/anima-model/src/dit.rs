@@ -37,7 +37,7 @@ pub(crate) fn spatial_phases(h: usize, w: usize) -> Vec<f32> {
     let freq: Vec<_> = (0..21)
         .map(|i| half(1. / half(theta.powf(half(i as f32 / 21.)))))
         .collect();
-    for (i, row) in out.chunks_exact_mut(64).enumerate() {
+    for (i, row) in out.as_chunks_mut::<64>().0.iter_mut().enumerate() {
         for (offset, coord) in [(22, i / w), (43, i % w)] {
             for (j, &f) in freq.iter().enumerate() {
                 row[offset + j] = coord as f32 * f;

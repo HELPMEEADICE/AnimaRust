@@ -137,7 +137,12 @@ pub fn spatial_table(phases: &[f32]) -> Result<Vec<f32>> {
         "invalid phase table"
     );
     let mut table = vec![0.; phases.len() * 2];
-    for (row, angles) in table.chunks_exact_mut(128).zip(phases.chunks_exact(64)) {
+    for (row, angles) in table
+        .as_chunks_mut::<128>()
+        .0
+        .iter_mut()
+        .zip(phases.as_chunks::<64>().0)
+    {
         for (i, angle) in angles.iter().enumerate() {
             (row[i + 64], row[i]) = angle.sin_cos();
         }

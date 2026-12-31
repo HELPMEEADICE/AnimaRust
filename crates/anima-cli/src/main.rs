@@ -170,8 +170,10 @@ fn run<B: Backend>(
         .map(|p| -> Result<Vec<f32>> {
             let v = std::fs::read(p)?;
             ensure!(v.len() % 4 == 0, "expected little-endian f32 noise");
-            Ok(v.chunks_exact(4)
-                .map(|a| f32::from_le_bytes(a.try_into().unwrap()))
+            Ok(v.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|a| f32::from_le_bytes(*a))
                 .collect())
         })
         .transpose()?;
