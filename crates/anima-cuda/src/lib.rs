@@ -1,4 +1,5 @@
 //! CUDA Driver, NVRTC and cuBLAS. One ordered stream per engine.
+mod ggml;
 use anima_tensor::{Backend, Op};
 use anyhow::{Result, bail, ensure};
 use cudarc::{
@@ -69,8 +70,10 @@ impl Cuda {
         let ctx = CudaContext::new(index)?;
         let stream = ctx.new_stream()?;
         let blas = CudaBlas::new(stream.clone())?;
-        let module = ctx.load_module(compile_ptx(include_str!(
-            "../../../kernels/cuda/inference.cu"
+        let module = ctx.load_module(compile_ptx(concat!(
+            include_str!("../../../kernels/cuda/inference.cu"),
+            "\n",
+            include_str!("../../../kernels/cuda/ggml.cu")
         ))?)?;
         Ok(Self {
             stream,
@@ -214,6 +217,12 @@ impl Backend for Cuda {
                         bail!("expected half weights")
                     };
                     self.gemm(x, w, &mut out, m as i32, n as i32, k as i32)?;
+                }
+                Ggml { .. } => {
+                    let Data::Half(w) = &args[1].data else {
+                        bail!("expected packed GGML weights")
+                    };
+                    self.ggml(x, w, &mut out, op)?;
                 }
                 Int8 { m, n, k, group } => {
                     let Data::Half(w) = &args[1].data else {
