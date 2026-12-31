@@ -1,0 +1,30 @@
+name: rust
+on: [push, pull_request]
+permissions:
+  contents: read
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rust:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked -p anima-cli --no-default-features --features vulkan
+      - run: cargo build --locked -p anima-cli --no-default-features --features cuda
+      - name: Check dependency policy
+        shell: bash
+        run: |
+          cargo tree --locked --workspace --all-features --prefix none > deps.txt
+          if grep -E '^(burn(-[^ ]*)?|tch|torch-sys|ort|ort-sys|pyo3) ' deps.txt; then exit 1; fi
+
