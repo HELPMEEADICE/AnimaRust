@@ -70,6 +70,9 @@ pub struct Cuda {
     blas: CudaBlas,
     module: Arc<CudaModule>,
     sliced: bool,
+    register_softmax: bool,
+    large_l2: bool,
+    score_capacity: usize,
     staging: std::cell::RefCell<std::collections::HashMap<usize, PinnedHostSlice<u8>>>,
     counter: Counter,
 }
@@ -98,13 +101,23 @@ impl Cuda {
         let module = ctx.load_module(compile_ptx(concat!(
             include_str!("../../../kernels/cuda/inference.cu"),
             "\n",
-            include_str!("../../../kernels/cuda/ggml.cu")
+            include_str!("../../../kernels/cuda/ggml.cu"),
+            "\n",
+            include_str!("../../../kernels/cuda/attention.cu")
         ))?)?;
         Ok(Self {
             stream,
             blas,
             module,
             sliced: std::env::var_os("ANIMA_ONLINE_ATTENTION").is_none(),
+            register_softmax: std::env::var_os("ANIMA_CUDA_BASELINE_ATTN").is_none(),
+            large_l2: ctx
+                .attribute(
+                    cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE,
+                )
+                .unwrap_or(0)
+                >= (64 << 20),
+            score_capacity: 16 * 1024 * 1024,
             staging: Default::default(),
             counter: Rc::default(),
         })

@@ -25,11 +25,33 @@ impl Cuda {
         ensure!(heads == kv, "sliced attention requires equal head counts");
         let s = &self.stream;
         let stride = (heads * dim) as i32;
-        let block = rows.min(16 * 1024 * 1024 / (heads * keys));
+        // At 16 heads, a 32 MiB score slice leaves room in the 64 MiB L2
+        // for Q/K/V. Keep the larger slice for 4096 keys where SGEMM has
+        // too few query rows and for VAE, whose SGEMM may change reduction
+        // order with slice height. Only split full, known DiT tiles.
+        let capacity = if self.large_l2
+            && self.register_softmax
+            && heads == 16
+            && dim == 128
+            && matches!(keys, 512 | 1024)
+            && rows.is_multiple_of(524288 / keys)
+        {
+            self.score_capacity.min(8 * 1024 * 1024)
+        } else {
+            self.score_capacity
+        };
+        let block = rows.min(capacity / (heads * keys));
         ensure!(block > 0, "attention slice exceeds memory limit");
         let (one, zero) = (1f32, 0f32);
         let scale = 1. / (dim as f32).sqrt();
-        let softmax = self.module.load_function("row_softmax")?;
+        let function = match (self.register_softmax, keys) {
+            (true, 512) => "softmax_512",
+            (true, 1024) => "softmax_1024",
+            (true, 2048) => "softmax_2048",
+            (true, 4096) => "softmax_4096",
+            _ => "row_softmax",
+        };
+        let softmax = self.module.load_function(function)?;
         use cublasOperation_t::{CUBLAS_OP_N as n, CUBLAS_OP_T as t};
         // SAFETY: Op::validate proved all four packed matrices fit their buffers.
         // Tiles cover disjoint query rows with stride heads*dim. Each batch
@@ -99,6 +121,122 @@ impl Cuda {
                     dim as i64,
                     batches,
                 )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn probe(count: usize, mut state: u32) -> Vec<f32> {
+        (0..count)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 8) as f32 / 4194304. - 2.
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn register_softmax_matches_generic() -> Result<()> {
+        let mut gpu = Cuda::new(0)?;
+        for (rows, keys, heads) in [
+            (513, 512, 2),
+            (513, 1024, 2),
+            (513, 2048, 2),
+            (513, 4096, 2),
+            (1024, 1024, 16),
+            (2048, 512, 16),
+        ] {
+            let dim = 128;
+            let n = rows * heads * dim;
+            let q = gpu.upload(&probe(n, 10))?;
+            let k = gpu.upload(&probe(keys * heads * dim, 11))?;
+            let v = gpu.upload(&probe(keys * heads * dim, 12))?;
+            let op = Op::Attention {
+                q: rows,
+                k: keys,
+                heads,
+                kv: heads,
+                dim,
+                causal: false,
+            };
+            gpu.score_capacity = if heads == 2 {
+                256 * heads * keys
+            } else {
+                16 << 20
+            };
+            gpu.large_l2 = true;
+            gpu.register_softmax = false;
+            let reference = gpu.run(op, &[&q, &k, &v], n)?;
+            let expected = gpu.read(&reference, n)?;
+            gpu.register_softmax = true;
+            let optimized = gpu.run(op, &[&q, &k, &v], n)?;
+            let actual = gpu.read(&optimized, n)?;
+            assert!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{keys} keys: changed attention results"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an idle CUDA device"]
+    fn profile_attention() -> Result<()> {
+        let mut gpu = Cuda::new(0)?;
+        gpu.large_l2 = false; // profile the explicit slice sizes below
+        for (rows, keys, heads, dim, reps) in [
+            (1024, 512, 16, 128, 64),
+            (1024, 1024, 16, 128, 64),
+            (4096, 512, 16, 128, 16),
+            (4096, 4096, 16, 128, 5),
+            (4096, 4096, 1, 384, 16),
+        ] {
+            let n = rows * heads * dim;
+            let q = gpu.upload(&probe(n, 10))?;
+            let k = gpu.upload(&probe(keys * heads * dim, 11))?;
+            let v = gpu.upload(&probe(keys * heads * dim, 12))?;
+            let op = Op::Attention {
+                q: rows,
+                k: keys,
+                heads,
+                kv: heads,
+                dim,
+                causal: false,
+            };
+            let mut reference = Vec::new();
+            for (registers, mb) in [(false, 64), (true, 64), (true, 32), (true, 16), (true, 8)] {
+                gpu.score_capacity = mb * 256 * 1024;
+                gpu.register_softmax = registers;
+                let result = gpu.run(op, &[&q, &k, &v], n)?;
+                let actual = gpu.read(&result, n)?;
+                if reference.is_empty() {
+                    reference = actual.clone()
+                }
+                let max_error = reference
+                    .iter()
+                    .zip(actual)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0., f32::max);
+                gpu.sync()?;
+                let start = Instant::now();
+                for _ in 0..reps {
+                    gpu.run(op, &[&q, &k, &v], n)?;
+                }
+                gpu.sync()?;
+                let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(reps);
+                println!(
+                    "q={rows} k={keys} d={dim} registers={registers} MiB={mb} us={us:.1} max={max_error}"
+                );
             }
         }
         Ok(())
