@@ -109,7 +109,11 @@ impl Cuda {
             "\n",
             include_str!("../../../kernels/cuda/ggml.cu"),
             "\n",
-            include_str!("../../../kernels/cuda/attention.cu")
+            include_str!("../../../kernels/cuda/attention.cu"),
+            "\n",
+            include_str!("../../../kernels/cuda/normalization.cu"),
+            "\n",
+            include_str!("../../../kernels/cuda/text.cu")
         ))?)?;
         Ok(Self {
             stream,
@@ -232,6 +236,23 @@ impl Cuda {
 }
 impl Backend for Cuda {
     type Buf = Rc<Allocation>;
+    fn text_rope(&self, length: usize, dim: usize, theta: f32) -> Result<Self::Buf> {
+        let count = anima_tensor::rotary_size(length, dim, theta)?;
+        let fun = self.module.load_function("text_angles")?;
+        // SAFETY: rotary_size requires a positive even width and a signed 32-bit
+        // element count. One thread writes two distinct slots in the current row.
+        unsafe {
+            let mut dst = self.stream_alloc::<f32>(count)?;
+            self.stream
+                .launch_builder(&fun)
+                .arg(&mut dst)
+                .arg(&(count as u32))
+                .arg(&(dim as i32))
+                .arg(&theta)
+                .launch(LaunchConfig::for_num_elems((count / 2) as u32))?;
+            Ok(self.track(Data::Float(dst)))
+        }
+    }
     fn upload_bf16(&self, bytes: &[u8]) -> Result<Option<Self::Buf>> {
         ensure!(
             !bytes.is_empty() && bytes.len().is_multiple_of(2) && bytes.len() <= u32::MAX as usize,
@@ -450,7 +471,11 @@ impl Backend for Cuda {
                         self.sliced_attention(x, input(1)?, input(2)?, &mut out, op)?;
                         return Ok(self.track(Data::Float(out)));
                     }
-                    let fun = self.module.load_function(&format!("attn{dim}"))?;
+                    let fun = if causal && k <= 32 && dim == 128 {
+                        self.module.load_function("causal_short")?
+                    } else {
+                        self.module.load_function(&format!("attn{dim}"))?
+                    };
                     s.launch_builder(&fun)
                         .arg(x)
                         .arg(input(1)?)
@@ -464,7 +489,13 @@ impl Backend for Cuda {
                         .launch(warp_cfg(q * heads))?;
                 }
                 Rms { width, .. } | Ada { width } => {
-                    let fun = self.module.load_function("row_norm")?;
+                    let fast = match op {
+                        Rms { .. } => matches!(width, 64 | 128 | 1024 | 2048 | 4096),
+                        _ => width == 2048,
+                    };
+                    let fun =
+                        self.module
+                            .load_function(if fast { "vector_norm" } else { "row_norm" })?;
                     let (eps, ada) = match op {
                         Rms { eps, .. } => (eps, 0i32),
                         _ => (1e-6, 1),
@@ -477,7 +508,15 @@ impl Backend for Cuda {
                         .arg(&(width as i32))
                         .arg(&eps)
                         .arg(&ada)
-                        .launch(warp_cfg(len / width))?;
+                        .launch(if fast && width > 128 {
+                            LaunchConfig {
+                                grid_dim: ((len / width) as u32, 1, 1),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            }
+                        } else {
+                            warp_cfg(len / width)
+                        })?;
                 }
                 _ => {
                     let (id, a, b, c, d, e, f) = match op {

@@ -20,7 +20,13 @@ extern "C" __global__ void point(const float *x,const float *y,const float *z,fl
     case 4:out[i]=0.5f*x[i]*(1.f+erff(x[i]*0.7071067811865475f));break;
     case 5:{
         int h=b/2, j=i%b, p=i/(a*b)*b+j%h;
-        out[i]=x[i]*y[p]+(j<h?-x[i+h]:x[i-h])*y[p+h];break;
+        float u=x[i],v=j<h?-x[i+h]:x[i-h];
+        float c0=y[p],s0=y[p+h];
+        // Adapter addcmul uses separately rounded products. Split-half RoPE
+        // in Qwen and the DiT fuses the left lane in both expressions.
+        out[i]=b==64 ? __fmul_rn(u,c0)+__fmul_rn(v,s0) :
+               (j<h?fmaf(u,c0,v*s0):fmaf(v,s0,u*c0));
+        break;
     }
     case 6:{
         int channel=i%c, t=i/c, pos=t/9+e, w=b*d;
