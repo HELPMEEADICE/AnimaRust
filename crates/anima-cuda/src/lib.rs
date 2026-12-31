@@ -601,6 +601,8 @@ impl Backend for Cuda {
                     }
                     let fun = if causal && k <= 32 && dim == 128 {
                         self.module.load_function("causal_short")?
+                    } else if causal && q == k && k <= 1024 && dim == 128 {
+                        self.module.load_function("causal_warp")?
                     } else {
                         self.module.load_function(&format!("attn{dim}"))?
                     };
@@ -776,6 +778,53 @@ mod tests {
                     .all(|&v| v == ((i + 1) * 1024) as f32),
                 "staging overwritten before matrix {i} finished uploading"
             );
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn causal_gqa_edges() -> Result<()> {
+        let gpu = Cuda::new(0)?;
+        for count in [32, 33, 687, 1024, 1025] {
+            let len = count * 4 * 128;
+            let q = gpu.upload(&vec![0.; len])?;
+            let k = gpu.upload(&vec![0.; len / 2])?;
+            // Uniform causal attention returns the mean of each prefix.
+            // Differing value heads detect incorrect GQA broadcast.
+            let v = gpu.upload(
+                &(0..len / 2)
+                    .map(|i| (i / 256 + 100 * (i / 128 % 2)) as f32)
+                    .collect::<Vec<_>>(),
+            )?;
+            let y = gpu.run(
+                Op::Attention {
+                    q: count,
+                    k: count,
+                    heads: 4,
+                    kv: 2,
+                    dim: 128,
+                    causal: true,
+                },
+                &[&q, &k, &v],
+                len,
+            )?;
+            for (i, head) in gpu.read(&y, len)?.chunks_exact(128).enumerate() {
+                let n = i / 4 + 1;
+                let offset = (i / 2 % 2) * 100;
+                // Match the operation order, including FP32 rounding on
+                // every weighted value. Online attention normalizes last.
+                let expected = if count <= 1024 {
+                    let weight = f64::from(1.0 / n as f32);
+                    (0..n).fold(0., |sum, j| {
+                        (weight * (offset + j) as f64 + f64::from(sum)) as f32
+                    })
+                } else {
+                    offset as f32 + (n - 1) as f32 * 0.5
+                };
+                for &x in head {
+                    assert_eq!(x, expected, "{count} tokens, row {i}");
+                }
+            }
         }
         Ok(())
     }

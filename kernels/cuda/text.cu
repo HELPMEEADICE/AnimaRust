@@ -46,6 +46,44 @@ extern "C" __global__ void causal_short(const float *q,const float *k,const floa
     for(int j=0;j<4;j++)out[base+lane+j*32]=y[j];
 }
 
+// Longer causal GQA. The dispatch bounds each row to 1024 keys and a
+// block to four warps. Store a single row per warp, never a full QK matrix.
+// The lane-local sum precedes the warp tree, as in persistent softmax.
+extern "C" __global__ void causal_warp(const float *q,const float *k,const float *v,
+    float *out,int rows,int keys,int heads,int kv,int causal) {
+    __shared__ float scores[4][1024];
+    int warp=threadIdx.x/32, lane=threadIdx.x%32;
+    int row=blockIdx.x*4+warp;
+    if(row>=rows)return;
+    int base=row*128, stride=kv*128, off=(row%heads)/(heads/kv)*128;
+    int n=row/heads+1;
+    float *p=scores[warp];
+    float mx=-3.402823e38f;
+    for(int i=lane;i<n;i+=32) {
+        float s=scaled_dot<1>(q+base,k+i*stride+off);
+        mx=fmaxf(mx,s);
+        p[i]=s;
+    }
+    #pragma unroll
+    for(int d=16;d;d/=2)mx=fmaxf(mx,__shfl_xor_sync(0xffffffff,mx,d));
+    float total=0.f;
+    for(int i=lane;i<n;i+=32) {
+        float e=expf(p[i]-mx);
+        p[i]=e;
+        total+=e;
+    }
+    total=warp_sum(total);
+    for(int i=lane;i<n;i+=32)p[i]/=total;
+    __syncwarp();
+    float y[4]={};
+    for(int i=0;i<n;i++){
+        #pragma unroll
+        for(int j=0;j<4;j++) y[j]=fmaf(p[i],v[i*stride+off+lane+j*32],y[j]);
+    }
+    #pragma unroll
+    for(int j=0;j<4;j++)out[base+lane+j*32]=y[j];
+}
+
 extern "C" __global__ void text_angles(float *dst, unsigned count, int dim, float theta) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=count/2)return;
