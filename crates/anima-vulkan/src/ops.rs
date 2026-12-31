@@ -115,7 +115,7 @@ impl Backend for Vulkan {
                 if self.cooperative_matrix()
                     && format_id == 0
                     && (m | n).is_multiple_of(64)
-                    && k.is_multiple_of(16)
+                    && k.is_multiple_of(32)
                 {
                     launch!("cooperative", params, tiles);
                 } else {

@@ -8,13 +8,16 @@
 // row-major, so B uses a column-major load to perform the transpose.
 layout(local_size_x=128) in;
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
-layout(binding=1,std430) readonly buffer X { float x[]; };
+layout(binding=1,std430) readonly buffer X { vec4 x[]; };
 // The host dispatches complete 64x64 FP16 tiles only. Keep quantization
 // branches and non-uniform edge stores out of cooperative matrix code.
-layout(binding=2,std430) readonly buffer W { uint weights[]; };
+layout(binding=2,std430) readonly buffer W { uvec4 weights[]; };
 layout(push_constant) uniform Params { uint m, n, k; };
-shared float16_t lhs[64*16];
-shared float16_t rhs[64*16];
+// Each uvec4 carries eight FP16 lanes. coopMatLoad offsets and strides
+// count array elements. One pad vector per 32-wide row reduces bank
+// conflicts when a subgroup reads its 16x16 fragments.
+shared uvec4 lhs[64*5];
+shared uvec4 rhs[64*5];
 #define A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
 #define B coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
 #define C coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
@@ -22,24 +25,29 @@ void main() {
     uint r0=gl_WorkGroupID.y*64, c0=gl_WorkGroupID.x*64;
     uint subr=(gl_SubgroupID/2)*32, subc=(gl_SubgroupID%2)*32;
     C c00=C(0.0), c01=C(0.0), c10=C(0.0), c11=C(0.0);
-    for(uint t=0;t<k;t+=16) {
-        for(uint i=gl_LocalInvocationIndex;i<64*16;i+=128) {
-            uint j=i/16, col=t+i%16;
-            lhs[i]=float16_t(x[(r0+j)*k+col]);
-            uint w=(c0+j)*k+col;
-            rhs[i]=float16_t(unpackHalf2x16(weights[w/2])[w%2]);
+    for(uint t=0;t<k;t+=32) {
+        for(uint i=gl_LocalInvocationIndex;i<64*4;i+=128) {
+            uint j=i/4, chunk=i%4, index=j*5+chunk;
+            uint col=t+chunk*8;
+            uint a=((r0+j)*k+col)/4;
+            vec4 lo=x[a], hi=x[a+1];
+            lhs[index]=uvec4(packHalf2x16(lo.xy),packHalf2x16(lo.zw),
+                             packHalf2x16(hi.xy),packHalf2x16(hi.zw));
+            rhs[index]=weights[((c0+j)*k+col)/8];
         }
         barrier();
-        A a0, a1;
-        B b0, b1;
-        coopMatLoad(a0,lhs,subr*16,16,gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(a1,lhs,(subr+16)*16,16,gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b0,rhs,subc*16,16,gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatLoad(b1,rhs,(subc+16)*16,16,gl_CooperativeMatrixLayoutColumnMajor);
-        c00=coopMatMulAdd(a0,b0,c00);
-        c01=coopMatMulAdd(a0,b1,c01);
-        c10=coopMatMulAdd(a1,b0,c10);
-        c11=coopMatMulAdd(a1,b1,c11);
+        for(uint block=0;block<4;block+=2) {
+            A a0, a1;
+            B b0, b1;
+            coopMatLoad(a0,lhs,subr*5+block,5,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1,lhs,(subr+16)*5+block,5,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0,rhs,subc*5+block,5,gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1,rhs,(subc+16)*5+block,5,gl_CooperativeMatrixLayoutColumnMajor);
+            c00=coopMatMulAdd(a0,b0,c00);
+            c01=coopMatMulAdd(a0,b1,c01);
+            c10=coopMatMulAdd(a1,b0,c10);
+            c11=coopMatMulAdd(a1,b1,c11);
+        }
         barrier();
     }
     uint r=r0+subr,c=c0+subc;
