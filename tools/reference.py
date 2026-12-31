@@ -20,6 +20,7 @@ from types import SimpleNamespace
 os.environ["HF_HUB_OFFLINE"] = "1"
 
 import comfy_kitchen as ck
+from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_activation
 from einops import rearrange, repeat
 from einops.layers.torch import Rearrange
 import numpy as np
@@ -99,8 +100,13 @@ class ReferenceLinear(nn.Linear):
 
     def forward(self, x):
         # Half multiplicands. Disable reduced-precision reductions below.
-        flat = x.reshape(-1, x.shape[-1]).half()
-        out = torch.mm(flat, self.weight.T, out_dtype=torch.float32)
+        flat = x.reshape(-1, x.shape[-1])
+        if getattr(self, "group", 0):
+            h = _build_hadamard(self.group, device=flat.device, dtype=torch.float32)
+            rotated = _rotate_activation(flat, h, self.group)
+        else:
+            rotated = flat
+        out = torch.mm(rotated.half(), self.weight.T, out_dtype=torch.float32)
         if self.bias is not None:
             out.add_(self.bias)
         return out.reshape(*x.shape[:-1], self.out_features)
@@ -158,8 +164,19 @@ def populate(module, tensors):
     # non-persistent rotary buffers, assign all parameters, then move buffers.
     state = {}
     for name, value in tensors.items():
-        dtype = torch.half if isinstance(module.get_submodule(name.rpartition(".")[0]),
-                                        ReferenceLinear) and name.endswith(".weight") else torch.float
+        if name.endswith((".weight_scale", ".comfy_quant")):
+            if tensors[name.rpartition(".")[0] + ".weight"].dtype != torch.int8:
+                raise ValueError(f"Unexpected quantization metadata {name}")
+            continue
+        node = module.get_submodule(name.rpartition(".")[0])
+        dtype = torch.half if isinstance(node, ReferenceLinear) and name.endswith(".weight") else torch.float
+        if value.dtype == torch.int8:
+            info = json.loads(bytes(tensors[name.removesuffix("weight") + "comfy_quant"].tolist()))
+            if info["format"] != "int8_tensorwise" or not isinstance(node, ReferenceLinear):
+                raise ValueError(f"Unexpected INT8 weight {name}: {info}")
+            node.group = int(info.get("convrot_groupsize", 256)) if info.get("convrot") else 0
+            # Numerical oracle for the W8A16 path, not Forge dynamic W8A8.
+            value = value.cuda().float() * tensors[name + "_scale"].cuda()
         state[name] = value.to(device="cuda", dtype=dtype)
     module.load_state_dict(state, strict=True, assign=True)
     return module.eval().cuda()
@@ -183,6 +200,9 @@ def load_models(args):
     base = {}
     for key, value in load_file(args.model).items():
         key = key.removeprefix("net.").removeprefix("model.diffusion_model.")
+        # 2.9B stores caches that Forge recomputes as non-persistent buffers.
+        if key in {"pos_embedder.dim_spatial_range", "pos_embedder.dim_temporal_range", "pos_embedder.seq"}:
+            continue
         (enc if key.startswith("llm_adapter.") else base)[key] = value
     depth = sum(key.endswith(".mlp.layer1.weight") for key in base)
     if depth not in (28, 40):
