@@ -15,6 +15,50 @@ impl Backend for Vulkan {
         self.stage(bytemuck::cast_slice(data), data.len(), Kind::Float)
     }
 
+    fn spatial_angles(&self, phases: &[f32]) -> Result<Buf> {
+        if !self.device.shuffle || !phases.iter().all(|x| x.abs() <= 65536.0) {
+            return self.upload(&anima_tensor::spatial_table(phases)?);
+        }
+        ensure!(
+            !phases.is_empty()
+                && phases.len().is_multiple_of(64)
+                && phases.len() <= i32::MAX as usize / 2,
+            "invalid phase table"
+        );
+        let count = 2 * phases.len();
+        let src = self.upload(phases)?;
+        let table = self.pool.get(&self.device, count, Kind::Float)?;
+        self.queue.borrow_mut().dispatch(
+            "text_rope",
+            include_bytes!(concat!(env!("OUT_DIR"), "/text_rope.spv")),
+            &[&table.0.data, &src.0.data],
+            &[count as u32, 128, 0, 0, 2, 0, 0, 0],
+            grid(phases.len().div_ceil(128)),
+        )?;
+        Ok(table)
+    }
+
+    fn time_features(&self, t: f32) -> Result<Buf> {
+        ensure!(t.is_finite(), "invalid time");
+        if !self.device.shuffle || t.abs() > 65536.0 {
+            let mut data = vec![0.; 2048];
+            for i in 0..1024 {
+                let angle = t * (-10000f32.ln() * i as f32 / 1024.).exp();
+                (data[i + 1024], data[i]) = angle.sin_cos();
+            }
+            return self.upload(&data);
+        }
+        let table = self.pool.get(&self.device, 2048, Kind::Float)?;
+        self.queue.borrow_mut().dispatch(
+            "text_rope",
+            include_bytes!(concat!(env!("OUT_DIR"), "/text_rope.spv")),
+            &[&table.0.data],
+            &[2048, 2048, t.to_bits(), 0, 3, 0, 0, 0],
+            [8, 1, 1],
+        )?;
+        Ok(table)
+    }
+
     fn text_rope(&self, length: usize, dim: usize, theta: f32) -> Result<Buf> {
         let count = anima_tensor::rotary_size(length, dim, theta)?;
         let table = self.pool.get(&self.device, count, Kind::Float)?;
@@ -122,6 +166,19 @@ impl Backend for Vulkan {
             inputs.push((buf.0.len, buf.0.kind == Kind::Half));
         }
         op.validate(&inputs, len)?;
+        if let RmsRope { heads, dim } = op
+            && !self.device.shuffle
+        {
+            let norm = self.run(
+                Rms {
+                    width: dim,
+                    eps: 1e-6,
+                },
+                &args[..2],
+                len,
+            )?;
+            return self.run(Rope { heads, dim }, &[&norm, args[2]], len);
+        }
         // Short prompts often have an incomplete M tile. Reserve physical
         // rows for unconditional cooperative stores, with bounded overhead.
         let matrix_capacity = match op {
@@ -158,6 +215,14 @@ impl Backend for Vulkan {
             };
         }
         match op {
+            RmsRope { heads, dim } => {
+                let rows = len / dim;
+                launch!(
+                    "rms_rope",
+                    [rows as u32, heads as u32, 0, 0, 0, 0, 0, 0],
+                    grid(rows.div_ceil(4))
+                );
+            }
             Gemm { m, n, k }
             | Int8 { m, n, k, .. }
             | Fp8 { m, n, k, .. }
@@ -266,6 +331,16 @@ impl Backend for Vulkan {
                     {
                         launch!("attention_tile", params, grid(rows.div_ceil(16)))
                     }
+                    (true, 64)
+                        if self.device.shuffle
+                            && self.device.sdpa64
+                            && !causal
+                            && heads == kv
+                            && q <= 64
+                            && k <= 64 =>
+                    {
+                        launch!("sdpa64", params, grid(q.div_ceil(16) * heads))
+                    }
                     (true, 64) => launch!("attn64", params, subgroups),
                     (true, 128) => launch!("attn128", params, subgroups),
                     (true, 384) if self.device.wide_subgroup32 => {
@@ -281,7 +356,7 @@ impl Backend for Vulkan {
                     Gate { width } => (1, width, 0, 0, 0, 0, 0.),
                     Silu => (2, 0, 0, precise, 0, 0, 0.),
                     Swiglu => (3, 0, 0, precise, 0, 0, 0.),
-                    Gelu => (4, 0, 0, 0, 0, 0, 0.),
+                    Gelu => (4, 0, 0, precise, 0, 0, 0.),
                     Rope { heads, dim } => (5, heads, dim, precise, 0, 0, 0.),
                     Im2Col {
                         h,
@@ -300,6 +375,7 @@ impl Backend for Vulkan {
                     | Fp8 { .. }
                     | Ggml { .. }
                     | Rms { .. }
+                    | RmsRope { .. }
                     | Ada { .. }
                     | Attention { .. } => {
                         unreachable!()

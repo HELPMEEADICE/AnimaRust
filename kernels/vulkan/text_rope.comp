@@ -34,16 +34,22 @@ vec2 rotation(float x) {
     c=fma(c,t2,0.041666728);
     c=fma(c,t2,-0.49999997);
     c=fma(c,t2,1.0);
-    vec2 v=(uint(n)&1)==0?vec2(c,s):vec2(-s,c);
-    return (uint(n)&2)==0?v:-v;
+    vec2 v=(int(n)&1)==0?vec2(c,s):vec2(-s,c);
+    return (int(n)&2)==0?v:-v;
 }
 
 void main() {
     uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*128;
     if(i>=len/2) return;
     uint h=dim/2, row=i/h, j=i%h;
-    float f=host_freq!=0 ? table[j] : frequency(float(j)/float(h));
-    vec2 v=rotation(float(row)*f);
+    float angle;
+    if(host_freq==2) angle=table[i];
+    else if(host_freq==3) angle=hi*accurate_exp(-9.210340371976184*float(j)/1024.0);
+    else {
+        float f=host_freq!=0 ? table[j] : frequency(float(j)/float(h));
+        angle=float(row)*f;
+    }
+    vec2 v=rotation(angle);
     dst[row*dim+j]=v.x;
     dst[row*dim+h+j]=v.y;
 }

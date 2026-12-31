@@ -58,7 +58,10 @@ void main() {
         vec4 v=(x[base/4+j]-stat.x)*inv;
         for(uint d=0;d<4;++d) {
             uint i=j*4+d;
-            dst[base+i]=(ada!=0)?fma(v[d],1.0+w[i+width],w[i]):v[d]*w[i];
+            if(ada!=0) {
+                precise float modulated=v[d]*(1.0+w[i+width])+w[i];
+                dst[base+i]=modulated;
+            } else dst[base+i]=v[d]*w[i];
         }
     }
 }

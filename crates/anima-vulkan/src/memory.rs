@@ -21,7 +21,7 @@ struct Instance {
 }
 
 impl Instance {
-    fn supports_matrix(&self, gpu: vk::PhysicalDevice) -> Result<bool> {
+    fn supports_matrix(&self, gpu: vk::PhysicalDevice) -> Result<(bool, bool)> {
         use vk::ComponentTypeKHR as Component;
         let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut half = vk::PhysicalDeviceShaderFloat16Int8Features::default();
@@ -40,21 +40,25 @@ impl Instance {
             self.vk.get_physical_device_properties2(gpu, &mut props);
             ext.get_physical_device_cooperative_matrix_properties(gpu)?
         };
-        Ok(matrix.cooperative_matrix == vk::TRUE
+        let enabled = matrix.cooperative_matrix == vk::TRUE
             && half.shader_float16 == vk::TRUE
             && model.vulkan_memory_model == vk::TRUE
             && stages
                 .cooperative_matrix_supported_stages
-                .contains(vk::ShaderStageFlags::COMPUTE)
-            && shapes.iter().any(|shape| {
-                shape.scope == vk::ScopeKHR::SUBGROUP
-                    && (shape.m_size, shape.n_size, shape.k_size) == (16, 16, 16)
-                    && shape.a_type == Component::FLOAT16
-                    && shape.b_type == Component::FLOAT16
-                    && shape.c_type == Component::FLOAT32
-                    && shape.result_type == Component::FLOAT32
-                    && shape.saturating_accumulation == vk::FALSE
-            }))
+                .contains(vk::ShaderStageFlags::COMPUTE);
+        let has = |dimensions| {
+            enabled
+                && shapes.iter().any(|shape| {
+                    shape.scope == vk::ScopeKHR::SUBGROUP
+                        && (shape.m_size, shape.n_size, shape.k_size) == dimensions
+                        && shape.a_type == Component::FLOAT16
+                        && shape.b_type == Component::FLOAT16
+                        && shape.c_type == Component::FLOAT32
+                        && shape.result_type == Component::FLOAT32
+                        && shape.saturating_accumulation == vk::FALSE
+                })
+        };
+        Ok((has((16, 16, 16)), has((16, 8, 8))))
     }
 
     fn new() -> Result<Self> {
@@ -121,6 +125,7 @@ pub(crate) struct Device {
     pub wide_subgroup32: bool,
     pub cooperative: bool,
     pub shuffle: bool,
+    pub sdpa64: bool,
     physical: vk::PhysicalDevice,
     memory_budget: bool,
     alloc: RefCell<Option<Allocator>>,
@@ -185,11 +190,15 @@ impl Device {
             ash::khr::vulkan_memory_model::NAME,
         ];
         let portable = std::env::var_os("ANIMA_VULKAN_PORTABLE").is_some_and(|v| v == "1");
-        let cooperative = !portable
+        let (cooperative, matrix_8) = if !portable
             && (props.vendor_id == 0x10de || cfg!(feature = "cooperative-matrix"))
             && subgroup32
             && matrix_extensions.iter().all(|&name| has(name))
-            && instance.supports_matrix(gpu)?;
+        {
+            instance.supports_matrix(gpu)?
+        } else {
+            (false, false)
+        };
         let mut matrix =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut half = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
@@ -217,6 +226,7 @@ impl Device {
             // with the unrolled arithmetic shader. Use workgroup sums there.
             wide_subgroup32: subgroup32 && props.vendor_id != 0x8086,
             cooperative,
+            sdpa64: matrix_8 && std::env::var_os("ANIMA_VULKAN_SDPA").is_some_and(|v| v == "1"),
             shuffle: cooperative
                 && subgroup
                     .supported_operations

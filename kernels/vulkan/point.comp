@@ -16,6 +16,23 @@ float erf(float u) {
     return sign(u)*(1.0-p*exp(-u*u));
 }
 
+// Odd polynomial near zero, a polynomial approximation of log2(erfc)
+// on the tails. Round each stage once to match the FP32 GELU path.
+float accurate_erf(float x) {
+    float u=abs(x);
+    if(u>=4.0) return sign(x);
+    bool tail=u>=1.00296;
+    float t=tail?u:x*x;
+    float p=tail?0.000112198715:8.4834945e-5;
+    p=fma(p,t,tail?-0.0013275252:-0.00082130916);
+    p=fma(p,t,tail?0.008396535:0.005213489);
+    p=fma(p,t,tail?-0.040246584:-0.026868774);
+    p=fma(p,t,tail?0.15950431:0.11284005);
+    p=fma(p,t,tail?0.9129177:-0.37612665);
+    p=fma(p,t,tail?0.62906003:0.12837915);
+    return tail?sign(x)*(1.0-exp2(fma(p,-u,-u))):fma(p,x,x);
+}
+
 #include "math.glsl"
 float silu(float x) {
     return c!=0?accurate_div(x,1.0+accurate_exp(-x)):x/(1.0+exp(-x));
@@ -26,10 +43,18 @@ void main() {
     if (i>=len) return;
     switch(op) {
         case 0: dst[i]=x[i]+alpha*y[i%a]; break;
-        case 1: dst[i]=x[i]+y[i]*z[2*a+i%a]; break;
+        case 1: {
+            precise float residual=x[i]+y[i]*z[2*a+i%a];
+            dst[i]=residual;
+            break;
+        }
         case 2: dst[i]=silu(x[i]); break;
         case 3: dst[i]=silu(x[i])*y[i]; break;
-        case 4: dst[i]=0.5*x[i]*(1.0+erf(x[i]*0.7071067811865475)); break;
+        case 4: {
+            float a=x[i]*0.7071067811865475;
+            dst[i]=0.5*x[i]*(1.0+(c!=0?accurate_erf(a):erf(a)));
+            break;
+        }
         case 5: {
             uint h=b/2, j=i%b, p=i/(a*b)*b+j%h;
             // Split-half rotation always fuses the left input's product.

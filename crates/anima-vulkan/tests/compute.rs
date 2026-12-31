@@ -264,8 +264,8 @@ fn ggml(gpu: &Vulkan, ty: u32) -> Result<()> {
     Ok(())
 }
 
-fn attention(gpu: &Vulkan, dim: usize, causal: bool, q: usize, k: usize) -> Result<()> {
-    let (heads, kv) = (4, 2);
+fn attention(gpu: &Vulkan, dim: usize, causal: bool, q: usize, k: usize, kv: usize) -> Result<()> {
+    let heads = 4;
     let x = sequence(q * heads * dim);
     let y = sequence(k * kv * dim);
     let mut z = y.clone();
@@ -376,6 +376,30 @@ fn point(gpu: &Vulkan) -> Result<()> {
     )?;
     run(Gelu, &[&b], &[0.8413447, -0.1586553, 0.8413447, -0.1586553])?;
     run(Rope { heads: 2, dim: 2 }, &[&a, &b], &[3., 1., 7., 1.])?;
+    let phases = sequence(3 * 64);
+    let table = gpu.spatial_angles(&phases)?;
+    check(
+        &gpu.read(&table, 3 * 128)?,
+        &anima_tensor::spatial_table(&phases)?,
+        1e-6,
+    );
+    let y = gpu.time_features(1.0)?;
+    let time = gpu.read(&y, 2048)?;
+    check(&[time[0], time[1024]], &[1f32.cos(), 1f32.sin()], 1e-6);
+    let len = 3 * 2 * 128;
+    let x = gpu.upload(&sequence(len))?;
+    let w = gpu.upload(&sequence(128))?;
+    let rms = gpu.run(
+        Rms {
+            width: 128,
+            eps: 1e-6,
+        },
+        &[&x, &w],
+        len,
+    )?;
+    let rot = gpu.run(Rope { heads: 2, dim: 128 }, &[&rms, &table], len)?;
+    let fused = gpu.run(RmsRope { heads: 2, dim: 128 }, &[&x, &w, &table], len)?;
+    check(&gpu.read(&fused, len)?, &gpu.read(&rot, len)?, 2e-6);
     run(
         Rms {
             width: 2,
@@ -457,16 +481,19 @@ fn full_compute() -> Result<()> {
             check(&gpu.read(&table, seq * dim)?, &expected, 4e-6);
         }
         for n in [16, 17, 29, 32, 33] {
-            attention(&gpu, 128, true, n, n)?;
+            attention(&gpu, 128, true, n, n, 2)?;
         }
         for d in [7, 64, 128, 384] {
             eprintln!("Testing attention {d}");
-            attention(&gpu, d, true, 7, 7)?;
-            attention(&gpu, d, false, 7, 13)?;
+            attention(&gpu, d, true, 7, 7, 2)?;
+            attention(&gpu, d, false, 7, 13, 2)?;
         }
         // Four queries by two keys with independent checks for both tails.
         for (q, k) in [(12, 18), (13, 18), (12, 19), (32, 256)] {
-            attention(&gpu, 128, false, q, k)?;
+            attention(&gpu, 128, false, q, k, 2)?;
+        }
+        for (q, k) in [(1, 1), (31, 29), (32, 64), (64, 63), (65, 65)] {
+            attention(&gpu, 64, false, q, k, 4)?;
         }
         let keep = gpu.upload(&[4., 5., 7.])?;
         gpu.trim()?;

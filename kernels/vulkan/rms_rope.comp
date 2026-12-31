@@ -1,0 +1,30 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Each subgroup normalizes one 128-element DiT head. Eight lanes reduce
+// each 32-element quarter, then the four quarter sums are combined.
+layout(local_size_x=128) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer X { float x[]; };
+layout(binding=2,std430) readonly buffer W { float weight[]; };
+layout(binding=3,std430) readonly buffer Rope { float table[]; };
+layout(push_constant) uniform Params { uint rows, heads; };
+void main() {
+    uint row=(gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x)*4+gl_SubgroupID;
+    if(row>=rows) return;
+    uint lane=gl_SubgroupInvocationID;
+    uint src=row*128+lane, t=row/heads*128+lane;
+    uint p=row*128+32*(lane/8)+lane%8;
+    float a0=x[p], a1=x[p+8], a2=x[p+16], a3=x[p+24];
+    precise float sum=fma(a0,a0,a2*a2)+fma(a1,a1,a3*a3);
+    for(uint i=4;i>0;i>>=1) sum+=subgroupShuffleXor(sum,i);
+    sum+=subgroupShuffleXor(sum,16);
+    sum+=subgroupShuffleXor(sum,8);
+    float inv=inversesqrt(sum*(1.0/128.0)+1e-6);
+    for(uint i=0;i<2;++i) {
+        precise float a=(x[src+i*32]*inv)*weight[lane+i*32];
+        precise float b=(x[src+i*32+64]*inv)*weight[lane+i*32+64];
+        float c=table[t+i*32], s=table[t+i*32+64];
+        dst[src+i*32]=fma(a,c,-b*s);
+        dst[src+i*32+64]=fma(a,s,b*c);
+    }
+}
