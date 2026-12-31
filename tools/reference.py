@@ -233,9 +233,19 @@ def attach_lora(dit, forge, spec):
     return matches
 
 
+def load_vae(args, wan):
+    decoder = nn.Module()
+    decoder.conv2 = wan.CausalConv3d(16, 16, 1)
+    decoder.decoder = wan.Decoder3d(dim=96, z_dim=16, temporal_upsample=[True, True, False])
+    return populate(decoder, {k: v for k, v in load_file(args.vae).items()
+                              if k.startswith(("decoder.", "conv2."))})
+
+
 def load_models(args):
     root = args.forge
     anima, llama, wan, latent, tokens, predictors = modules(root)
+    if args.latent:
+        return SimpleNamespace(vae=load_vae(args, wan), latent=latent.Wan21())
     config = root / "backend/huggingface/circlestone-labs/Anima"
     qtok = tokens.SDTokenizer(
         Qwen2Tokenizer.from_pretrained(config / "tokenizer", local_files_only=True),
@@ -266,11 +276,7 @@ def load_models(args):
         rope_h_extrapolation_ratio=4.0, rope_w_extrapolation_ratio=4.0,
     ), base)
     del base
-    decoder = nn.Module()
-    decoder.conv2 = wan.CausalConv3d(16, 16, 1)
-    decoder.decoder = wan.Decoder3d(dim=96, z_dim=16, temporal_upsample=[True, True, False])
-    vae = populate(decoder, {k: v for k, v in load_file(args.vae).items()
-                             if k.startswith(("decoder.", "conv2."))})
+    vae = load_vae(args, wan)
     predictor = predictors.PredictionDiscreteFlow(
         SimpleNamespace(sampling_settings={"shift": args.shift, "multiplier": 1.0}))
     return SimpleNamespace(te=te, qtok=qtok, ttok=ttok, dit=dit, vae=vae,
@@ -438,6 +444,10 @@ def generate(model, args, trace):
 
     with trace.measure("denoise"):
         x = integrate(args, model.predictor, x, velocity, draw, trace)
+    decode(model, x, trace)
+
+
+def decode(model, x, trace):
     with trace.measure("vae"):
         raw = model.latent.process_out(x)
         image = model.vae.decoder(model.vae.conv2(raw))[0][0, :, 0].permute(1, 2, 0)
@@ -460,6 +470,7 @@ def options():
     parser.add_argument("--negative", default="low quality, blurry, worst quality")
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--noise", type=Path)
+    parser.add_argument("--latent", type=Path, help="Decode one Rust stepN.bin without denoising")
     parser.add_argument("--rng", choices=("cpu", "nv"), default="cpu")
     parser.add_argument("--lora", action="append", default=[], metavar="PATH:WEIGHT")
     parser.add_argument("--cfg", type=float, default=4.0)
@@ -472,6 +483,11 @@ def options():
     parser.add_argument("--benchmark", action="store_true", help="Disable tensor dumps")
     parser.add_argument("--math-sdpa", action="store_true", help="Calibrate reduction-order error")
     args = parser.parse_args()
+    if args.latent:
+        if args.noise or args.lora:
+            parser.error("--latent decodes an already denoised tensor. Omit --noise and --lora")
+        if args.output == Path("artifacts/reference"):
+            parser.error("Select a separate --output for decoder-only diagnostics")
     weights = args.forge / "models"
     args.model = args.model or weights / "Stable-diffusion/anima-base-v1.0.safetensors"
     args.text_encoder = args.text_encoder or weights / "text_encoder/qwen_3_06b_base.safetensors"
@@ -497,16 +513,26 @@ def main():
         model = load_models(args)
     with trace.measure("lora"):
         hits = [attach_lora(model.dit, args.forge, spec) for spec in args.lora]
-    print(f"Loaded {len(model.dit.blocks)} DiT blocks in {trace.stages['load']:.2f}s", flush=True)
     with (torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)
           if args.math_sdpa else nullcontext()):
-        generate(model, args, trace)
+        if args.latent:
+            shape = (1, 16, 1, args.height // 8, args.width // 8)
+            data = args.latent.read_bytes()
+            if len(data) != 4 * math.prod(shape):
+                raise ValueError(f"Wrong byte length for latent {shape}")
+            x = torch.from_numpy(np.frombuffer(data, "<f4").copy().reshape(shape)).cuda()
+            decode(model, x, trace)
+        else:
+            print(f"Loaded {len(model.dit.blocks)} DiT blocks in {trace.stages['load']:.2f}s", flush=True)
+            generate(model, args, trace)
     stats = {
         "args": vars(args), "torch": torch.__version__, "device": torch.cuda.get_device_name(),
         "sources": SOURCES, "shapes": trace.shapes, "seconds": trace.stages, "lora_matches": hits,
         "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
         "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
     }
+    if args.latent:
+        stats["latent_sha256"] = hashlib.sha256(data).hexdigest()
     (args.output / "manifest.json").write_text(json.dumps(stats, default=str, indent=2), "utf-8")
     print(trace.stages, f"peak allocated {stats['peak_allocated_bytes'] / 2**20:.1f} MiB")
 
