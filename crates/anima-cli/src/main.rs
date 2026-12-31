@@ -1,3 +1,4 @@
+mod validate;
 use anima_loader::{Weights, parse_tags};
 use anima_model::{Engine, Memory, Request};
 use anima_tensor::Backend;
@@ -83,6 +84,8 @@ struct Options {
     noise: Option<PathBuf>,
     #[arg(long)]
     dump: Option<PathBuf>,
+    #[arg(long)]
+    reference: Option<PathBuf>,
     #[arg(long, default_value = "result.png")]
     output: PathBuf,
     #[arg(long, value_enum, default_value = "auto")]
@@ -183,6 +186,18 @@ fn run<B: Backend>(
     if validate && req.trace.is_none() {
         req.trace = Some("validation".into());
     }
+    if validate {
+        ensure!(opt.batch_size == 1, "validate requires a single image");
+    }
+    if let Some(reference) = &opt.reference {
+        ensure!(validate, "--reference requires validate");
+        let dump = req.trace.as_ref().context("missing trace directory")?;
+        std::fs::create_dir_all(dump)?;
+        ensure!(
+            dump.canonicalize()? != reference.canonicalize()?,
+            "choose a dump directory separate from the reference"
+        );
+    }
     for i in 0..opt.batch_size {
         req.seed = opt.seed.wrapping_add(i as u64);
         let now = Instant::now();
@@ -237,6 +252,9 @@ fn run<B: Backend>(
         );
         if !bench || i == 0 {
             image.save(&path, &metadata)?;
+        }
+        if let (Some(reference), Some(candidate)) = (&opt.reference, &req.trace) {
+            validate::compare(reference, candidate)?;
         }
         let s = &image.stats;
         println!(
