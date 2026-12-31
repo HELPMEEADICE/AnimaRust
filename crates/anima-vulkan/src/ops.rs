@@ -8,6 +8,51 @@ fn grid(count: usize) -> [u32; 3] {
     [width as u32, count.div_ceil(width) as u32, 1]
 }
 
+// K intervals measured by tools/check_text_splits.py. The precision
+// path reproduces the reference reduction order for text projections.
+// Each chunk must cover complete 32-wide cooperative matrix tiles.
+fn text_chunk(m: usize, n: usize, k: usize) -> usize {
+    match (n, k, m) {
+        (1024, 1024, 609..=640) => 512,
+        (1024, 2048, 17..=32 | 97..=128 | 193..=320 | 609..=640) => 1024,
+        (1024, 2048, 641..=768) => 704,
+        (1024, 3072, 2..=6) => 384,
+        (1024, 3072, 65..=128 | 193..=254) => 640,
+        (1024, 3072, 129..=160 | 299..=314 | 321..=384 | 641..=832) => 1024,
+        (1024, 3072, 17..=32 | 255..=298 | 315..=320 | 449..=573 | 577..=640) => 1536,
+        (1024, 4096, 2..=16) => 256,
+        (1024, 4096, 17..=35 | 64 | 318..=320 | 481..=608) => 2048,
+        (1024, 4096, 51..=63 | 65..=128 | 180..=191 | 193..=256 | 385..=480) => 832,
+        (1024, 4096, 129..=160 | 192 | 257..=317 | 321..=384 | 641..=832) => 1408,
+        (1024, 4096, 161..=179) => 704,
+        (1024, 4096, 609..=640) => 1024,
+        (3072, 1024, 769..=896 | 903..=1024) | (4096, 1024, 703..=768) => 512,
+        _ => k,
+    }
+}
+
+#[test]
+fn text_intervals_match_reference_scan() {
+    let mut checked = 0;
+    for row in include_str!("../../../docs/solver-matrix/text-splits.csv")
+        .lines()
+        .skip(1)
+    {
+        let numbers = row
+            .split(',')
+            .map(|s| s.parse::<usize>().unwrap())
+            .collect::<Vec<_>>();
+        let [n, k, first, last, expected, different]: [usize; 6] = numbers.try_into().unwrap();
+        assert_eq!(different, 0);
+        assert!(expected <= k && expected.is_multiple_of(32));
+        for m in first..=last {
+            assert_eq!(text_chunk(m, n, k), expected, "m={m} n={n} k={k}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 8 * 1023);
+}
+
 impl Backend for Vulkan {
     type Buf = Buf;
 
@@ -293,19 +338,12 @@ impl Backend for Vulkan {
                     _ => 0,
                 };
                 let slice = match (m, n, k) {
+                    (_, 1024 | 3072 | 4096, _) if self.device.aligned => text_chunk(m, n, k),
                     (17..=32, 1024, 2048 | 3072) => k / 2,
                     (2..=6, 1024, 3072) => 384,
                     (2..=16, 1024, 4096) if self.device.sdpa64 => 256,
                     (17..=35 | 64, 1024, 4096) if self.device.sdpa64 => 2048,
                     (51..=63, 1024, 4096) if self.device.sdpa64 => 832,
-                    // Long Qwen / adapter projections. The reference
-                    // divides K into 32-aligned intervals, summing their
-                    // FP32 outputs in ascending order on the measured GPU.
-                    (641..=768, 1024, 2048) if self.device.aligned => 704,
-                    (641..=832, 1024, 3072) if self.device.aligned => 1024,
-                    (641..=832, 1024, 4096) if self.device.aligned => 1408,
-                    (769..=896 | 903..=1024, 3072, 1024) if self.device.aligned => 512,
-                    (703..=768, 4096, 1024) if self.device.aligned => 512,
                     (384 | 768, 2048 | 64, 2048) if self.device.aligned => 704,
                     (384, 8192, 2048) if self.device.aligned => 1024,
                     (384, 2048, 8192) if self.device.aligned => 832,
