@@ -14,3 +14,4 @@ png="0.18"
 serde_json="1"
 bytemuck="1"
 
+anima-sampler={path="../anima-sampler"}

@@ -1,0 +1,285 @@
+use anima_loader::{Weights, parse_tags};
+use anima_model::{Engine, Memory, Request};
+use anima_tensor::Backend;
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::json;
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+
+#[derive(Parser)]
+#[command(version, about = "Native Anima image inference")]
+struct Cli {
+    #[command(subcommand)]
+    command: Action,
+}
+#[derive(Subcommand)]
+enum Action {
+    Devices,
+    Inspect {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        tensors: bool,
+    },
+    Generate(Options),
+    Benchmark(Options),
+    Validate(Options),
+}
+#[derive(Clone, Copy, ValueEnum, Debug)]
+enum Mode {
+    Auto,
+    High,
+    Normal,
+    Low,
+    CpuOffload,
+}
+#[derive(Args)]
+struct Options {
+    #[arg(long)]
+    model: PathBuf,
+    #[arg(long)]
+    text_encoder: Option<PathBuf>,
+    #[arg(long)]
+    vae: Option<PathBuf>,
+    #[arg(long,default_value=if cfg!(feature="cuda") {"cuda"} else {"vulkan"})]
+    backend: String,
+    #[arg(long, default_value_t = 0)]
+    device: usize,
+    #[arg(long)]
+    prompt: String,
+    #[arg(long, default_value = "")]
+    negative: String,
+    #[arg(long)]
+    lora: Vec<String>,
+    #[arg(long)]
+    lora_dir: Option<PathBuf>,
+    #[arg(long, default_value_t = 512)]
+    width: usize,
+    #[arg(long, default_value_t = 512)]
+    height: usize,
+    #[arg(long, default_value_t = 20)]
+    steps: usize,
+    #[arg(long, default_value_t = 4.)]
+    cfg: f32,
+    #[arg(long, default_value_t = 1.)]
+    shift: f32,
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    #[arg(long, default_value_t = 1)]
+    batch_size: usize,
+    #[arg(long)]
+    nv_rng: bool,
+    #[arg(long)]
+    noise: Option<PathBuf>,
+    #[arg(long)]
+    dump: Option<PathBuf>,
+    #[arg(long, default_value = "result.png")]
+    output: PathBuf,
+    #[arg(long, value_enum, default_value = "auto")]
+    memory: Mode,
+}
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn adapters(opt: &Options) -> Result<(String, Vec<(PathBuf, f32)>)> {
+    let (prompt, tags) = parse_tags(&opt.prompt)?;
+    let mut out = vec![];
+    for arg in &opt.lora {
+        let (path, scale) = arg
+            .rsplit_once(':')
+            .and_then(|(p, s)| Some((p, s.parse::<f32>().ok()?)))
+            .unwrap_or((arg, 1.));
+        out.push((PathBuf::from(path), scale));
+    }
+    for (name, scale) in tags {
+        let root = opt
+            .lora_dir
+            .as_deref()
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        let mut path = root.join(name);
+        if !path.is_file() {
+            path.as_mut_os_string().push(".safetensors");
+        }
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("unknown LoRA {}, set --lora-dir", path.display()))?;
+        ensure!(path.starts_with(&root), "tag outside LoRA directory");
+        out.push((path, scale));
+    }
+    Ok((prompt, out))
+}
+fn run<B: Backend>(
+    gpu: B,
+    opt: &Options,
+    bench: bool,
+    validate: bool,
+    start: Instant,
+) -> Result<()> {
+    ensure!(
+        opt.batch_size > 0 && (opt.batch_size == 1 || opt.dump.is_none()),
+        "use --dump with a single image"
+    );
+    let memory = match opt.memory {
+        Mode::Auto => Memory::Auto,
+        Mode::High => Memory::High,
+        Mode::Normal => Memory::Normal,
+        Mode::Low => Memory::Low,
+        Mode::CpuOffload => Memory::CpuOffload,
+    };
+    let mut engine = Engine::open(
+        gpu,
+        &opt.model,
+        opt.text_encoder.as_deref(),
+        opt.vae.as_deref(),
+        memory,
+    )?;
+    let load = start.elapsed().as_secs_f64();
+    let (prompt, loras) = adapters(opt)?;
+    let switch = Instant::now();
+    for report in engine.set_loras(&loras)? {
+        eprintln!("{report:?}");
+    }
+    let switch = switch.elapsed().as_secs_f64();
+    let noise = opt
+        .noise
+        .as_ref()
+        .map(|p| -> Result<Vec<f32>> {
+            let v = std::fs::read(p)?;
+            ensure!(v.len() % 4 == 0, "expected little-endian f32 noise");
+            Ok(v.chunks_exact(4)
+                .map(|a| f32::from_le_bytes(a.try_into().unwrap()))
+                .collect())
+        })
+        .transpose()?;
+    let mut req = Request {
+        prompt,
+        negative: opt.negative.clone(),
+        width: opt.width,
+        height: opt.height,
+        steps: opt.steps,
+        cfg: opt.cfg,
+        seed: opt.seed,
+        shift: opt.shift,
+        nv_rng: opt.nv_rng,
+        noise,
+        trace: opt.dump.clone(),
+    };
+    if validate && req.trace.is_none() {
+        req.trace = Some("validation".into());
+    }
+    for i in 0..opt.batch_size {
+        req.seed = opt.seed.wrapping_add(i as u64);
+        let now = Instant::now();
+        let image = engine.generate(&req, |step, total| {
+            if !bench {
+                eprint!(
+                    "\rImage {} / {}   {step}/{total}   {:.2}s   ",
+                    i + 1,
+                    opt.batch_size,
+                    now.elapsed().as_secs_f64()
+                );
+            }
+            !STOP.load(Ordering::Relaxed)
+        })?;
+        if !bench {
+            eprintln!();
+        }
+        let mut path = opt.output.clone();
+        if opt.batch_size > 1 {
+            path.set_file_name(format!(
+                "{}-{:04}.png",
+                opt.output.file_stem().unwrap_or_default().to_string_lossy(),
+                i + 1
+            ));
+        }
+        let metadata = format!(
+            "{}\nNegative prompt: {}\nSteps: {}, Sampler: Euler, Scheduler: Uniform, Shift: {}, CFG scale: {}, Seed: {}, Size: {}x{}, Model: {}, LoRA: {:?}, Backend: {}, RNG: {}, AnimaRust {}",
+            opt.prompt,
+            req.negative,
+            req.steps,
+            req.shift,
+            req.cfg,
+            req.seed,
+            req.width,
+            req.height,
+            opt.model.file_name().unwrap_or_default().to_string_lossy(),
+            opt.lora,
+            opt.backend,
+            if req.nv_rng { "NV" } else { "CPU" },
+            env!("CARGO_PKG_VERSION")
+        );
+        if !bench || i == 0 {
+            image.save(&path, &metadata)?;
+        }
+        let s = &image.stats;
+        println!(
+            "{}",
+            json!({"backend":opt.backend,"seed":req.seed,"load_s":load,"lora_s":switch,"text_s":s.text.as_secs_f64(),"denoise_s":s.denoise.as_secs_f64(),"vae_s":s.decode.as_secs_f64(),"image_s":now.elapsed().as_secs_f64(),"elapsed_s":start.elapsed().as_secs_f64(),"it_s":opt.steps as f64/s.denoise.as_secs_f64(),"live_mib":s.live as f64/1048576.,"peak_mib":s.peak as f64/1048576.})
+        );
+    }
+    Ok(())
+}
+fn main() -> Result<()> {
+    let action = Cli::parse().command;
+    let bench = matches!(action, Action::Benchmark(_));
+    let validate = matches!(action, Action::Validate(_));
+    match action {
+        Action::Devices => {
+            #[cfg(feature = "cuda")]
+            match anima_cuda::devices() {
+                Ok(ds) => {
+                    for (i, d) in ds.iter().enumerate() {
+                        println!("cuda:{i} {d}")
+                    }
+                }
+                Err(e) => eprintln!("CUDA: {e}"),
+            }
+            #[cfg(feature = "vulkan")]
+            match anima_vulkan::devices() {
+                Ok(ds) => {
+                    for (i, d) in ds.iter().enumerate() {
+                        println!("vulkan:{i} {d}")
+                    }
+                }
+                Err(e) => eprintln!("Vulkan: {e}"),
+            }
+        }
+        Action::Inspect { model, tensors } => {
+            let w = Weights::open(&model)?;
+            println!("{}", serde_json::to_string_pretty(&w.inspect())?);
+            if tensors {
+                for n in w.names() {
+                    println!("{} {:?}", n, w.shape(n).unwrap())
+                }
+            }
+        }
+        Action::Generate(opt) | Action::Benchmark(opt) | Action::Validate(opt) => {
+            ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
+            let start = Instant::now();
+            match opt.backend.as_str() {
+                #[cfg(feature = "cuda")]
+                "cuda" => run(
+                    anima_cuda::Cuda::new(opt.device)?,
+                    &opt,
+                    bench,
+                    validate,
+                    start,
+                )?,
+                #[cfg(feature = "vulkan")]
+                "vulkan" => run(
+                    anima_vulkan::Vulkan::new(opt.device)?,
+                    &opt,
+                    bench,
+                    validate,
+                    start,
+                )?,
+                _ => bail!("unavailable backend {}", opt.backend),
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,5 +1,284 @@
+//! Rust-native prompt to RGB inference. One engine owns one backend and its
+//! weight/conditioning caches. Keep the input files immutable while mapped.
 mod dit;
 mod network;
 pub mod prompt;
 mod text;
 mod vae;
+
+use anima_loader::{Weights, load_lora};
+use anima_sampler::{CpuRng, NvRng};
+use anima_tensor::Backend;
+use anyhow::{Context, Result, ensure};
+use network::{Mat, Network};
+use prompt::Tokenizers;
+use std::{
+    fs::File,
+    io::BufWriter,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Memory {
+    #[default]
+    Auto,
+    High,
+    Normal,
+    Low,
+    CpuOffload,
+}
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub prompt: String,
+    pub negative: String,
+    pub width: usize,
+    pub height: usize,
+    pub steps: usize,
+    pub cfg: f32,
+    pub shift: f32,
+    pub seed: u64,
+    pub nv_rng: bool,
+    pub noise: Option<Vec<f32>>,
+    pub trace: Option<PathBuf>,
+}
+impl Default for Request {
+    fn default() -> Self {
+        Self {
+            prompt: String::new(),
+            negative: String::new(),
+            width: 512,
+            height: 512,
+            steps: 20,
+            cfg: 4.,
+            seed: 1,
+            shift: 1.,
+            nv_rng: false,
+            noise: None,
+            trace: None,
+        }
+    }
+}
+#[derive(Debug)]
+pub struct Stats {
+    pub text: Duration,
+    pub denoise: Duration,
+    pub decode: Duration,
+    pub live: u64,
+    pub peak: u64,
+}
+pub struct Image {
+    pub rgb: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub stats: Stats,
+}
+impl Image {
+    pub fn save(&self, path: &Path, metadata: &str) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut encoder = png::Encoder::new(
+            BufWriter::new(File::create(path)?),
+            self.width as u32,
+            self.height as u32,
+        );
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.add_itxt_chunk("parameters".into(), metadata.into())?;
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&self.rgb)?;
+        writer.finish()?;
+        Ok(())
+    }
+}
+#[derive(Debug)]
+pub struct AdapterReport {
+    pub path: PathBuf,
+    pub matched: usize,
+    pub unmatched: Vec<String>,
+    pub errors: Vec<String>,
+}
+pub struct Engine<B: Backend> {
+    net: Network<B>,
+    tokenizers: Tokenizers,
+    memory: Memory,
+    conditions: Vec<(String, Mat<B>)>,
+}
+impl<B: Backend> Engine<B> {
+    pub fn open(
+        gpu: B,
+        model: &Path,
+        text: Option<&Path>,
+        vae: Option<&Path>,
+        memory: Memory,
+    ) -> Result<Self> {
+        let net = Network::new(
+            gpu,
+            Weights::open(model)?,
+            text.map(Weights::open).transpose()?,
+            vae.map(Weights::open).transpose()?,
+            matches!(memory, Memory::Low | Memory::CpuOffload),
+        )?;
+        Ok(Self {
+            net,
+            tokenizers: Tokenizers::new()?,
+            memory,
+            conditions: Vec::new(),
+        })
+    }
+    pub fn memory(&self) -> (u64, u64) {
+        self.net.gpu.memory()
+    }
+    /// Replaces all active adapters atomically. Empty input unloads them.
+    pub fn set_loras(&mut self, adapters: &[(PathBuf, f32)]) -> Result<Vec<AdapterReport>> {
+        let mut reports = vec![];
+        let mut loaded = vec![];
+        for (path, strength) in adapters {
+            let mut l = load_lora(path, &self.net.dit, Some(self.net.te()), *strength)?;
+            ensure!(
+                l.errors.is_empty() && !l.layers.is_empty(),
+                "{}: {} matched, {} unmatched, dimension errors {:?}",
+                path.display(),
+                l.layers.len(),
+                l.unmatched.len(),
+                l.errors
+            );
+            reports.push(AdapterReport {
+                path: path.clone(),
+                matched: l.layers.len(),
+                unmatched: std::mem::take(&mut l.unmatched),
+                errors: l.errors.clone(),
+            });
+            loaded.push(l);
+        }
+        self.net.set_loras(loaded)?;
+        self.conditions.clear();
+        Ok(reports)
+    }
+    fn condition(&mut self, text: &str, prefix: &str) -> Result<Mat<B>> {
+        if self.net.trace.0.is_none()
+            && let Some((_, v)) = self.conditions.iter().find(|(s, _)| s == text)
+        {
+            return Ok(v.clone());
+        }
+        let tokens = self.tokenizers.encode(text)?;
+        ensure!(
+            tokens.qwen.len() <= 32768 && tokens.t5.len() <= 32768,
+            "prompt exceeds 32768 tokens"
+        );
+        let cond = self.net.encode(tokens, prefix)?;
+        if self.conditions.len() >= 2 {
+            self.conditions.remove(0);
+        }
+        self.conditions.push((text.to_owned(), cond.clone()));
+        Ok(cond)
+    }
+    /// Callback receives (completed steps, total). Return false to cancel.
+    pub fn generate(
+        &mut self,
+        req: &Request,
+        mut progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Image> {
+        let (w, h) = (req.width, req.height);
+        ensure!(
+            w.is_multiple_of(16)
+                && h.is_multiple_of(16)
+                && (16..=4096).contains(&w)
+                && (16..=4096).contains(&h),
+            "image dimensions must be multiples of 16 in 16..4096"
+        );
+        ensure!(
+            (1..=10000).contains(&req.steps)
+                && req.cfg.is_finite()
+                && req.shift.is_finite()
+                && req.shift > 0.,
+            "invalid steps, CFG or shift"
+        );
+        ensure!(progress(0, req.steps), "cancelled");
+        self.net.trace.0 = req.trace.clone();
+        let start = Instant::now();
+        let positive = self.condition(&req.prompt, "")?;
+        let negative = self.condition(&req.negative, "neg_")?;
+        self.net.gpu.sync()?;
+        let text = start.elapsed();
+        if self.memory == Memory::Normal {
+            self.net.clear_cache();
+        }
+        let net = &self.net;
+        let len = h * w / 4;
+        let mut cpu = CpuRng::new(req.seed);
+        let mut nv = NvRng::new(req.seed);
+        let mut rng = |n| {
+            if req.nv_rng {
+                nv.sample(n)
+            } else {
+                cpu.sample(n)
+            }
+        };
+        let mut x = req.noise.clone().unwrap_or_else(|| rng(len));
+        ensure!(
+            x.len() == len && x.iter().all(|v| v.is_finite()),
+            "initial noise must have {len} finite f32 values"
+        );
+        net.trace.save("noise", &x)?;
+        let start = Instant::now();
+        let sigma = |i: usize| {
+            let u = (req.steps - i) as f32 / req.steps as f32;
+            req.shift * u / (1. + (req.shift - 1.) * u)
+        };
+        for i in 0..req.steps {
+            let t = sigma(i);
+            let p = net.predict(&x, t, &positive, (h / 16, w / 16), i == 0)?;
+            let n = net.predict(&x, t, &negative, (h / 16, w / 16), false)?;
+            if i == 0 {
+                net.trace.save("pred", &p)?;
+                net.trace.save("neg_pred", &n)?;
+            }
+            let dt = sigma(i + 1) - t;
+            for ((a, b), c) in x.iter_mut().zip(p).zip(n) {
+                *a += (c + req.cfg * (b - c)) * dt;
+            }
+            ensure!(
+                x.iter().all(|v| v.is_finite()),
+                "non-finite latent at step {}",
+                i + 1
+            );
+            net.trace.save(&format!("step{}", i + 1), &x)?;
+            ensure!(progress(i + 1, req.steps), "cancelled");
+        }
+        let denoise = start.elapsed();
+        if self.memory == Memory::Normal {
+            net.clear_cache();
+        }
+        let start = Instant::now();
+        let y = net.decode(&x, h / 8, w / 8).context("decoding image")?;
+        ensure!(y.iter().all(|v| v.is_finite()), "non-finite decoder output");
+        net.trace.save("vae", &y)?;
+        let rgb: Vec<u8> = y
+            .iter()
+            .map(|v| ((v.clamp(-1., 1.) + 1.) * 127.5).round_ties_even() as u8)
+            .collect();
+        if net.trace.0.is_some() {
+            net.trace
+                .save("rgb", &rgb.iter().map(|&v| v as f32).collect::<Vec<_>>())?;
+        }
+        let decode = start.elapsed();
+        if self.memory == Memory::Normal {
+            net.clear_cache();
+        }
+        let (live, peak) = net.gpu.memory();
+        Ok(Image {
+            rgb,
+            width: w,
+            height: h,
+            stats: Stats {
+                text,
+                denoise,
+                decode,
+                live,
+                peak,
+            },
+        })
+    }
+}
