@@ -10,9 +10,10 @@ RTX 4080 SUPER，同一标准版 BF16 文件、Qwen3 0.6B 和 Qwen Image VAE。5
 | Forge Neo，串行 CFG | 1.033 s (12.03) | 1.107 s (11.20) | 1.081 s (11.57) |
 | ComfyUI | 未测 | 0.922 s (13.50) | 0.929 s (13.39) |
 | AnimaRust CUDA | 1.395 s (9.36) | 1.407 s (9.28) | 1.409 s (9.28) |
-| AnimaRust Vulkan 默认 | 3.159 s (4.01) | 3.135 s (4.05) | 3.187 s (3.99) |
+| AnimaRust Vulkan 快速 | 3.159 s (4.01) | 3.135 s (4.05) | 3.187 s (3.99) |
+| AnimaRust Vulkan 精确 | 4.212 s (2.99) | 4.369 s (2.90) | 4.426 s (2.84) |
 
-[逐张数据](benchmark/round2.csv)包含每个阶段、峰值显存和进程峰值工作集。CUDA 运行的是 0fba718 等价的嵌入 PTX 构建，Vulkan 为 4da8e1d 默认路径。Vulkan 精确路径的采样器误差须另见[轨迹测试](solver-matrix.md)。CUDA 关闭 KV 尾部优化时，三种采样器的平均热去噪分别为 1.506、1.424、1.430 秒，优化后为 1.282、1.293、1.294 秒。Vulkan 相同构建的新旧矩阵内核对照见 [Vulkan 实测](vulkan.md)。
+[逐张数据](benchmark/round2.csv)包含每个阶段、峰值显存和进程峰值工作集。CUDA 运行的是 0fba718 等价的嵌入 PTX 构建，Vulkan 快速为 4da8e1d，精确为 5cf264e。CLI 自动模式在本卡对 Euler 使用快速路径，对 Euler A 和 DPM++ 2M 使用精确路径。精确路径的采样器误差见[轨迹测试](solver-matrix.md)。CUDA 关闭 KV 尾部优化时，三种采样器的平均热去噪分别为 1.506、1.424、1.430 秒，优化后为 1.282、1.293、1.294 秒。Vulkan 相同构建的新旧矩阵内核对照见 [Vulkan 实测](vulkan.md)。
 
 DPM++ 2M 的首次调用和热运行分项如下。原生首图计入创建引擎到首次 PNG 落盘，Python 端用初始化、加载、首次处理和 PNG 四段之和，不含解释器启动或隔离副本准备。设备内存的口径不同，原生按引擎缓冲区计数，PyTorch 按分配器已分配量计数。表中不包含驱动上下文本身。
 
@@ -21,15 +22,17 @@ DPM++ 2M 的首次调用和热运行分项如下。原生首图计入创建引�
 | Forge 合并 CFG | 13.006 | 0.860 | 0.024 | 5603 | 11127 |
 | ComfyUI | 9.169 | 0.896 | 0.033 | 5733 | 8826 |
 | CUDA | 3.460 | 1.294 | 0.109 | 5413 | 5614 |
-| Vulkan 默认 | 7.817 | 3.004 | 0.181 | 6710 | 5164 |
+| Vulkan 快速 | 7.817 | 3.004 | 0.181 | 6710 | 5164 |
+| Vulkan 精确 | 9.546 | 4.229 | 0.196 | 6710 | 5159 |
 
 原生两端的投影使用 FP16 乘数、FP32 累加与激活。VAE 保持 FP32。Forge 的注意力、MLP 和解码器包含 FP16 运算，ComfyUI 的 Qwen 使用 BF16。ComfyUI 的 Euler A 使用自己的祖先噪声流。三方的参数、网格和输入模型一致，内部精度与随机流并不完全相同，因此表格仅衡量各应用实际等待时间。严格数值回归使用单独的同精度网络参考。完整应用的原始输入、时间步检查和配置见 [Forge Euler](forge-benchmark.md)、[Forge 两种采样器](forge-solvers.md)、[ComfyUI](comfy-benchmark.md)。
 
 ```powershell
 foreach ($name in "euler","euler-a","dpmpp-2m") {
-    ./tools/benchmark.ps1 -Models $models -Exe $cli -Directory "artifacts/perf/$name" -Cases cuda,vulkan -Count 3 -Solver $name
+    ./tools/benchmark.ps1 -Models $models -Exe $cli -Directory "artifacts/perf/$name" -Cases cuda,vulkan -Count 3 -Solver $name -VulkanFast
+    ./tools/benchmark.ps1 -Models $models -Exe $cli -Directory "artifacts/precise/$name" -Cases vulkan -Count 3 -Solver $name -VulkanPrecise
 }
-python -B tools/benchmark_report.py --comfy docs/benchmark --native CUDA artifacts/perf cuda --native Vulkan artifacts/perf vulkan --output artifacts/perf/summary.csv
+python -B tools/benchmark_report.py --comfy docs/benchmark --native CUDA artifacts/perf cuda --native Vulkan artifacts/perf vulkan --native Vulkan-precise artifacts/precise vulkan --output artifacts/perf/summary.csv
 ```
 
 ## 初次同卡基准
