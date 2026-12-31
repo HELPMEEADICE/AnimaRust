@@ -4,9 +4,7 @@
 layout(local_size_x=16,local_size_y=16) in;
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
 layout(binding=1,std430) readonly buffer X { float x[]; };
-layout(binding=2,std430) readonly buffer W { uint weights[]; };
-layout(binding=3,std430) readonly buffer S { float scales[]; };
-layout(push_constant) uniform Params { uint m, n, k, int8_mode; };
+#include "weights.glsl"
 // Round operands at the shared-memory boundary. Some compilers elide
 // unpackHalf2x16(packHalf2x16(...)) within a single expression.
 shared uint ab[64][17];
@@ -19,16 +17,7 @@ void main() {
         uint col=t+tx;
         for(uint j=ty;j<64;j+=16) {
             float activation=(r0+j<m && col<k) ? x[(r0+j)*k+col] : 0.0;
-            uint idx=(c0+j)*k+col;
-            float weight=0.0;
-            if(c0+j<n && col<k) {
-                if(int8_mode!=0) {
-                    int signed_byte=bitfieldExtract(int(weights[idx/4]),int(idx%4)*8,8);
-                    weight=signed_byte*scales[c0+j];
-                } else {
-                    weight=unpackHalf2x16(weights[idx/2])[idx%2];
-                }
-            }
+            float weight=(c0+j<n && col<k) ? get_weight(c0+j,col) : 0.0;
             ab[j][tx]=packHalf2x16(vec2(activation,weight));
         }
         barrier();

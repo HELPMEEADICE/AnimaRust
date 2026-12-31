@@ -17,6 +17,9 @@ fn main() {
         },
         ..Default::default()
     };
+    let weights_path = source_dir.join("weights.glsl");
+    println!("cargo:rerun-if-changed={}", weights_path.display());
+    let weights = fs::read_to_string(weights_path).unwrap();
     for name in [
         "point",
         "norm",
@@ -27,7 +30,11 @@ fn main() {
     ] {
         let path = source_dir.join(format!("{name}.comp"));
         println!("cargo:rerun-if-changed={}", path.display());
-        let source = ShaderSource::from(fs::read_to_string(&path).unwrap());
+        let source = ShaderSource::from(
+            fs::read_to_string(&path)
+                .unwrap()
+                .replace(r#"#include "weights.glsl""#, &weights),
+        );
         let input = ShaderInput::new(&source, ShaderStage::Compute, &options, None, None).unwrap();
         let words = compiler
             .create_shader(input)

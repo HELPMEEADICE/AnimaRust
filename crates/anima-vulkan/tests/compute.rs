@@ -94,6 +94,88 @@ fn int8(gpu: &Vulkan, group: usize) -> Result<()> {
     Ok(())
 }
 
+// Multiply identity by packed blocks. Every code and metadata field is
+// independently generated here, so no GPU output is used to set expectations.
+fn ggml(gpu: &Vulkan, ty: u32) -> Result<()> {
+    let (n, k) = (3, 256);
+    let mut bytes = Vec::new();
+    let mut expected = vec![0.; k * n];
+    let identity = (0..k * k)
+        .map(|i| if i / k == i % k { 1. } else { 0. })
+        .collect::<Vec<_>>();
+    for row in 0..n {
+        let scale = (row + 1) as f32 / 1024.;
+        let add_scale = |bytes: &mut Vec<u8>| bytes.extend(f16::from_f32(scale).to_le_bytes());
+        if ty == 8 {
+            for g in 0..8 {
+                add_scale(&mut bytes);
+                for j in g * 32..(g + 1) * 32 {
+                    let code = (j * 113 + row) as i8;
+                    bytes.push(code as u8);
+                    expected[j * n + row] = scale * code as f32;
+                }
+            }
+        } else if ty == 14 {
+            let mut block = [0u8; 208];
+            for j in 0..k {
+                let group = j / 16;
+                let factor = (group * 53) as i8;
+                let q = ((j * 71 + row) % 64) as u8;
+                block[192 + group] = factor as u8;
+                block[j / 128 * 64 + j % 64] |= (q & 15) << (j / 64 % 2 * 4);
+                block[128 + j / 128 * 32 + j % 32] |= (q >> 4) << (j / 32 % 4 * 2);
+                expected[j * n + row] = scale * factor as f32 * (q as f32 - 32.);
+            }
+            bytes.extend(block);
+            add_scale(&mut bytes);
+        } else {
+            add_scale(&mut bytes);
+            bytes.extend(f16::from_f32(0.25).to_le_bytes());
+            let mut meta = [0u8; 12];
+            let mut high = [0u8; 32];
+            let mut low = [0u8; 128];
+            for g in 0..8 {
+                let sc = ((g * 13 + row) % 64) as u8;
+                let min = ((g * 47 + row) % 64) as u8;
+                if g < 4 {
+                    meta[g] = sc;
+                    meta[g + 4] = min;
+                } else {
+                    meta[g - 4] |= (sc >> 4) << 6;
+                    meta[g] |= (min >> 4) << 6;
+                    meta[g + 4] = (sc & 15) | (min << 4);
+                }
+                for (l, b) in high.iter_mut().enumerate() {
+                    let q = ((l * 7 + g) % if ty == 13 { 32 } else { 16 }) as u8;
+                    low[g / 2 * 32 + l] |= (q & 15) << (g % 2 * 4);
+                    *b |= (q >> 4) << g;
+                    expected[(g * 32 + l) * n + row] =
+                        scale * sc as f32 * q as f32 - 0.25 * min as f32;
+                }
+            }
+            bytes.extend(meta);
+            if ty == 13 {
+                bytes.extend(high);
+            }
+            bytes.extend(low);
+        }
+    }
+    let packed = bytes
+        .chunks_exact(2)
+        .map(|a| f16::from_le_bytes([a[0], a[1]]))
+        .collect::<Vec<_>>();
+    let out = gpu.run(
+        Op::Ggml { m: k, n, k, ty },
+        &[&gpu.upload(&identity)?, &gpu.weight(&packed)?],
+        k * n,
+    )?;
+    expected
+        .iter_mut()
+        .for_each(|v| *v = f16::from_f32(*v).to_f32());
+    check(&gpu.read(&out, k * n)?, &expected, 0.);
+    Ok(())
+}
+
 fn attention(gpu: &Vulkan, dim: usize, causal: bool) -> Result<()> {
     let (q, k, heads, kv) = (7, if causal { 7 } else { 13 }, 4, 2);
     let x = sequence(q * heads * dim);
@@ -220,6 +302,9 @@ fn full_compute() -> Result<()> {
         point(&gpu)?;
         int8(&gpu, 0)?;
         int8(&gpu, 256)?;
+        for ty in [8, 12, 13, 14] {
+            ggml(&gpu, ty)?;
+        }
         gemm(&gpu, 67, 71, 63)?;
         gemm(&gpu, 1, 256, 1024)?;
         for d in [7, 64, 128, 384] {
