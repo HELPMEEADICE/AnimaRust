@@ -3,6 +3,8 @@
 //! Each image gets an independent stream. Keep the stream after the initial
 //! draw for ancestral noise. Re-seeding per step changes the sample sequence.
 
+mod normal_math;
+
 /// Torch CPU's contiguous float32 normal sampler. MT19937 uses the low 32 bits
 /// of the seed. Vector math in different Torch builds can differ by a few ulps.
 #[derive(Clone)]
@@ -65,8 +67,8 @@ impl CpuRng {
         }
         for (x, y) in a.iter_mut().zip(b) {
             let phase = (self.word() & 0xff_ffff) as f32 / 16_777_216.;
-            let radius = (-2.0 * (1.0 - *x).ln()).sqrt();
-            let (sin, cos) = (phase * std::f32::consts::TAU).sin_cos();
+            let radius = (-2.0 * normal_math::log_unit(1.0 - *x)).sqrt();
+            let (sin, cos) = normal_math::sin_cos_unit(phase);
             *x = radius * cos;
             *y = radius * sin;
         }
@@ -169,6 +171,30 @@ mod tests {
             &noise(1234, 17)[..4],
             &[-0.11171857, -0.09228753, -0.7049197, -1.6023622],
         );
+    }
+
+    #[test]
+    fn torch_avx2_ancestral_stream() {
+        // Eight full draws, computed with torch.randn(generator=CPU,
+        // dtype=float32) for 16*32*48 elements. Fold in every sample bit.
+        let mut cpu = CpuRng::new(1234);
+        for expected in [
+            0x8525421c03f16272,
+            0x19c232d275d390e5,
+            0x1ffd79dd46bfd2b6,
+            0x67daa4a40dec3f69,
+            0xf21362ae7bb5c93a,
+            0xb0c96fdf83265026,
+            0x361eb47b18514511,
+            0x4b83142e70438a3d,
+        ] {
+            assert_eq!(
+                cpu.sample(24576)
+                    .iter()
+                    .fold(0u64, |s, v| s.wrapping_mul(31) ^ u64::from(v.to_bits())),
+                expected
+            );
+        }
     }
 
     #[test]
