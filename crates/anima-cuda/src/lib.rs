@@ -151,6 +151,13 @@ impl Cuda {
 }
 impl Backend for Cuda {
     type Buf = Rc<Allocation>;
+    fn available_bytes(&self) -> Option<u64> {
+        self.stream
+            .context()
+            .mem_get_info()
+            .ok()
+            .map(|(free, _)| free as u64)
+    }
     fn upload(&self, data: &[f32]) -> Result<Self::Buf> {
         Ok(self.track(Data::Float(self.stream.clone_htod(data)?)))
     }

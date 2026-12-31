@@ -42,6 +42,9 @@ pub(crate) struct Network<B: Backend> {
     pub vae: Option<Weights>,
     cache: RefCell<HashMap<String, B::Buf>>,
     adapters: HashMap<String, Vec<Delta<B::Buf>>>,
+    merged: HashMap<String, B::Buf>,
+    host: RefCell<HashMap<String, Vec<half::f16>>>,
+    pub cpu_offload: bool,
     pub trace: Trace,
     pub stream: bool,
 }
@@ -60,6 +63,9 @@ impl<B: Backend> Network<B> {
             vae,
             cache: RefCell::default(),
             adapters: HashMap::new(),
+            merged: HashMap::new(),
+            host: RefCell::default(),
+            cpu_offload: false,
             trace: Trace::default(),
             stream,
         };
@@ -98,8 +104,9 @@ impl<B: Backend> Network<B> {
             &self.dit
         }
     }
-    pub fn set_loras(&mut self, loras: Vec<Lora>) -> Result<()> {
+    pub fn set_loras(&mut self, loras: Vec<Lora>, merge: bool) -> Result<()> {
         let mut adapters: HashMap<String, Vec<Delta<B::Buf>>> = HashMap::new();
+        let mut groups: HashMap<String, Vec<anima_loader::Layer>> = HashMap::new();
         for lora in loras {
             ensure!(
                 lora.errors.is_empty() && !lora.layers.is_empty(),
@@ -116,6 +123,10 @@ impl<B: Backend> Network<B> {
                     "incompatible LoRA target {}",
                     l.name
                 );
+                if merge {
+                    groups.entry(l.name.clone()).or_default().push(l);
+                    continue;
+                }
                 adapters.entry(l.name).or_default().push(Delta {
                     up: self.gpu.weight(&l.up)?,
                     down: self.gpu.weight(&l.down)?,
@@ -124,6 +135,18 @@ impl<B: Backend> Network<B> {
                 });
             }
         }
+        let mut merged = HashMap::new();
+        for (name, layers) in groups {
+            let source = self.source(&name);
+            ensure!(
+                source.ggml(&name).is_none() && source.int8(&name)?.is_none(),
+                "use runtime adapters to keep {name} quantized"
+            );
+            let base = source.f16(&name)?;
+            let combined = crate::merge::merge(&base, &layers)?;
+            merged.insert(name, self.gpu.weight(&combined)?);
+        }
+        self.merged = merged;
         self.adapters = adapters;
         Ok(())
     }
@@ -250,7 +273,9 @@ impl<B: Backend> Network<B> {
             anyhow::bail!("invalid matrix {name}")
         };
         ensure!(x.cols == k, "{name}: expected {k} features, got {}", x.cols);
-        let result = if let Some(ty) = src.ggml(&name) {
+        let result = if let Some(w) = self.merged.get(&name) {
+            self.gemm(x, w, n)?
+        } else if let Some(ty) = src.ggml(&name) {
             let w = self.cached(&name, || {
                 let packed = src
                     .raw(&name)?
@@ -292,7 +317,20 @@ impl<B: Backend> Network<B> {
                 n,
             )?
         } else {
-            let w = self.cached(&name, || self.gpu.weight(&src.f16(&name)?))?;
+            let w = self.cached(&name, || {
+                if self.cpu_offload {
+                    let mut host = self.host.borrow_mut();
+                    if let Some(data) = host.get(&name) {
+                        return self.gpu.weight(data);
+                    }
+                    let data = src.f16(&name)?;
+                    let w = self.gpu.weight(&data)?;
+                    host.insert(name.clone(), data);
+                    Ok(w)
+                } else {
+                    self.gpu.weight(&src.f16(&name)?)
+                }
+            })?;
             self.gemm(x, &w, n)?
         };
         let mut y = self.bias(result, prefix)?;

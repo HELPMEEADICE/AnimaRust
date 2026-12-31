@@ -64,6 +64,10 @@ pub enum Op {
 
 pub trait Backend {
     type Buf: Clone;
+    /// Free device memory when available, otherwise the local heap size.
+    fn available_bytes(&self) -> Option<u64> {
+        None
+    }
     fn upload(&self, data: &[f32]) -> Result<Self::Buf>;
     fn weight(&self, data: &[f16]) -> Result<Self::Buf>;
     fn read(&self, buf: &Self::Buf, len: usize) -> Result<Vec<f32>>;

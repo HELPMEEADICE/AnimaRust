@@ -2,6 +2,7 @@
 //! weight/conditioning caches. Keep the input files immutable while mapped.
 pub use anima_sampler::{Sampler, Scheduler};
 mod dit;
+mod merge;
 mod network;
 pub mod prompt;
 mod text;
@@ -118,13 +119,31 @@ impl<B: Backend> Engine<B> {
         vae: Option<&Path>,
         memory: Memory,
     ) -> Result<Self> {
-        let net = Network::new(
+        let mut net = Network::new(
             gpu,
             Weights::open(model)?,
             text.map(Weights::open).transpose()?,
             vae.map(Weights::open).transpose()?,
             matches!(memory, Memory::Low | Memory::CpuOffload),
         )?;
+        let memory = if memory == Memory::Auto {
+            let gib = 1u64 << 30;
+            let depth = net.dit.blocks("blocks.");
+            let target = match depth {
+                28 => 7,
+                40 => 9,
+                _ => 11,
+            };
+            match net.gpu.available_bytes() {
+                Some(free) if free < (target - 2) * gib => Memory::CpuOffload,
+                Some(free) if free < target * gib => Memory::Normal,
+                _ => Memory::High,
+            }
+        } else {
+            memory
+        };
+        net.cpu_offload = memory == Memory::CpuOffload;
+        net.stream = matches!(memory, Memory::Low | Memory::CpuOffload);
         Ok(Self {
             net,
             tokenizers: Tokenizers::new()?,
@@ -137,6 +156,17 @@ impl<B: Backend> Engine<B> {
     }
     /// Replaces all active adapters atomically. Empty input unloads them.
     pub fn set_loras(&mut self, adapters: &[(PathBuf, f32)]) -> Result<Vec<AdapterReport>> {
+        self.configure_loras(adapters, false)
+    }
+    /// Build derived weights out of place. Quantized matrices use set_loras instead.
+    pub fn merge_loras(&mut self, adapters: &[(PathBuf, f32)]) -> Result<Vec<AdapterReport>> {
+        self.configure_loras(adapters, true)
+    }
+    fn configure_loras(
+        &mut self,
+        adapters: &[(PathBuf, f32)],
+        merge: bool,
+    ) -> Result<Vec<AdapterReport>> {
         let mut reports = vec![];
         let mut loaded = vec![];
         for (path, strength) in adapters {
@@ -157,7 +187,7 @@ impl<B: Backend> Engine<B> {
             });
             loaded.push(l);
         }
-        self.net.set_loras(loaded)?;
+        self.net.set_loras(loaded, merge)?;
         self.conditions.clear();
         Ok(reports)
     }

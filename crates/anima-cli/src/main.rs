@@ -56,6 +56,8 @@ struct Options {
     #[arg(long)]
     lora: Vec<String>,
     #[arg(long)]
+    merge_lora: bool,
+    #[arg(long)]
     lora_dir: Option<PathBuf>,
     #[arg(long, default_value_t = 512)]
     width: usize,
@@ -144,7 +146,11 @@ fn run<B: Backend>(
     let load = start.elapsed().as_secs_f64();
     let (prompt, loras) = adapters(opt)?;
     let switch = Instant::now();
-    for report in engine.set_loras(&loras)? {
+    for report in if opt.merge_lora {
+        engine.merge_loras(&loras)?
+    } else {
+        engine.set_loras(&loras)?
+    } {
         eprintln!("{report:?}");
     }
     let switch = switch.elapsed().as_secs_f64();
