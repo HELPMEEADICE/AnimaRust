@@ -44,6 +44,7 @@ pub(crate) struct Network<B: Backend> {
     adapters: HashMap<String, Vec<Delta<B::Buf>>>,
     merged: HashMap<String, B::Buf>,
     host: RefCell<HashMap<String, Vec<half::f16>>>,
+    scratch: RefCell<Vec<half::f16>>,
     pub cpu_offload: bool,
     pub trace: Trace,
     pub stream: bool,
@@ -65,6 +66,7 @@ impl<B: Backend> Network<B> {
             adapters: HashMap::new(),
             merged: HashMap::new(),
             host: RefCell::default(),
+            scratch: RefCell::default(),
             cpu_offload: false,
             trace: Trace::default(),
             stream,
@@ -328,7 +330,9 @@ impl<B: Backend> Network<B> {
                     host.insert(name.clone(), data);
                     Ok(w)
                 } else {
-                    self.gpu.weight(&src.f16(&name)?)
+                    let mut scratch = self.scratch.borrow_mut();
+                    src.fill_f16(&name, &mut scratch)?;
+                    self.gpu.weight(&scratch)
                 }
             })?;
             self.gemm(x, &w, n)?
