@@ -315,6 +315,13 @@ fn full_compute() -> Result<()> {
             attention(&gpu, d, true)?;
             attention(&gpu, d, false)?;
         }
+        let keep = gpu.upload(&[4., 5., 7.])?;
+        gpu.trim()?;
+        assert_eq!(gpu.read(&keep, 3)?, [4., 5., 7.]);
+        let peak = gpu.memory().1;
+        drop(keep);
+        gpu.trim()?;
+        assert_eq!(gpu.memory(), (0, peak));
     }
     Ok(())
 }

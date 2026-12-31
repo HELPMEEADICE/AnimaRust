@@ -366,6 +366,11 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
+    pub fn trim(&self) {
+        self.free.borrow_mut().clear();
+        self.cached.set(0);
+    }
+
     pub fn get(self: &Rc<Self>, dev: &Rc<Device>, len: usize, kind: Kind) -> Result<Buf> {
         let width = match kind {
             Kind::Float => 4,
@@ -375,7 +380,7 @@ impl Pool {
             .checked_mul(width)
             .context("buffer size overflow")?;
         ensure!(
-            size > 0 && size <= dev.limits.max_storage_buffer_range as u64,
+            size > 0 && size <= (dev.limits.max_storage_buffer_range & !3) as u64,
             "Vulkan storage buffer size {size} outside supported range 1..={}",
             dev.limits.max_storage_buffer_range
         );

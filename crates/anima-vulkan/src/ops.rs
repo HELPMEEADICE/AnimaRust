@@ -50,6 +50,12 @@ impl Backend for Vulkan {
         self.queue.borrow_mut().flush()
     }
 
+    fn trim(&self) -> Result<()> {
+        self.sync()?;
+        self.pool.trim();
+        Ok(())
+    }
+
     fn memory(&self) -> (u64, u64) {
         (self.device.current.get(), self.device.peak.get())
     }
