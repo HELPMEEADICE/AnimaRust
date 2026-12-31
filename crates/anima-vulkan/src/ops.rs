@@ -298,6 +298,14 @@ impl Backend for Vulkan {
                     (2..=16, 1024, 4096) if self.device.sdpa64 => 256,
                     (17..=35 | 64, 1024, 4096) if self.device.sdpa64 => 2048,
                     (51..=63, 1024, 4096) if self.device.sdpa64 => 832,
+                    // Long Qwen / adapter projections. The reference
+                    // divides K into 32-aligned intervals, summing their
+                    // FP32 outputs in ascending order on the measured GPU.
+                    (641..=768, 1024, 2048) if self.device.aligned => 704,
+                    (641..=832, 1024, 3072) if self.device.aligned => 1024,
+                    (641..=832, 1024, 4096) if self.device.aligned => 1408,
+                    (769..=896 | 903..=1024, 3072, 1024) if self.device.aligned => 512,
+                    (703..=768, 4096, 1024) if self.device.aligned => 512,
                     (384 | 768, 2048 | 64, 2048) if self.device.aligned => 704,
                     (384, 8192, 2048) if self.device.aligned => 1024,
                     (384, 2048, 8192) if self.device.aligned => 832,
