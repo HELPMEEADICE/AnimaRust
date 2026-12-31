@@ -1,0 +1,34 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Single-row timestep and AdaLN projections. Each warp handles 1, 2 or
+// 4 output channels and reduces each one in its own power-of-two team.
+layout(local_size_x=128) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer X { vec2 x[]; };
+layout(binding=2,std430) readonly buffer W { uint w[]; };
+layout(push_constant) uniform Params { uint n,k,lanes; };
+shared uint input16[1024];
+void main(){
+    for(uint i=gl_LocalInvocationIndex;i<k/2;i+=128) input16[i]=packHalf2x16(x[i]);
+    barrier();
+    uint lane=gl_SubgroupInvocationID%lanes;
+    uint col=(gl_WorkGroupID.x*128+gl_SubgroupID*32+gl_SubgroupInvocationID)/lanes;
+    if(col>=n) return;
+    float acc=0.0;
+    uint off=col*(k/2);
+    if(k==256) {
+        for(uint j=lane*16;j<lane*16+16;++j) {
+            vec2 a=unpackHalf2x16(input16[j]), b=unpackHalf2x16(w[off+j]);
+            acc=fma(a.x,b.x,acc);
+            acc=fma(a.y,b.y,acc);
+        }
+    } else {
+        for(uint i=lane;i<k;i+=lanes) {
+            float a=unpackHalf2x16(input16[i/2])[i&1];
+            float b=unpackHalf2x16(w[off+i/2])[i&1];
+            acc=fma(a,b,acc);
+        }
+    }
+    for(uint d=lanes/2;d>0;d>>=1) acc+=subgroupShuffleXor(acc,d);
+    if(lane==0) dst[col]=acc;
+}

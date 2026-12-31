@@ -1,0 +1,55 @@
+#version 450
+// Coefficients for adjacent positive sigma intervals. The final transition
+// to zero uses the denoised prediction directly and is never dispatched.
+layout(local_size_x=128) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer Input { float sigma[]; };
+layout(push_constant) uniform Params { uint n; };
+#include "math.glsl"
+
+// Reduce x = 2^e (1 + t) with -1/3 <= t < 1/3. This avoids cancellation
+// near one, where the differences of consecutive log-times matter.
+float positive_log(float x) {
+    bool tiny=x<1.1754944e-38;
+    int bits=floatBitsToInt(tiny?x*8388608.0:x);
+    int exponent=(bits-floatBitsToInt(2.0/3.0))&~0x7fffff;
+    float e=float(exponent>>23)-(tiny?23.0:0.0);
+    float t=intBitsToFloat(bits-exponent)-1.0;
+    float p=fma(-0.13018857,t,0.1408461);
+    p=fma(p,t,-0.12148628);
+    p=fma(p,t,0.1398061);
+    p=fma(p,t,-0.16684236);
+    p=fma(p,t,0.200123);
+    p=fma(p,t,-0.24999669);
+    p=fma(p,t,0.33333182);
+    p=fma(p,t,-0.5);
+    return fma(e,0.6931472,fma(p*t,t,t));
+}
+
+// expm1 on the non-positive half-line using a split ln(2) and a
+// polynomial evaluated on the reduced interval. Keep tiny steps intact.
+float negative_expm1(float x) {
+    float e=x>-0.41?0.0:roundEven(x*1.4426950408889634);
+    if(e< -25.0) return -1.0;
+    float t=fma(-e,1.4286068e-6,fma(-e,0.69314575,x));
+    float p=fma(0.0013879507,t,0.008382413);
+    p=fma(p,t,0.04166783);
+    p=fma(p,t,0.16666397);
+    p=fma(p,t,0.49999994);
+    float a=exp2(e);
+    return fma(fma(p*t,t,t),a,a-1.0);
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*128;
+    if(i>=n) return;
+    float now=-positive_log(sigma[i]), next=-positive_log(sigma[i+1]);
+    float h=next-now;
+    float num=accurate_exp(-next), den=accurate_exp(-now);
+    float inv=1.0/den;
+    precise float ratio=num*inv;
+    float refined=fma(fma(-inv,den,1.0),inv,inv);
+    dst[3*i]=fma(fma(-ratio,den,num),refined,ratio);
+    dst[3*i+1]=-negative_expm1(-h);
+    dst[3*i+2]=i==0?0.0:accurate_div(1.0,2.0*accurate_div(now+positive_log(sigma[i-1]),h));
+}

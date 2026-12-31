@@ -79,6 +79,40 @@ fn split_gemm(gpu: &Vulkan) -> Result<()> {
     Ok(())
 }
 
+fn timestep_projection(gpu: &Vulkan, n: usize, k: usize, lanes: usize) -> Result<()> {
+    let x = sequence(k);
+    let w = sequence(n * k)
+        .into_iter()
+        .map(f16::from_f32)
+        .collect::<Vec<_>>();
+    let out = gpu.run(
+        Op::Gemm { m: 1, n, k },
+        &[&gpu.upload(&x)?, &gpu.weight(&w)?],
+        n,
+    )?;
+    let output = gpu.read(&out, n)?;
+    let rounded = x
+        .into_iter()
+        .map(|v| f16::from_f32(v).to_f32())
+        .collect::<Vec<_>>();
+    for (row, y) in w.chunks_exact(k).zip(output) {
+        let mut parts = [0.0f32; 32];
+        for (i, (a, b)) in row.iter().zip(&rounded).enumerate() {
+            let index = if k == 256 { i / 32 } else { i % lanes };
+            parts[index] += a.to_f32() * b;
+        }
+        let mut step = lanes / 2;
+        while step > 0 {
+            for i in 0..step {
+                parts[i] += parts[i + step];
+            }
+            step /= 2;
+        }
+        assert_eq!(y, parts[0]);
+    }
+    Ok(())
+}
+
 fn fp8(gpu: &Vulkan, e5m2: bool) -> Result<()> {
     // Identity input exposes each finite FP8 code separately. Three channels
     // exercise scaling before rounding, including odd-sized output tiles.
@@ -444,7 +478,7 @@ fn full_compute() -> Result<()> {
     ensure!(!gpus.is_empty());
     for (index, name) in gpus.iter().enumerate() {
         eprintln!("Vulkan {index} {name}");
-        let gpu = Vulkan::new(index)?;
+        let gpu = Vulkan::with_precision(index, false)?;
         eprintln!("Cooperative matrix: {}", gpu.cooperative_matrix());
         eprintln!("Available {} MiB", gpu.available_bytes().unwrap() >> 20);
         point(&gpu)?;
@@ -463,8 +497,14 @@ fn full_compute() -> Result<()> {
         gemm(&gpu, 80, 96, 128)?;
         gemm(&gpu, 128, 128, 128)?;
         gemm(&gpu, 7, 128, 64)?;
+        gemm(&gpu, 17, 128, 68)?;
         if gpu.cooperative_matrix() {
             split_gemm(&gpu)?;
+        }
+        if gpu.compensated_attention(64) {
+            timestep_projection(&gpu, 2048, 2048, 16)?;
+            timestep_projection(&gpu, 256, 2048, 32)?;
+            timestep_projection(&gpu, 4096, 256, 8)?;
         }
         gemm(&gpu, 65, 64, 64)?;
         gemm(&gpu, 1, 256, 1024)?;
@@ -494,6 +534,24 @@ fn full_compute() -> Result<()> {
         }
         for (q, k) in [(1, 1), (31, 29), (32, 64), (64, 63), (65, 65)] {
             attention(&gpu, 64, false, q, k, 4)?;
+        }
+        for (q, k) in [(17, 65), (31, 128), (16, 129), (19, 384)] {
+            attention(&gpu, 128, false, q, k, 4)?;
+        }
+        assert!(gpu.dpm_coefficients(&[1., 0.]).is_err());
+        if let Some(coeff) =
+            gpu.dpm_coefficients(&[1., f32::from_bits(0x3f729225), f32::from_bits(0x3f61fe60)])?
+        {
+            check(&coeff[1], &[0.9316603, 0.06833971, 0.65685254], 1e-6);
+        }
+        match Vulkan::with_precision(index, true) {
+            Ok(precise) => {
+                assert!(precise.compensated_attention(128));
+                for (q, k) in [(17, 65), (31, 128), (16, 129), (19, 384)] {
+                    attention(&precise, 128, false, q, k, 4)?;
+                }
+            }
+            Err(e) => ensure!(e.to_string().contains("precise Vulkan mode"), "{e}"),
         }
         let keep = gpu.upload(&[4., 5., 7.])?;
         gpu.trim()?;

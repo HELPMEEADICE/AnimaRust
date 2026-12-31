@@ -11,8 +11,12 @@ layout(binding=0,std430) writeonly buffer Output { float dst[]; };
 layout(binding=1,std430) readonly buffer X { vec4 x[]; };
 // The host reserves complete 64x64 FP16 tiles, including any padding.
 // Keep quantization and conditional edge stores out of matrix code.
+#if PATCH_INPUT
+layout(binding=2,std430) readonly buffer W { uvec2 weights[]; };
+#else
 layout(binding=2,std430) readonly buffer W { uvec4 weights[]; };
-layout(push_constant) uniform Params { uint m, n, k; };
+#endif
+layout(push_constant) uniform Params { uint m, n, k, format_id, kslice; };
 // Each uvec4 carries eight FP16 lanes. coopMatLoad offsets and strides
 // count array elements. One pad vector per 32-wide row reduces bank
 // conflicts when a subgroup reads its 16x16 fragments.
@@ -25,18 +29,27 @@ void main() {
     uint r0=gl_WorkGroupID.y*64, c0=gl_WorkGroupID.x*64;
     uint subr=(gl_SubgroupID/2)*32, subc=(gl_SubgroupID%2)*32;
     C c00=C(0.0), c01=C(0.0), c10=C(0.0), c11=C(0.0);
-    uint kslice=k/gl_NumWorkGroups.z;
     uint first=kslice*gl_WorkGroupID.z;
-    for(uint t=first;t<first+kslice;t+=32) {
+    for(uint t=first;t<min(k,first+kslice);t+=32) {
         for(uint i=gl_LocalInvocationIndex;i<64*4;i+=128) {
             uint j=i/4, chunk=i%4, index=j*5+chunk;
             uint col=t+chunk*8;
             // Replicate the last valid row into unused output padding.
             uint a=(min(r0+j,m-1)*k+col)/4;
+#if PATCH_INPUT
+            uint b=((c0+j)*k+col)/4;
+            // K=68 uses a four-element leading fragment. Left-pad to
+            // preserve the reference grouping, including the last four
+            // real elements, even when they carry nonzero input data.
+            bool has_lo=col>0 && col-4<k;
+            vec4 lo=has_lo?x[a-1]:vec4(0.0), hi=col<k?x[a]:vec4(0.0);
+            rhs[index]=uvec4(has_lo?weights[b-1]:uvec2(0),col<k?weights[b]:uvec2(0));
+#else
             vec4 lo=x[a], hi=x[a+1];
+            rhs[index]=weights[((c0+j)*k+col)/8];
+#endif
             lhs[index]=uvec4(packHalf2x16(lo.xy),packHalf2x16(lo.zw),
                              packHalf2x16(hi.xy),packHalf2x16(hi.zw));
-            rhs[index]=weights[((c0+j)*k+col)/8];
         }
         barrier();
         for(uint block=0;block<4;block+=2) {

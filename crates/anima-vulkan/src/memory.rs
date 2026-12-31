@@ -126,6 +126,7 @@ pub(crate) struct Device {
     pub cooperative: bool,
     pub shuffle: bool,
     pub sdpa64: bool,
+    pub aligned: bool,
     physical: vk::PhysicalDevice,
     memory_budget: bool,
     alloc: RefCell<Option<Allocator>>,
@@ -135,7 +136,7 @@ pub(crate) struct Device {
 }
 
 impl Device {
-    pub fn open(index: usize) -> Result<Rc<Self>> {
+    pub fn open(index: usize, precise: bool) -> Result<Rc<Self>> {
         let instance = Instance::new()?;
         let (gpu, props, family) = instance
             .gpus()?
@@ -199,6 +200,17 @@ impl Device {
         } else {
             (false, false)
         };
+        let shuffle = cooperative
+            && subgroup
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::SHUFFLE);
+        ensure!(
+            !precise
+                || (shuffle
+                    && matrix_8
+                    && props.limits.max_compute_shared_memory_size >= 20 * 1024),
+            "precise Vulkan mode requires 32-lane subgroups with shuffle, 16x16x16 and 16x8x8 FP16 cooperative matrices with FP32 accumulators, and 20 KiB shared memory"
+        );
         let mut matrix =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut half = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
@@ -226,11 +238,10 @@ impl Device {
             // with the unrolled arithmetic shader. Use workgroup sums there.
             wide_subgroup32: subgroup32 && props.vendor_id != 0x8086,
             cooperative,
-            sdpa64: matrix_8 && std::env::var_os("ANIMA_VULKAN_SDPA").is_some_and(|v| v == "1"),
-            shuffle: cooperative
-                && subgroup
-                    .supported_operations
-                    .contains(vk::SubgroupFeatureFlags::SHUFFLE),
+            sdpa64: matrix_8
+                && (precise || std::env::var_os("ANIMA_VULKAN_SDPA").is_none_or(|v| v != "0")),
+            aligned: precise,
+            shuffle,
             physical: gpu,
             memory_budget,
             alloc: RefCell::new(None),

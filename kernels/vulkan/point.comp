@@ -74,6 +74,11 @@ void main() {
             dst[i]=(row>=a*d||col>=w)?0.0:x[(row/d*b+col/d)*c+i%c]; break;
         }
         case 7: dst[i]=x[i/c*a+b+i%c]; break;
-        case 8: dst[i]=x[i]+x[i+a]; break;
+        case 8: {
+            precise float sum=x[i];
+            for(uint j=1;j<b;++j) sum+=x[i+j*a];
+            dst[i]=sum;
+            break;
+        }
     }
 }

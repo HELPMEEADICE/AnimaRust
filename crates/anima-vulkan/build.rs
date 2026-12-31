@@ -26,22 +26,32 @@ fn main() {
     for name in [
         "point",
         "text_rope",
+        "dpm",
         "norm",
         "norm_vector",
         "rms_rope",
         "gemm",
+        "gemv",
         "cooperative",
+        "patch68",
         "attention",
         "causal_short",
         "sdpa64",
+        "sdpa128",
         "attention_tile",
         "attn64",
         "attn128",
         "attn384",
         "convrot",
     ] {
-        let dim = name.strip_prefix("attn");
-        let path = source_dir.join(if dim.is_some() {
+        let dim = name
+            .strip_prefix("attn")
+            .or_else(|| name.strip_prefix("sdpa"));
+        let path = source_dir.join(if name == "patch68" {
+            "cooperative.comp".to_owned()
+        } else if name.starts_with("sdpa") {
+            "sdpa.comp".to_owned()
+        } else if dim.is_some() {
             "attention_subgroup.comp".to_owned()
         } else {
             format!("{name}.comp")
@@ -51,6 +61,7 @@ fn main() {
             fs::read_to_string(&path)
                 .unwrap()
                 .replace("HEAD_DIM", dim.unwrap_or(""))
+                .replace("PATCH_INPUT", if name == "patch68" { "1" } else { "0" })
                 .replace(r#"#include "math.glsl""#, &math)
                 .replace(r#"#include "weights.glsl""#, &weights),
         );

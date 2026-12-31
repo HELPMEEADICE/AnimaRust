@@ -22,8 +22,31 @@ impl Vulkan {
         self.device.cooperative
     }
 
+    /// Whether compensated attention is selected for eligible equal-head
+    /// non-causal attention problems with this head dimension.
+    pub fn compensated_attention(&self, dim: usize) -> bool {
+        self.device.shuffle
+            && match dim {
+                64 => self.device.sdpa64,
+                128 => {
+                    self.device.aligned
+                        && self.device.limits.max_compute_shared_memory_size >= 20 * 1024
+                }
+                _ => false,
+            }
+    }
+
     pub fn new(index: usize) -> Result<Self> {
-        let device = Device::open(index)?;
+        Self::with_precision(
+            index,
+            std::env::var_os("ANIMA_VULKAN_SDPA").is_some_and(|v| v == "1"),
+        )
+    }
+
+    /// Select the DiT compensated attention and reference GEMM reductions.
+    /// An explicit precision request fails on unsupported GPUs.
+    pub fn with_precision(index: usize, precise: bool) -> Result<Self> {
+        let device = Device::open(index, precise)?;
         let queue = RefCell::new(Queue::new(device.clone())?);
         Ok(Self {
             device,

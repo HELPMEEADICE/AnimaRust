@@ -15,6 +15,35 @@ impl Backend for Vulkan {
         self.stage(bytemuck::cast_slice(data), data.len(), Kind::Float)
     }
 
+    fn dpm_coefficients(&self, sigmas: &[f32]) -> Result<Option<Vec<[f32; 3]>>> {
+        ensure!(
+            (2..=1 << 24).contains(&sigmas.len())
+                && sigmas
+                    .windows(2)
+                    .all(|w| w[0].is_finite() && w[0] > w[1] && w[1] > 0.),
+            "invalid DPM++ sigma grid"
+        );
+        if !self.device.shuffle {
+            return Ok(None);
+        }
+        let n = sigmas.len() - 1;
+        let src = self.upload(sigmas)?;
+        let out = self.pool.get(&self.device, n * 3, Kind::Float)?;
+        self.queue.borrow_mut().dispatch(
+            "dpm",
+            include_bytes!(concat!(env!("OUT_DIR"), "/dpm.spv")),
+            &[&out.0.data, &src.0.data],
+            &[n as u32, 0, 0, 0, 0, 0, 0, 0],
+            grid(n.div_ceil(128)),
+        )?;
+        Ok(Some(
+            self.read(&out, n * 3)?
+                .chunks_exact(3)
+                .map(|r| [r[0], r[1], r[2]])
+                .collect(),
+        ))
+    }
+
     fn spatial_angles(&self, phases: &[f32]) -> Result<Buf> {
         if !self.device.shuffle || !phases.iter().all(|x| x.abs() <= 65536.0) {
             return self.upload(&anima_tensor::spatial_table(phases)?);
@@ -186,7 +215,7 @@ impl Backend for Vulkan {
                 if self.cooperative_matrix()
                     && m > 1
                     && n.is_multiple_of(64)
-                    && k.is_multiple_of(32)
+                    && (k.is_multiple_of(32) || k == 68)
                     && (m.is_multiple_of(64) || n <= 8192) =>
             {
                 m.next_multiple_of(64).checked_mul(n).filter(|&capacity| {
@@ -215,6 +244,23 @@ impl Backend for Vulkan {
             };
         }
         match op {
+            Gemm { m: 1, n, k }
+                if self.device.shuffle
+                    && matches!((n, k), (2048 | 6144 | 256, 2048) | (4096 | 6144, 256)) =>
+            {
+                let lanes = if k == 256 {
+                    8
+                } else if n == 256 {
+                    32
+                } else {
+                    16
+                };
+                launch!(
+                    "gemv",
+                    [n as u32, k as u32, lanes as u32, 0, 0, 0, 0, 0],
+                    grid((n * lanes).div_ceil(128))
+                );
+            }
             RmsRope { heads, dim } => {
                 let rows = len / dim;
                 launch!(
@@ -246,32 +292,55 @@ impl Backend for Vulkan {
                     Fp8 { e5m2, .. } => 256 + u32::from(e5m2),
                     _ => 0,
                 };
-                let params = [m as u32, n as u32, k as u32, format_id, 0, 0, 0, 0];
+                let slice = match (m, n, k) {
+                    (17..=32, 1024, 2048 | 3072) => k / 2,
+                    (2..=6, 1024, 3072) => 384,
+                    (2..=16, 1024, 4096) if self.device.sdpa64 => 256,
+                    (17..=35 | 64, 1024, 4096) if self.device.sdpa64 => 2048,
+                    (51..=63, 1024, 4096) if self.device.sdpa64 => 832,
+                    (384 | 768, 2048 | 64, 2048) if self.device.aligned => 704,
+                    (384, 8192, 2048) if self.device.aligned => 1024,
+                    (384, 2048, 8192) if self.device.aligned => 832,
+                    (256 | 512, 2048, 8192) if self.device.aligned => 1664,
+                    (256 | 512, 64, 2048) if self.device.aligned => 448,
+                    (768 | 1024 | 1536 | 2048 | 4096, 2048, 8192) if self.device.aligned => 2752,
+                    _ => k,
+                };
+                let params = [
+                    m as u32,
+                    n as u32,
+                    k as u32,
+                    format_id,
+                    slice as u32,
+                    0,
+                    0,
+                    0,
+                ];
                 let tiles = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, 1];
-                if matrix_capacity.is_some()
-                    && (17..=32).contains(&m)
-                    && n == 1024
-                    && matches!(k, 2048 | 3072)
+                if let Some(stride) = matrix_capacity
+                    && slice < k
                 {
-                    // Short Qwen output/down projections: two contiguous
-                    // partial products, then a single FP32 reduction.
-                    let stride = 64 * n;
-                    let partial = self.pool.get(&self.device, 2 * stride, Kind::Float)?;
+                    // Store contiguous K partials, then perform one FP32
+                    // reduction over each output in ascending split order.
+                    let parts = k.div_ceil(slice);
+                    let partial = self.pool.get(&self.device, parts * stride, Kind::Float)?;
                     let mut queue = self.queue.borrow_mut();
                     queue.dispatch(
                         "cooperative",
                         include_bytes!(concat!(env!("OUT_DIR"), "/cooperative.spv")),
                         &[&partial.0.data, &args[0].0.data, &args[1].0.data],
                         &params,
-                        [tiles[0], tiles[1], 2],
+                        [tiles[0], tiles[1], parts as u32],
                     )?;
                     queue.dispatch(
                         "point",
                         include_bytes!(concat!(env!("OUT_DIR"), "/point.spv")),
                         &[&out.0.data, &partial.0.data],
-                        &[len as u32, 8, stride as u32, 0, 0, 0, 0, 0],
+                        &[len as u32, 8, stride as u32, parts as u32, 0, 0, 0, 0],
                         grid(len.div_ceil(256)),
                     )?;
+                } else if matrix_capacity.is_some() && k == 68 {
+                    launch!("patch68", params, tiles);
                 } else if matrix_capacity.is_some() {
                     launch!("cooperative", params, tiles);
                 } else {
@@ -320,6 +389,9 @@ impl Backend for Vulkan {
                 ];
                 let subgroups = grid(rows.div_ceil(4));
                 match (self.device.subgroup32, dim) {
+                    (true, 128) if self.compensated_attention(128) && !causal && heads == kv => {
+                        launch!("sdpa128", params, grid(q.div_ceil(16) * heads))
+                    }
                     (true, 128) if self.device.shuffle && causal && k <= 32 && q == k => {
                         launch!("causal_short", params, subgroups)
                     }
@@ -332,8 +404,7 @@ impl Backend for Vulkan {
                         launch!("attention_tile", params, grid(rows.div_ceil(16)))
                     }
                     (true, 64)
-                        if self.device.shuffle
-                            && self.device.sdpa64
+                        if self.compensated_attention(64)
                             && !causal
                             && heads == kv
                             && q <= 64
