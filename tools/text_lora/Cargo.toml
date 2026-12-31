@@ -1,0 +1,19 @@
+# Standalone validation only. Keep extra development targets out of releases.
+[workspace]
+
+[package]
+name = "text-lora"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anima-cuda = { path = "../../crates/anima-cuda" }
+anima-vulkan = { path = "../../crates/anima-vulkan" }
+anima-loader = { path = "../../crates/anima-loader" }
+anima-tensor = { path = "../../crates/anima-tensor" }
+anima-model = { path = "../../crates/anima-model" }
+anyhow = "1"
+half = "2"
+bytemuck = "1"
+rayon = "1"
