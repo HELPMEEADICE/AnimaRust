@@ -1,0 +1,328 @@
+{
+  "gpu": "NVIDIA GeForce RTX 4080 SUPER",
+  "torch": "2.10.0+cu130",
+  "python": "3.13.11 (tags/v3.13.11:6278944, Dec  5 2025, 16:26:58) [MSC v.1944 64 bit (AMD64)]",
+  "cuda": "13.0",
+  "flags": [
+    "--disable-all-extensions",
+    "--skip-prepare-environment",
+    "--skip-version-check",
+    "--no-hashing",
+    "--no-prompt-history",
+    "--disable-console-progressbars",
+    "--fp16-unet",
+    "--fp16-vae",
+    "--fp16-text-enc",
+    "--use-pytorch-cross-attention"
+  ],
+  "models": [
+    "Stable-diffusion/anima-base-v1.0.safetensors",
+    "text_encoder/qwen_3_06b_base.safetensors",
+    "VAE/qwen_image_vae.safetensors"
+  ],
+  "engine": "Anima",
+  "initialize_seconds": 7.879383700004837,
+  "load_seconds": 1.7449543999973685,
+  "rng": "CPU",
+  "images": [
+    {
+      "seed": 1234,
+      "processing_seconds": 3.259865699998045,
+      "png_seconds": 0.035593900000094436,
+      "infotext": "masterpiece, best quality, scenery, a small red cabin beside a lake, mountains, pine trees, blue sky, clouds, sunlight, reflection\nNegative prompt: low quality, blurry, worst quality\nSteps: 12, Sampler: Euler, Schedule type: Automatic, CFG scale: 4.0, Seed: 1234, Size: 512x512, Model: anima-base-v1.0, Module 1: qwen_3_06b_base, Module 2: qwen_image_vae, RNG: CPU, Shift: 1.0, Version: neo-2.34",
+      "timesteps": [
+        1.0,
+        0.9166666865348816,
+        0.8333333134651184,
+        0.75,
+        0.6666666865348816,
+        0.5833333134651184,
+        0.5,
+        0.4166666567325592,
+        0.3333333432674408,
+        0.25,
+        0.1666666716337204,
+        0.0833333358168602
+      ],
+      "cfg_batches": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "stages_s": {
+        "text": 1.040395263671875,
+        "denoise": 2.0354990234375,
+        "vae": 0.1700450897216797
+      },
+      "rgb_sha256": "47a77e956bd34a78d25912a355b2d499330d6085e6c617bf97588dbbcf90efc2",
+      "shift": 1.0,
+      "peak_allocated": 5874722304,
+      "peak_reserved": 6054477824
+    },
+    {
+      "seed": 1235,
+      "processing_seconds": 0.8775427000000491,
+      "png_seconds": 0,
+      "infotext": "masterpiece, best quality, scenery, a small red cabin beside a lake, mountains, pine trees, blue sky, clouds, sunlight, reflection\nNegative prompt: low quality, blurry, worst quality\nSteps: 12, Sampler: Euler, Schedule type: Automatic, CFG scale: 4.0, Seed: 1235, Size: 512x512, Model: anima-base-v1.0, Module 1: qwen_3_06b_base, Module 2: qwen_image_vae, RNG: CPU, Shift: 1.0, Version: neo-2.34",
+      "timesteps": [
+        1.0,
+        0.9166666865348816,
+        0.8333333134651184,
+        0.75,
+        0.6666666865348816,
+        0.5833333134651184,
+        0.5,
+        0.4166666567325592,
+        0.3333333432674408,
+        0.25,
+        0.1666666716337204,
+        0.0833333358168602
+      ],
+      "cfg_batches": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "stages_s": {
+        "text": 2.0479999948292972e-06,
+        "denoise": 0.8411883544921875,
+        "vae": 0.024452064514160158
+      },
+      "rgb_sha256": "31893e77948053f570b015f06e4fd44471d033515872ba92eb3a74261fd95469",
+      "shift": 1.0,
+      "peak_allocated": 5874980864,
+      "peak_reserved": 6054477824
+    },
+    {
+      "seed": 1236,
+      "processing_seconds": 0.8882202000022517,
+      "png_seconds": 0,
+      "infotext": "masterpiece, best quality, scenery, a small red cabin beside a lake, mountains, pine trees, blue sky, clouds, sunlight, reflection\nNegative prompt: low quality, blurry, worst quality\nSteps: 12, Sampler: Euler, Schedule type: Automatic, CFG scale: 4.0, Seed: 1236, Size: 512x512, Model: anima-base-v1.0, Module 1: qwen_3_06b_base, Module 2: qwen_image_vae, RNG: CPU, Shift: 1.0, Version: neo-2.34",
+      "timesteps": [
+        1.0,
+        0.9166666865348816,
+        0.8333333134651184,
+        0.75,
+        0.6666666865348816,
+        0.5833333134651184,
+        0.5,
+        0.4166666567325592,
+        0.3333333432674408,
+        0.25,
+        0.1666666716337204,
+        0.0833333358168602
+      ],
+      "cfg_batches": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "stages_s": {
+        "text": 8.28159973025322e-05,
+        "denoise": 0.8504111328125,
+        "vae": 0.0256691837310791
+      },
+      "rgb_sha256": "8a9e2c8403afd4d60fb76c0fd1e2f29d65a64e9b567e249e394700cada35abd4",
+      "shift": 1.0,
+      "peak_allocated": 5875243520,
+      "peak_reserved": 6056574976
+    },
+    {
+      "seed": 1235,
+      "processing_seconds": 1.0889158999998472,
+      "png_seconds": 0,
+      "infotext": "masterpiece, best quality, scenery, a small red cabin beside a lake, mountains, pine trees, blue sky, clouds, sunlight, reflection\nNegative prompt: low quality, blurry, worst quality\nSteps: 12, Sampler: Euler, Schedule type: Automatic, CFG scale: 4.0, Seed: 1235, Size: 512x512, Model: anima-base-v1.0, Module 1: qwen_3_06b_base, Module 2: qwen_image_vae, RNG: CPU, Shift: 1.0, Version: neo-2.34",
+      "timesteps": [
+        1.0,
+        1.0,
+        0.9166666865348816,
+        0.9166666865348816,
+        0.8333333134651184,
+        0.8333333134651184,
+        0.75,
+        0.75,
+        0.6666666865348816,
+        0.6666666865348816,
+        0.5833333134651184,
+        0.5833333134651184,
+        0.5,
+        0.5,
+        0.4166666567325592,
+        0.4166666567325592,
+        0.3333333432674408,
+        0.3333333432674408,
+        0.25,
+        0.25,
+        0.1666666716337204,
+        0.1666666716337204,
+        0.0833333358168602,
+        0.0833333358168602
+      ],
+      "cfg_batches": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stages_s": {
+        "text": 1.9648000597953797e-05,
+        "denoise": 1.0540892333984375,
+        "vae": 0.025080863952636718
+      },
+      "rgb_sha256": "54ba08edc976fef83b6c333f7d1651c41a63053204eaf9bf847166e91824af6d",
+      "shift": 1.0,
+      "peak_allocated": 5875512320,
+      "peak_reserved": 6056574976
+    },
+    {
+      "seed": 1236,
+      "processing_seconds": 0.9765116999988095,
+      "png_seconds": 0,
+      "infotext": "masterpiece, best quality, scenery, a small red cabin beside a lake, mountains, pine trees, blue sky, clouds, sunlight, reflection\nNegative prompt: low quality, blurry, worst quality\nSteps: 12, Sampler: Euler, Schedule type: Automatic, CFG scale: 4.0, Seed: 1236, Size: 512x512, Model: anima-base-v1.0, Module 1: qwen_3_06b_base, Module 2: qwen_image_vae, RNG: CPU, Shift: 1.0, Version: neo-2.34",
+      "timesteps": [
+        1.0,
+        1.0,
+        0.9166666865348816,
+        0.9166666865348816,
+        0.8333333134651184,
+        0.8333333134651184,
+        0.75,
+        0.75,
+        0.6666666865348816,
+        0.6666666865348816,
+        0.5833333134651184,
+        0.5833333134651184,
+        0.5,
+        0.5,
+        0.4166666567325592,
+        0.4166666567325592,
+        0.3333333432674408,
+        0.3333333432674408,
+        0.25,
+        0.25,
+        0.1666666716337204,
+        0.1666666716337204,
+        0.0833333358168602,
+        0.0833333358168602
+      ],
+      "cfg_batches": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "stages_s": {
+        "text": 3.747199848294258e-05,
+        "denoise": 0.9417676391601563,
+        "vae": 0.023097696304321288
+      },
+      "rgb_sha256": "4a5aa5a1226f5617914265301bd0e6e62639b873ffd6cb60e3aa834de227f274",
+      "shift": 1.0,
+      "peak_allocated": 5875774976,
+      "peak_reserved": 6056574976
+    }
+  ],
+  "precision": {
+    "dit": {
+      "torch.float16": 1956405248
+    },
+    "text": {
+      "torch.bfloat16": 188481536,
+      "torch.float16": 542232064
+    },
+    "vae": {
+      "torch.float16": 126892531
+    }
+  },
+  "non_fp16": [
+    [
+      "text",
+      "qwen3_06b.model.embed_tokens.weight",
+      "torch.bfloat16",
+      [
+        151936,
+        1024
+      ]
+    ],
+    [
+      "text",
+      "qwen3_06b.llm_adapter.embed.weight",
+      "torch.bfloat16",
+      [
+        32128,
+        1024
+      ]
+    ]
+  ],
+  "first_series_seconds": 14.69812770000135,
+  "initial_peak_working_set": 11668545536,
+  "peak_working_set": 11668545536,
+  "process_seconds": 17.756444999999076
+}
