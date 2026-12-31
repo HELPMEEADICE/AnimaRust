@@ -1,0 +1,16 @@
+[package]
+name="anima-model"
+version="0.1.0-dev"
+edition="2024"
+
+[dependencies]
+anima-tensor={path="../anima-tensor"}
+anima-loader={path="../anima-loader"}
+anyhow="1"
+half="2"
+flate2="1"
+tokenizers={version="0.22",default-features=false,features=["fancy-regex"]}
+png="0.18"
+serde_json="1"
+bytemuck="1"
+
