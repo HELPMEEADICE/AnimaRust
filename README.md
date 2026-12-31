@@ -2,7 +2,7 @@
 
 Anima 系列的 Rust 原生文生图引擎。当前为 **0.1.0-dev**，提供命令行和可嵌入的 Rust 库。两种 GPU 后端共用词元化、条件编码、DiT、采样和解码代码。推理无需 Python、WebUI、模型转换或浏览器。
 
-标准版、2.9B、2.9B INT8 ConvRot 在 RTX 4080 SUPER 的 CUDA、Vulkan 上均已跑通。固定 Euler 样例包含各自开启与关闭 LoRA 的 12 组逐层对照。另有 FP8 E4M3FN、独立 GGUF、三合一 Turbo GGUF 加 LoRA 的双端逐层对照。完整范围见 [兼容矩阵](docs/compatibility.md)。另两组短步数采样器测试仍有偏差，见 [误差分析](docs/samplers.md)。
+标准版、2.9B、2.9B INT8 ConvRot 在 RTX 4080 SUPER 的 CUDA、Vulkan 上均已跑通。固定 Euler 样例包含各自开启与关闭 LoRA 的 12 组逐层对照。另有 FP8 E4M3FN、独立 GGUF、三合一 Turbo GGUF 加 LoRA 的双端逐层对照。完整范围见 [兼容矩阵](docs/compatibility.md)。新一轮[逐层复验](docs/regression.md)覆盖 22 组模型与适配器组合。两种 GPU 都已通过起初失败的 Euler A / Simple 与 DPM++ 2M / Normal 用例。Vulkan 使用 `--vulkan-precise` 复现相关测试，范围和残余偏差见[采样器复验](docs/solver-matrix.md)。
 
 ## 快速生成
 
@@ -24,7 +24,7 @@ $cli = './anima-cli.exe'
     --sampler euler --scheduler uniform --shift 1 --output lake.png
 ```
 
-换用 Vulkan 时设置 `--backend vulkan` 并按 `devices` 选择设备编号。使用三组件整合 GGUF 时可省略 `--text-encoder` 和 `--vae`。独立 GGUF 仍需要外置组件。详见 [权重说明](docs/weights.md)。不附模型权重，使用期间保持模型文件只读。
+换用 Vulkan 时设置 `--backend vulkan` 并按 `devices` 选择设备编号。默认优先吞吐量。若需对齐本机参考实现，再加 `--vulkan-precise`。该模式需要支持相应协作矩阵和子组操作的设备，能力不足时会报错。使用三组件整合 GGUF 时可省略 `--text-encoder` 和 `--vae`。独立 GGUF 仍需要外置组件。详见 [权重说明](docs/weights.md)。不附模型权重，使用期间保持模型文件只读。
 
 ### 命令与参数
 
@@ -50,7 +50,7 @@ $cli = './anima-cli.exe'
 
 ## 构建
 
-使用稳定 Rust 与系统 C++17 编译器。Vulkan 着色器由构建脚本在编译期生成，使用时只需要系统 Vulkan 1.1 以上驱动。CUDA 后端动态加载 NVIDIA 驱动、CUDA 12 的 cuBLAS、NVRTC 及其依赖。可使用现有 CUDA 12.6 安装。Vulkan-only 构建不需要 NVIDIA 组件。Windows GNU 已实测，Linux x86_64 和 ARM64 已交叉类型检查，其他环境详见兼容矩阵。
+使用稳定 Rust 与系统 C++17 编译器。Vulkan 着色器由构建脚本在编译期生成，使用时只需要系统 Vulkan 1.1 以上驱动。Windows 打包版已内嵌 CUDA PTX，运行时需要 NVIDIA 驱动、cuBLAS 12 及其依赖。普通 Cargo 构建默认还需 NVRTC 12。希望在构建时嵌入 PTX，可在安装有 CUDA 12.6 的构建机设置 `$env:ANIMA_EMBED_PTX = "1"`。Vulkan-only 构建不需要 NVIDIA 组件。Windows GNU 已实测，Linux x86_64 和 ARM64 已交叉类型检查，其他环境详见兼容矩阵。
 
 ```sh
 cargo build --locked --release -p anima-cli
@@ -100,5 +100,5 @@ fn main() -> anyhow::Result<()> {
 
 ## 文档
 
-[架构与安全约束](docs/architecture.md) · [逐层验证](docs/numerical-validation.md) · [采样器](docs/samplers.md) · [Vulkan](docs/vulkan.md) · [版本记录](CHANGELOG.md) · [路线](ROADMAP.md) · [第三方说明](THIRD_PARTY.md)
+[Forge 与原生计时](docs/benchmark.md) · [架构与安全约束](docs/architecture.md) · [逐层验证](docs/numerical-validation.md) · [采样器](docs/samplers.md) · [Vulkan](docs/vulkan.md) · [版本记录](CHANGELOG.md) · [路线](ROADMAP.md) · [第三方说明](THIRD_PARTY.md)
 

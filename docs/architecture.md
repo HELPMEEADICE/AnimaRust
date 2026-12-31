@@ -8,7 +8,7 @@ CLI 持有一个 `Engine<B: Backend>`。应用也可以直接使用 `anima-model
 | --- | --- |
 | anima-loader | 只读 mmap、规范名称、张量目录、按行抽取词嵌入、低秩映射、量化描述与解码 |
 | anima-tensor | 检查逻辑形状和元素数，设备命令与缓冲接口。矩阵按行连续存储 |
-| anima-cuda | cudarc 动态装载驱动、NVRTC、cuBLAS。独立流、固定页暂存、流序分配和释放 |
+| anima-cuda | cudarc 动态装载驱动、cuBLAS，支持构建期或运行期 NVRTC。独立流、固定页暂存、流序分配和释放 |
 | anima-vulkan | ash 设备、描述符、命令缓冲、存储池及离线编译的 SPIR-V |
 | anima-model | 词元、Qwen3、适配器、DiT、单帧 VAE、条件与权重缓存、矩阵形状及动态 LoRA |
 | anima-sampler | MT19937、Philox、flow 时间网格、确定性及随机积分 |
@@ -30,9 +30,9 @@ Forge 入口为 `backend/diffusion_engine/anima.py`。注册到 `huggingface_gue
 
 ## 计算与存储
 
-FP16 乘数，FP32 累加和残差，注意力 softmax、归一化和调制使用 FP32。BF16、FP32 文件进入 GEMM 时会转 FP16。CUDA 长序列采用 cuBLAS 分片 QK/AV，分数暂存上限 64 MiB。短序列、因果、GQA 使用逐 warp 在线 softmax，可通过 `ANIMA_ONLINE_ATTENTION=1` 强制在线路径。Vulkan 使用独立计算着色器，详见 [设备说明](vulkan.md)。INT8 / FP8 / GGML 量化存储与 LoRA 的适用策略见 [权重说明](weights.md)。
+FP16 乘数，FP32 累加和残差，注意力 softmax、归一化和调制使用 FP32。BF16、FP32 文件进入 GEMM 时会转 FP16。CUDA SM80 起的 64/128 维非因果注意力使用[三项补偿乘积](sdpa.md)和分块在线归一化。Turing 和 VAE 长序列使用 cuBLAS 分片 QK/AV，分数暂存上限 64 MiB。短序列、因果、GQA 使用逐 warp 在线 softmax，可通过 `ANIMA_ONLINE_ATTENTION=1` 强制在线路径。Vulkan 使用独立计算着色器，详见 [设备说明](vulkan.md)。INT8 / FP8 / GGML 量化存储与 LoRA 的适用策略见 [权重说明](weights.md)。
 
-主机负责文件解析、词元化、时间与旋转系数、布局变换、采样积分、CFG、PNG 和可选的一次性 LoRA 合并。正式网络的线性投影、注意力、激活、卷积和归一化由所选 GPU 计算。CPU Offload 仅将部分权重保存在主存。GPU 分配或执行失败会返回错误。尚未实现 CUDA Graph 录制，分支控制、动态分配和设备读回仍有开销。
+主机负责文件解析、词元化、时间与旋转系数、布局变换、采样积分、CFG、PNG 和可选的一次性 LoRA 合并。正式网络的线性投影、注意力、激活、卷积和归一化由所选 GPU 计算。CPU Offload 仅将部分权重保存在主存。GPU 分配或执行失败会返回错误。[CUDA Graph 实验](cuda.md)已验证静态投影重放。完整去噪尚涉及动态分配、分支和设备读回。
 
 ## 安全边界
 

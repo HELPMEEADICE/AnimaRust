@@ -2,7 +2,11 @@
 
 状态为开发版。结果限于下表的权重、设备、推理精度与采样设置。每一格的链接指向该组合的逐层原生数值报告。
 
-## RTX 4080 SUPER 双后端
+## 本轮结果
+
+[22 组模型回归](regression.md)涵盖以下模型、LoRA 和量化组合。两端的 1,322 个校验节点均达到既有误差要求。新增 [Qwen 文本 LoRA](text-lora.md)、[独立 GGUF 与 LoRA](gguf-lora.md)、[原生随机流采样](solver-matrix.md) 对照。短步数 DPM++ 2M 对舍入次序敏感，Vulkan 默认快速模式的 Euler 数值结果不能直接推广至其他求解器。
+
+## RTX 4080 SUPER 双后端初次复验
 
 标准版、2.9B 和 INT8 ConvRot 使用完全相同的 512×512、12 步 Euler / Uniform、shift 1、CFG 4、seed 1234。分别使用每个模型自己的 Python 参考。LoRA 是强度 0.6 的同一标准 28 层适配器，映射到 40 层由实际 Forge 映射表决定。固定输入、阈值及第一次验收见 [数值验证](numerical-validation.md)。下表为切换 CUDA 长序列算法、增加 K/V 缓存后的复验，包含 756 个通过的节点，数值为 RGB PSNR dB / SSIM。
 
@@ -40,7 +44,7 @@ Turbo 使用内置文本编码器及 VAE，512×512，8 步，CFG 1，seed 1234�
 | LoRA | up/down、A/B、负权重、大于 1、热切换、合并缓存 | LoKr、DoRA、LoCon 中间卷积权重会报错。含文本编码器的适配器已核对映射，完整图像差分未测 |
 | Vulkan 协作矩阵 | 实验构建通过标准版 512²，40.610 dB / .992067 | 其他权重仍使用或混用通用 GPU 路径，见 [Vulkan](vulkan.md) |
 | 3.8B | 只识别权重目录 | 52 层专用连接器未按 28/40 层执行 |
-| 非 Euler 采样 | DPM++ SDE/Karras 的一组全模型通过，Euler A 与 DPM++ 2M 的短步数例未通过 | [诊断与逐步隔离](samplers.md)，未放宽阈值 |
+| 非 Euler 采样 | DPM++ SDE/Karras 的一组全模型通过，Euler A 与 DPM++ 2M 原始短步数样例已在两端通过 | [扩展对照](solver-matrix.md)，Vulkan 需精确模式 |
 | 设备及平台 | Windows x86_64 RTX 4080 SUPER，Intel UHD 770 部分测试 | RTX 2080 Ti 22GB、AMD、Linux 实机及其他显存容量未验证。Linux x86_64 和 ARM64 均通过 cargo check |
 
 运行 `./tools/matrix.ps1` 可在已有六份参考 manifest 的本机重跑两后端并为失败组合返回非零状态。转储会占用数 GiB 存储，使用独立的输出目录。

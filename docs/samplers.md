@@ -1,5 +1,9 @@
 # 采样和 VAE 的独立验证
 
+后续修正已使 384×256、seed 1234 的 Euler A 和 DPM++ 2M 在两端通过。详见[第二轮自由采样](solver-matrix.md)和[固定速度回放](solver-replay.md)。以下保留修正前的全部误差记录。
+
+## 首轮结果
+
 在 RTX 4080 SUPER 上，标准模型的 DPM++ SDE / Karras 通过了现有阈值。Euler A / Simple 和 DPM++ 2M / Normal 没有通过。对每一组都用同一个 Rust 末步 latent 分别驱动 PyTorch 和 Rust 解码器，取得 57.09 dB 以上的 PSNR。完整图像的主要差异在 VAE 输入阶段已经存在。
 
 ## 完整模型
