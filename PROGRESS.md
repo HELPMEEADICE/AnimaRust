@@ -1,5 +1,11 @@
 # AnimaRust 开发接续记录
 
+## 采样器与 GPU 接续检查点
+
+- 提交 0fba718 和 4ced58f 完成 CUDA 补偿注意力、Vulkan 精确计算路径和两端 DPM++ 2M 标量修正。埋入 PTX 的 Windows 包由构建机 NVRTC 编译，运行时需要驱动与 cuBLAS。CLI 可显式选用 `--vulkan-precise`。
+- RTX 4080 SUPER 上两个初始失败案例都已按原始限制通过。CUDA 的 8 个扩展测试中所有 latent 逐步一致，见 docs/solver-matrix/cuda.csv。Vulkan 384×256 原样例通过，正在复验其余 6 组。工具为 tools/solver_matrix.py，历史参考 artifacts/solver-*/ref 与 artifacts/round2/more，未注入噪声。
+- 测量在 artifacts/round2/finalperf，CUDA 已完成三种采样器的独占计时。Forge 报告在 docs/benchmark/forge*.json。正在做量化和 LoRA 回归、Vulkan 性能与最终包复验。仍需保留硬件未测项。
+
 ## 第二轮检查点
 
 - 接续时 HEAD 为 3952a39。原始阈值不动。e1b8493 和 59f7db8 修正 CPU 噪声、网格和更新次序。固定真实速度场后 Euler A 每步一致，DPM++ 2M 的 CUDA 末步相对 RMSE 约 2.44e-7。见 docs/solver-replay.md。
