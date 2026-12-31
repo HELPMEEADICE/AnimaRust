@@ -20,6 +20,13 @@ pub enum Op {
         k: usize,
         group: usize,
     },
+    /// X, byte-packed E4M3FN or E5M2 weights, FP32 row scales.
+    Fp8 {
+        m: usize,
+        n: usize,
+        k: usize,
+        e5m2: bool,
+    },
     /// X + alpha * Y[i % width]
     Add { width: usize, alpha: f32 },
     /// X + Y * Z[2*width+i%width]
@@ -120,6 +127,13 @@ impl Op {
                 );
                 ([product(&[m, k])?, product(&[n, k])? / block * words, 0], 2)
             }
+            Fp8 { m, n, k, .. } => {
+                ensure!(
+                    len == product(&[m, n])? && k.is_multiple_of(2),
+                    "invalid FP8 dimensions"
+                );
+                ([product(&[m, k])?, product(&[n, k])? / 2, n], 3)
+            }
             Int8 { m, n, k, group } => {
                 ensure!(
                     len == product(&[m, n])?
@@ -215,7 +229,9 @@ impl Op {
         for (i, &(size, half)) in inputs.iter().enumerate() {
             ensure!(
                 size >= sizes[i]
-                    && half == (matches!(self, Gemm { .. } | Int8 { .. } | Ggml { .. }) && i == 1),
+                    && half
+                        == (matches!(self, Gemm { .. } | Int8 { .. } | Fp8 { .. } | Ggml { .. })
+                            && i == 1),
                 "operand {i} size/type mismatch for {self:?}, expected at least {} elements, got {size}",
                 sizes[i]
             );
@@ -228,6 +244,24 @@ mod tests {
     use super::*;
     #[test]
     fn rejects_bad_buffers() {
+        let fp8 = Op::Fp8 {
+            m: 3,
+            n: 4,
+            k: 2,
+            e5m2: false,
+        };
+        assert!(
+            fp8.validate(&[(6, false), (4, true), (4, false)], 12)
+                .is_ok()
+        );
+        assert!(
+            fp8.validate(&[(6, false), (4, true), (3, false)], 12)
+                .is_err()
+        );
+        assert!(
+            fp8.validate(&[(6, false), (4, false), (4, false)], 12)
+                .is_err()
+        );
         let op = Op::Gemm { m: 3, n: 4, k: 2 };
         assert!(op.validate(&[(6, false), (8, true)], 12).is_ok());
         assert!(op.validate(&[(5, false), (8, true)], 12).is_err());

@@ -291,6 +291,7 @@ impl Backend for Cuda {
             let scratch = match op {
                 Gemm { m, k, .. } => 2 * m * k,
                 Ggml { m, n, k, .. } if m > 1 => 2 * (m + n) * k,
+                Fp8 { m, n, k, .. } => 2 * (m + n) * k,
                 Int8 { m, n, k, group } => 2 * (m + n) * k + if group != 0 { 4 * m * k } else { 0 },
                 _ => 0,
             };
@@ -312,6 +313,22 @@ impl Backend for Cuda {
                         bail!("expected packed GGML weights")
                     };
                     self.ggml(x, w, &mut out, op)?;
+                }
+                Fp8 { m, n, k, e5m2 } => {
+                    let Data::Half(w) = &args[1].data else {
+                        bail!("expected packed FP8")
+                    };
+                    let mut tmp = s.alloc::<f16>(n * k)?;
+                    let fun = self.module.load_function("dequant_fp8")?;
+                    s.launch_builder(&fun)
+                        .arg(w)
+                        .arg(input(2)?)
+                        .arg(&mut tmp)
+                        .arg(&((n * k) as u32))
+                        .arg(&(k as u32))
+                        .arg(&(e5m2 as u32))
+                        .launch(LaunchConfig::for_num_elems((n * k) as u32))?;
+                    self.gemm(x, &tmp, &mut out, m as i32, n as i32, k as i32)?;
                 }
                 Int8 { m, n, k, group } => {
                     let Data::Half(w) = &args[1].data else {
@@ -441,6 +458,46 @@ impl Backend for Cuda {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn scaled_fp8() -> Result<()> {
+        let gpu = Cuda::new(0)?;
+        // Identity input isolates each finite FP8 value after rescaling and rounding.
+        let x = gpu.upload(&[1., 0., 0., 1.])?;
+        for e5m2 in [false, true] {
+            let (bits, bias, limit) = if e5m2 { (2, 15, 124) } else { (3, 7, 127) };
+            let w = gpu.weight(
+                &(0..limit)
+                    .map(|i| f16::from_le_bytes([i, i | 128]))
+                    .collect::<Vec<_>>(),
+            )?;
+            let scales = (0..limit)
+                .map(|i| 0.25 + i as f32 / 256.)
+                .collect::<Vec<_>>();
+            let s = gpu.upload(&scales)?;
+            let n = scales.len();
+            let result = gpu.run(
+                Op::Fp8 {
+                    m: 2,
+                    n,
+                    k: 2,
+                    e5m2,
+                },
+                &[&x, &w, &s],
+                n * 2,
+            )?;
+            let results = gpu.read(&result, n * 2)?;
+            for (i, scale) in scales.iter().enumerate() {
+                let e = (i >> bits) as i32;
+                let m = (i % (1 << bits)) as f32 / (1 << bits) as f32;
+                let v = (m + f32::from(e != 0)) * 2f32.powi(e.max(1) - bias);
+                let expected = f16::from_f32(v * scale).to_f32();
+                assert_eq!(results[i], expected, "e5m2={e5m2} code={i}");
+                assert_eq!(results[n + i], -expected);
+            }
+        }
+        Ok(())
+    }
     #[test]
     #[ignore = "requires CUDA"]
     fn reused_pinned_uploads() -> Result<()> {

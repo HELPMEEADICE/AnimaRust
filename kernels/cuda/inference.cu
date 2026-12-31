@@ -87,6 +87,21 @@ extern "C" __global__ void dequant_i8(const signed char* w,const float* scales,u
         asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out[i]) : "f"(v));
     }
 }
+// The byte representation stays resident. Only the currently active matrix
+// needs a temporary half buffer. This also works on pre-Ada devices.
+extern "C" __global__ void dequant_fp8(const unsigned char* w,const float* scales,
+        unsigned short* out,unsigned len,unsigned k,unsigned e5m2) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=len) return;
+    unsigned u=w[i], a=u&127;
+    // Moving E4M3's exponent and mantissa to half leaves a bias delta of 8.
+    // The same factor handles subnormals, and exponent 15 is finite except NaN.
+    unsigned short h=e5m2 ? u<<8 : ((u&128)<<8) | (a==127 ? 0x7e00 : a<<7);
+    float value;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(h));
+    value=(e5m2 ? value : value*256.0f)*scales[i/k];
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(out[i]) : "f"(value));
+}
 extern "C" __global__ void convrot(const float* x,float* out){
     __shared__ float a[256];
     int i=threadIdx.x,base=blockIdx.x*256;
