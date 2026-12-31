@@ -109,3 +109,27 @@ extern "C" __global__ void bf16_to_half(const unsigned short* x,unsigned short* 
         asm("cvt.rn.f16.f32 %0, %1;" : "=h"(y[i]) : "f"(value));
     }
 }
+extern "C" __global__ void row_softmax(float* score, int keys) {
+    __shared__ float reduction[8];
+    int t=threadIdx.x;
+    score+=blockIdx.x*keys;
+    float m=-3.402823e38f;
+    for(int i=t;i<keys;i+=256)m=fmaxf(m,score[i]);
+    for(int d=16;d;d/=2)m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
+    if((t%32)==0)reduction[t/32]=m;
+    __syncthreads();
+    m=reduction[t%8];
+    for(int d=4;d;d/=2)m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,d));
+    __syncthreads();
+    float total=0;
+    for(int i=t;i<keys;i+=256){
+        float val=__expf(score[i]-m);
+        score[i]=val;
+        total+=val;
+    }
+    total=warp_sum(total);
+    if(t%32==0)reduction[t/32]=total;
+    __syncthreads();
+    total=warp_sum(t%32<8?reduction[t%8]:0.f);
+    for(int i=t;i<keys;i+=256)score[i]/=total;
+}

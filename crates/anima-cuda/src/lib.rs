@@ -1,4 +1,5 @@
 //! CUDA Driver, NVRTC and cuBLAS. One ordered stream per engine.
+mod attention;
 mod ggml;
 use anima_tensor::{Backend, Op};
 use anyhow::{Result, bail, ensure};
@@ -63,6 +64,7 @@ pub struct Cuda {
     stream: Arc<CudaStream>,
     blas: CudaBlas,
     module: Arc<CudaModule>,
+    sliced: bool,
     staging: std::cell::RefCell<std::collections::HashMap<usize, PinnedHostSlice<u8>>>,
     counter: Counter,
 }
@@ -80,6 +82,7 @@ impl Cuda {
             stream,
             blas,
             module,
+            sliced: std::env::var_os("ANIMA_SLICED").is_some(),
             staging: Default::default(),
             counter: Rc::default(),
         })
@@ -318,6 +321,16 @@ impl Backend for Cuda {
                         matches!(dim, 64 | 128 | 384),
                         "unsupported attention head dimension {dim}"
                     );
+                    if !causal
+                        && heads == kv
+                        && q >= 512
+                        && k >= 256
+                        && heads * k < 16 * 1024 * 1024
+                        && self.sliced
+                    {
+                        self.sliced_attention(x, input(1)?, input(2)?, &mut out, op)?;
+                        return Ok(self.track(Data::Float(out)));
+                    }
                     let fun = self.module.load_function(&format!("attn{dim}"))?;
                     s.launch_builder(&fun)
                         .arg(x)
