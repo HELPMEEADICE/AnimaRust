@@ -548,6 +548,7 @@ fn full_compute() -> Result<()> {
             Ok(precise) => {
                 assert!(precise.compensated_attention(128));
                 attention_tail(&precise)?;
+                attention_padding(&precise)?;
                 for (q, k) in [(17, 65), (31, 128), (16, 129), (19, 384)] {
                     attention(&precise, 128, false, q, k, 4)?;
                 }
@@ -592,5 +593,49 @@ fn attention_tail(gpu: &Vulkan) -> Result<()> {
     let expected = (-304.0f32 / 128.0f32.sqrt()).exp();
     check(&actual[..1], &[expected], expected * 2e-5);
     check(&actual[1..], &[0.; 127], 0.);
+    Ok(())
+}
+
+// Add a key orthogonal to all queries to force the full path without
+// changing any score. Compare all outputs, including all-negative logits.
+fn attention_padding(gpu: &Vulkan) -> Result<()> {
+    let mut q = vec![0.; 3 * 128];
+    q[0] = -8.;
+    q[128] = 16.;
+    let q = gpu.upload(&q)?;
+    for active in [0, 31, 32, 33, 127, 128, 129] {
+        let mut k = vec![0.; 512 * 128];
+        let mut v = vec![0.; 512 * 128];
+        for i in 0..active {
+            k[i * 128] = 0.5 + (i % 3) as f32;
+            v[i * 128] = 1. + (i % 7) as f32;
+        }
+        if active == 33 {
+            k[32 * 128] = 0.;
+        }
+        let v = gpu.upload(&v)?;
+        let evaluate = |keys: &[f32]| -> Result<Vec<f32>> {
+            let out = gpu.run(
+                Op::Attention {
+                    q: 3,
+                    k: 512,
+                    heads: 1,
+                    kv: 1,
+                    dim: 128,
+                    causal: false,
+                },
+                &[&q, &gpu.upload(keys)?, &v],
+                3 * 128,
+            )?;
+            gpu.read(&out, 3 * 128)
+        };
+        let sparse = evaluate(&k)?;
+        k[511 * 128 + 1] = 1.;
+        let dense = evaluate(&k)?;
+        assert_eq!(sparse, dense, "active prefix {active}");
+        if active > 0 {
+            assert!(sparse[0] > 0. && sparse[128] > 0.);
+        }
+    }
     Ok(())
 }

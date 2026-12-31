@@ -3,25 +3,32 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#if HEAD_DIM == 128
+#if HEAD_DIM==128
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
 #pragma use_vulkan_memory_model
 // Compensated adapter/DiT attention. Each subgroup streams 16 queries
 // through D-key tiles. Every cooperative operation is subgroup-uniform.
 #define D HEAD_DIM
+// Reuse each split query or probability fragment across G output
+// fragments. The text adapter keeps its single-fragment schedule.
+#if D==128
+#define G 4
+#else
+#define G 1
+#endif
 layout(local_size_x=32) in;
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
-layout(binding=1,std430) readonly buffer Q { float query[]; };
-layout(binding=2,std430) readonly buffer K { float key[]; };
+layout(binding=1,std430) readonly buffer Q { vec4 query[]; };
+layout(binding=2,std430) readonly buffer K { vec4 key[]; };
 layout(binding=3,std430) readonly buffer V { float value[]; };
 layout(push_constant) uniform Params { uint rows, keys, heads; };
 #include "math.glsl"
 #define A coopmat<float16_t,gl_ScopeSubgroup,16,8,gl_MatrixUseA>
 #define B coopmat<float16_t,gl_ScopeSubgroup,8,8,gl_MatrixUseB>
 #define C coopmat<float,gl_ScopeSubgroup,16,8,gl_MatrixUseAccumulator>
-shared uvec2 ahi[32],alo[32],bhi[16],blo[16];
-shared uvec2 bhi2[16],blo2[16];
+shared uvec2 ahi[32],alo[32],bhi[16*G],blo[16*G];
+shared uvec2 bhi2[16*G],blo2[16*G];
 shared float tile[128], prob[16*D], outputTile[16*D], inv[16];
 #if D==128
 shared float rowScale[16];
@@ -35,6 +42,10 @@ void split4(vec4 x,float scale,out uvec2 hi,out uvec2 lo) {
     hi=pack(h*scale);
     lo=pack(l*(1024.0*scale));
 }
+float peak4(vec4 z) {
+    vec4 x=abs(z);
+    return max(max(x.x,x.y),max(x.z,x.w));
+}
 void main() {
     uint g=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
     uint seq=rows/heads, group=(g/heads)*16, head=(g%heads)*D;
@@ -42,37 +53,50 @@ void main() {
     uint lane=gl_SubgroupInvocationID, r=lane/2, s=lane%2*4;
     uint stride=heads*D, qr=min(group+r,seq-1)*stride+head;
     float peak=1.0;
-    for(uint i=lane;i<16*D;i+=32) peak=max(peak,abs(query[min(group+i/D,seq-1)*stride+head+i%D]));
-    for(uint i=lane;i<keys*D;i+=32) {
-        uint p=i/D*stride+head+i%D;
-        peak=max(peak,max(abs(key[p]),abs(value[p])));
+    uint extent=0;
+    for(uint i=lane;i<16*D/4;i+=32) {
+        uint p=min(group+i/(D/4),seq-1)*stride+head+(i*4)%D;
+        peak=max(peak,peak4(query[p/4]));
+    }
+    for(uint i=lane;i<keys*(D/4);i+=32) {
+        uint p=i/(D/4)*stride+head+(i*4)%D;
+        vec4 vv=vec4(value[p],value[p+1],value[p+2],value[p+3]);
+        float kv=max(peak4(key[p/4]),peak4(vv));
+        peak=max(peak,kv);
+        if(D==128 && keys==512 && kv!=0.0) extent=i/(D/4)+1;
     }
     peak=subgroupMax(peak);
+    uint width=D, limit=keys;
+    if(D==128 && keys==512) {
+        extent=subgroupMax(extent);
+        // Retain at least one zero key in the first 128-key tile. Its
+        // zero score affects the maximum when all other scores are negative.
+        if(extent<128) {
+            width=extent<=32 ? 32 : 128;
+            limit=width;
+        }
+    }
     // A power of two shifts the exponent without changing the mantissa.
     // The largest scaled operand lies in [16384,32768).
     float scale=exp2(14.0-floor(log2(peak)));
     float runningMax=-3.402823e38;
     precise float runningSum=0.0;
-    for(uint start=0;start<keys;start+=D) {
+    for(uint start=0;start<limit;start+=D) {
         for(uint phase=0;phase<2;++phase) {
             // Softmax values never exceed one. Use their full exponent
             // range independently from Q/K/V to keep tiny probabilities.
             float lhsScale=phase==0?scale:32768.0;
             float unscale=1.0/(lhsScale*scale);
-            for(uint j=0;j<D;j+=8) {
-                C part=C(0.0), acc=C(0.0);
-                if(start!=0 && phase==1) coopMatLoad(acc,outputTile,j,D,gl_CooperativeMatrixLayoutRowMajor);
-                for(uint kk=0;kk<D;kk+=8) {
-                    vec4 a,b=vec4(0.0);
-                    for(uint d=0;d<4;++d) {
-                        uint i=kk+s+d;
-                        a[d]=phase==0 ? query[qr+i] : prob[r*D+i];
-                        if(phase==0) {
-                            if(start+j+r<keys) b[d]=key[(start+j+r)*stride+head+i];
-                        } else if(start+i<keys && r<8) {
-                            b[d]=value[(start+i)*stride+head+j+r];
-                        }
-                    }
+            for(uint j=0;j<(phase==0?width:D);j+=8*G) {
+                C part[G], acc[G];
+                for(uint t=0;t<G;++t) {
+                    part[t]=C(0.0);acc[t]=C(0.0);
+                    if(start!=0 && phase==1) coopMatLoad(acc[t],outputTile,j+t*8,D,gl_CooperativeMatrixLayoutRowMajor);
+                }
+                for(uint kk=0;kk<(phase==0?D:width);kk+=8) {
+                    vec4 a;
+                    if(phase==0) a=query[(qr+kk+s)/4];
+                    else for(uint d=0;d<4;++d) a[d]=prob[r*D+kk+s+d];
                     float boost=1.0;
 #if D==128
                     // A row can contain probabilities much smaller than
@@ -87,72 +111,130 @@ void main() {
                     }
 #endif
                     split4(a,boost*lhsScale,ahi[lane],alo[lane]);
-                    if(lane<16) {
+                    for(uint t=lane/16;t<G;t+=2) {
+                        vec4 b=vec4(0.0);
+                        uint col=j+t*8+r%8;
+                        if(phase==0) {
+                            if(start+col<keys) b=key[((start+col)*stride+head+kk+s)/4];
+                        } else {
+                            for(uint d=0;d<4;++d) {
+                                uint i=start+kk+s+d;
+                                if(i<keys) b[d]=value[i*stride+head+col];
+                            }
+                        }
                         // NVIDIA TF32 reduces groups of four, while FP16
                         // reduces eight. Mask complementary K halves to
                         // reproduce both roundings without reordering inputs.
                         uvec2 high,low;
                         split4(b,scale,high,low);
-                        bhi[lane]=s==0?high:uvec2(0);
-                        blo[lane]=s==0?low:uvec2(0);
-                        bhi2[lane]=s==0?uvec2(0):high;
-                        blo2[lane]=s==0?uvec2(0):low;
+                        bhi[t*16+lane%16]=s==0?high:uvec2(0);
+                        blo[t*16+lane%16]=s==0?low:uvec2(0);
+                        bhi2[t*16+lane%16]=s==0?uvec2(0):high;
+                        blo2[t*16+lane%16]=s==0?uvec2(0):low;
                     }
                     barrier();
                     A ah,al;
                     B bh,bl,bh2,bl2;
                     coopMatLoad(ah,ahi,0,2,gl_CooperativeMatrixLayoutRowMajor);
                     coopMatLoad(al,alo,0,2,gl_CooperativeMatrixLayoutRowMajor);
-                    coopMatLoad(bh,bhi,0,2,gl_CooperativeMatrixLayoutColumnMajor);
-                    coopMatLoad(bl,blo,0,2,gl_CooperativeMatrixLayoutColumnMajor);
-                    coopMatLoad(bh2,bhi2,0,2,gl_CooperativeMatrixLayoutColumnMajor);
-                    coopMatLoad(bl2,blo2,0,2,gl_CooperativeMatrixLayoutColumnMajor);
 #if D==128
                     C factors;
                     if(phase==1) {
-                        // A zero column stride broadcasts the 16 row
+                        // Column stride zero broadcasts all 16 row
                         // multipliers without assuming a lane layout.
                         coopMatLoad(factors,rowScale,0,0,gl_CooperativeMatrixLayoutColumnMajor);
-                        for(uint i=0;i<part.length();++i) part[i]*=factors[i];
                     }
 #endif
-                    part=part*1024.0;
-                    // Accumulate low * high, high * low and high * high,
-                    // keeping the running sum in FP32 throughout.
-                    part=coopMatMulAdd(al,bh,part);
-                    part=coopMatMulAdd(al,bh2,part);
-                    part=coopMatMulAdd(ah,bl,part);
-                    part=coopMatMulAdd(ah,bl2,part);
-                    part=part*(1.0/1024.0);
-                    part=coopMatMulAdd(ah,bh,part);
-                    part=coopMatMulAdd(ah,bh2,part);
+                    for(uint t=0;t<G;++t) {
+                        coopMatLoad(bh,bhi,t*16,2,gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(bl,blo,t*16,2,gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(bh2,bhi2,t*16,2,gl_CooperativeMatrixLayoutColumnMajor);
+                        coopMatLoad(bl2,blo2,t*16,2,gl_CooperativeMatrixLayoutColumnMajor);
 #if D==128
-                    if(phase==1) {
-                        for(uint i=0;i<part.length();++i) part[i]/=factors[i];
-                    }
+                        if(phase==1) {
+                            for(uint i=0;i<part[t].length();++i) part[t][i]*=factors[i];
+                        }
 #endif
-                    if((kk&31)==0) {
-                        // Reduce the first eight terms, then groups of 32.
-                        acc=acc+part;
-                        part=C(0.0);
+                        part[t]=part[t]*1024.0;
+                        // Accumulate low * high, high * low and high * high,
+                        // keeping the running sum in FP32 throughout.
+                        part[t]=coopMatMulAdd(al,bh,part[t]);
+                        part[t]=coopMatMulAdd(al,bh2,part[t]);
+                        part[t]=coopMatMulAdd(ah,bl,part[t]);
+                        part[t]=coopMatMulAdd(ah,bl2,part[t]);
+                        part[t]=part[t]*(1.0/1024.0);
+                        part[t]=coopMatMulAdd(ah,bh,part[t]);
+                        part[t]=coopMatMulAdd(ah,bh2,part[t]);
+#if D==128
+                        if(phase==1) {
+                            for(uint i=0;i<part[t].length();++i) part[t][i]/=factors[i];
+                        }
+#endif
+                        if((kk&31)==0) {
+                            // Reduce the first eight terms, then groups of 32.
+                            acc[t]=acc[t]+part[t];
+                            part[t]=C(0.0);
+                        }
                     }
                     barrier();
                 }
-                acc=acc+part;
-                coopMatStore(acc,tile,0,8,gl_CooperativeMatrixLayoutRowMajor);
-                barrier();
-                for(uint d=0;d<4;++d) {
-                    uint c=j+s+d;
-                    float raw=tile[r*8+s+d];
-                    if(phase==0) {
-                        precise float score=(raw*unscale*inversesqrt(float(D)))*1.4426950408889634;
-                        prob[r*D+c]=start+c<keys?score:-3.402823e38;
-                    } else if(start+D<keys) {
-                        outputTile[r*D+c]=raw;
-                    } else if(group+r<seq) dst[qr+c]=(raw*unscale)*inv[r];
+                for(uint t=0;t<G;++t) {
+                    acc[t]=acc[t]+part[t];
+                    coopMatStore(acc[t],tile,0,8,gl_CooperativeMatrixLayoutRowMajor);
+                    barrier();
+                    for(uint d=0;d<4;++d) {
+                        uint c=j+8*t+s+d;
+                        float raw=tile[r*8+s+d];
+                        if(phase==0) {
+                            precise float score=(raw*unscale*inversesqrt(float(D)))*1.4426950408889634;
+                            prob[r*D+c]=start+c<keys?score:-3.402823e38;
+                        } else if(start+D<limit) {
+                            outputTile[r*D+c]=raw;
+                        } else if(group+r<seq) dst[qr+c]=(raw*unscale)*inv[r];
+                    }
+                    barrier();
                 }
-                barrier();
             }
+#if D==128
+            if(phase==0) {
+                // Two lanes own a query row. Within each 32-key group
+                // each lane maintains two interleaved reduction chains.
+                uint base=r*D;
+                float mx=limit<keys?0.0:runningMax;
+                for(uint c=lane%2;c<width;c+=2) mx=max(mx,prob[base+c]);
+                mx=max(mx,subgroupShuffleXor(mx,1));
+                // Finish both lanes' reads before scores become probabilities.
+                barrier();
+                if(start!=0) {
+                    float correction=exp2(runningMax-mx);
+                    runningSum*=correction;
+                    for(uint c=lane%2;c<D;c+=2) outputTile[base+c]*=correction;
+                }
+                runningMax=mx;
+                for(uint j=0;j<width;j+=32) {
+                    precise vec2 partial=vec2(0.0);
+                    for(uint i=0;i<16;++i) {
+                        uint c=(i/4)*8+s+i%4;
+                        float e=exp2(prob[base+j+c]-mx);
+                        prob[base+j+c]=e;
+                        partial[i/2%2]+=e;
+                    }
+                    precise float side=partial.x+partial.y;
+                    runningSum+=side+subgroupShuffleXor(side,1);
+                }
+                if(limit<keys) {
+                    // Omitted values add zero to the numerator. Repeat
+                    // the actual FP32 additions for each denominator group.
+                    float e=exp2(-mx);
+                    precise float padding=0.0;
+                    for(uint i=0;i<8;++i) padding+=e;
+                    padding+=padding;
+                    padding+=padding;
+                    for(uint i=limit;i<keys;i+=32) runningSum+=padding;
+                }
+                if(s==0) inv[r]=accurate_div(1.0,runningSum);
+            }
+#else
             if(phase==0 && lane<16) {
                 uint base=lane*D;
                 float mx=runningMax;
@@ -174,6 +256,7 @@ void main() {
                 }
                 inv[lane]=accurate_div(1.0,runningSum);
             }
+#endif
             barrier();
         }
     }
