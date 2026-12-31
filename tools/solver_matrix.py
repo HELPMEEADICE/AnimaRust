@@ -14,12 +14,24 @@ CASES = [(384, 256, 1234, 8), (384, 256, 1235, 8),
          (512, 512, 114514, 8), (512, 512, 1234, 20)]
 PAIRS = [("euler-a", "simple"), ("dpmpp-2m", "normal")]
 ROOT = Path(__file__).resolve().parent
+LONG_PROMPT = (
+    "masterpiece, best quality, scenery, a small (red cabin:1.2) beside a mountain lake, "
+    + " ".join(
+        f"{subject} in the {position}, bright autumn morning, blue sky, quiet water, "
+        "soft reflected light, detailed landscape, delicate ink outlines, natural colors,"
+        for position in ("foreground", "middle distance", "background")
+        for subject in ("tall pine trees", "yellow maple leaves", "weathered wooden fences",
+                        "smooth granite rocks", "small white wildflowers", "green hills",
+                        "a winding trail")
+    )
+    + " distant snow capped peaks, (orange clouds:1.1)"
+)
 
 
 def inputs(args):
-    for w, h, seed, steps in CASES:
+    for w, h, seed, steps in ([(512, 384, 9876, 12)] if args.long_prompt else CASES):
         for sampler, scheduler in PAIRS:
-            name = f"{w}-{h}-{seed}-{steps}"
+            name = ("long-" if args.long_prompt else "") + f"{w}-{h}-{seed}-{steps}"
             folder = args.references / name / sampler / "ref"
             if args.original and (w, h, seed, steps) == CASES[0]:
                 folder = args.original / f"solver-{sampler}" / "ref"
@@ -29,12 +41,19 @@ def inputs(args):
                                 "--forge", str(args.export), "--output", str(folder),
                                 "--width", str(w), "--height", str(h), "--seed", str(seed),
                                 "--steps", str(steps), "--shift", "3", "--sampler", sampler,
-                                "--scheduler", scheduler], check=True)
-            params = json.loads((folder / "manifest.json").read_text("utf-8"))["args"]
+                                "--scheduler", scheduler,
+                                *(["--prompt", LONG_PROMPT] if args.long_prompt else [])], check=True)
+            manifest = json.loads((folder / "manifest.json").read_text("utf-8"))
+            params = manifest["args"]
             expected = dict(width=w, height=h, seed=seed, steps=steps, sampler=sampler,
                             scheduler=scheduler, shift=3., cfg=4., noise=None, rng="cpu")
             if any(params.get(k) != v for k, v in expected.items()) or params.get("lora"):
                 raise ValueError(f"Unexpected reference settings at {folder}")
+            if args.long_prompt:
+                sizes = manifest["shapes"]
+                if (params["prompt"] != LONG_PROMPT or sizes["qwen_ids"][-1] <= 512
+                        or sizes["t5_ids"][-1] <= 512 or sizes["cond"][1] != sizes["t5_ids"][-1]):
+                    raise ValueError(f"Unexpected long prompt or truncated context at {folder}")
             yield name, params, folder
 
 
@@ -50,6 +69,8 @@ def run(args):
                     "--reference", str(ref)]
             if args.vulkan_precise and device == "vulkan":
                 opts.append("--vulkan-precise")
+            if args.vulkan_fast and device == "vulkan":
+                opts.append("--vulkan-fast")
             for key in ("model", "text_encoder", "vae", "prompt", "negative", "seed",
                         "steps", "cfg", "shift", "width", "height", "sampler", "scheduler"):
                 opts += ["--" + key.replace("_", "-"), str(params[key])]
@@ -96,6 +117,9 @@ if __name__ == "__main__":
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--devices", nargs="+", choices=["cuda", "vulkan"], default=["cuda", "vulkan"])
     p.add_argument("--exe", type=Path, required=True)
-    p.add_argument("--vulkan-precise", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--vulkan-precise", action="store_true")
+    mode.add_argument("--vulkan-fast", action="store_true")
+    p.add_argument("--long-prompt", action="store_true", help="Test both encoders beyond 512 tokens")
     p.add_argument("--exact-steps", action="store_true", help="Additionally require identical latents")
     sys.exit(run(p.parse_args()))
