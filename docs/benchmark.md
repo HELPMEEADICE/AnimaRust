@@ -51,3 +51,19 @@ $models = 'G:\sd-webui-forge-neo-aki-v1\sd-webui-forge-classic\models'
 Vulkan 独立构建按相同的 256²、4 步和 seed 序列连续生成了 100 张。每张结束时跟踪的分配均为 5330.19 MiB，峰值为 6367.77 MiB。输出第 10–19 张与第 90–99 张的进程工作集中位数为 5167.83 / 5166.84 MiB，私有字节中位数为 7851.54 / 7849.83 MiB，详见 [Vulkan 采样](benchmark/memory-vulkan.csv)。两次稳定性测试各自按解码像素去重均得到 100 张。复现可使用 `./tools/stress.ps1 -Models $models -Backend vulkan -Out artifacts/new-vk-stress`。
 
 可选的 Vulkan cooperative-matrix 构建最初在驱动异步编译中崩溃，修复后仅对完整的 64×64 块启用半精度协作矩阵。[修复后计时](benchmark/cooperative.csv)记录的两次热去噪为 6.704 与 8.866 秒。存在并行编译负载，故只作补充测试。通用 GPU 内核仍是默认路径。
+
+## 压缩存储实测
+
+加入 GPU FP8 路径后，重新用同一双后端版本在 RTX 4080 SUPER 上执行 512² 逐层验证。表内为引擎跟踪的分配峰值，单位 MiB。除 Turbo 外均为 12 步 Euler、CFG 4、seed 1234。含验证转储，和进程实际显存占用存在差别。
+
+| 底模 | CUDA | Vulkan |
+| --- | ---: | ---: |
+| 标准版 BF16 | 5412.6 | 6709.0 |
+| 标准版 E4M3FN | 3915.1 | 5211.6 |
+| 标准版 E4M3FN 加 0.6 LoRA | 4002.6 | 5299.2 |
+| 标准版 Q4_K_S | 2679.4 | 3975.8 |
+| 2.9B BF16 | 7106.6 | 8293.0 |
+| 2.9B ConvRot INT8 | 4497.6 | 5660.3 |
+| 三合一 Turbo GGUF 加 0.35 LoRA，8 步 CFG 1 | 2493.1 | 3790.6 |
+
+标准版 FP8 相对 BF16 在两端各少约 1497 MiB。FP8 常驻设备的矩阵保留原字节和行缩放。CUDA 按矩阵临时解码并执行 cuBLAS，Vulkan 在 GPU 分块计算内转换。两者使用 FP16 乘数、FP32 累加。该轮有并行测试，因此未将运行时间作为吞吐量样本。

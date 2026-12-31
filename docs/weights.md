@@ -22,9 +22,13 @@ Forge 当前配置使用独立的 2.9B INT8、Qwen3 和图像 VAE。检查过的
 
 * 主干优先验收 28、40 层。输入矩阵 `x_embedder.proj.1.weight` 是 `[2048,68]`，每头 Q/K RMSNorm 宽度 128，对应 16 头。交叉注意力的 K/V 接收 1024 通道，MLP 中间宽度 8192。`llm_adapter.embed.weight` 是 `[32128,1024]`，后接六层适配器。本机 Forge 的 `backend/loader.py::process_anima` 将该适配器移入文本编码器，Rust 从原始 DiT 目录读取它。
 * 主干支持无前缀、`net.`、`diffusion_model.`、`model.diffusion_model.` 及其嵌套的 `net.`。文本支持 `model.layers.*`、`layers.*`、`text_encoders.qwen3_06b.` 和 `text_encoders.llm.` 等前缀。VAE 接受无前缀、`first_stage_model.` 或 `vae.`。归一化后同名的权重会报错。
-* SafeTensors 通过只读 mmap 定位单个张量。支持 F32、F16、BF16、E4M3FN、E5M2。FP8 支持原值、标量或逐输出行的 `weight_scale`、`scale_weight`，按矩阵转换到 FP16。已测构造的 FP8 向量，尚未测整套原生 FP8 模型。FP8 不代表硬件 FP8 GEMM。
+* SafeTensors 通过只读 mmap 定位单个张量。支持 F32、F16、BF16、E4M3FN、E5M2。FP8 支持原值、标量或逐输出行的 `weight_scale`、`scale_weight`，以压缩格式驻留显存。CUDA 按需解码当前矩阵，Vulkan 在计算块内部解码。两者均用 FP16 乘数与 FP32 累加，未使用硬件 FP8 GEMM。
 * INT8 使用 `int8_tensorwise`，只接受带权重比例的矩阵。ConvRot 组长取自 `comfy_quant`。本机 256 通道组使用正规 H4 的四重 Kronecker 积除以 16，H4 仅副对角为负。GPU 在量化分支旋转激活，LoRA 使用原始输入。解码后第一块自注意力 Q 矩阵与同名 BF16 的余弦相似度为 0.99996605，这是量化损失检查。
 * 小端 [GGUF v2/v3](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) 支持 F32、F16、BF16 与 [GGML](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-quants.c) 的 Q8_0、Q4_K、Q5_K、Q6_K。读取时反转轴顺序，并按 [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF/blob/main/loader.py) 的 `comfy.gguf.orig_shape.*` 恢复原形状。拒绝越界、重叠、未对齐以及无法识别的块。CUDA 单行路直接执行量化矩阵向量积，多行路临时解码当前矩阵并用 cuBLAS，Vulkan 在计算块内解码。
+
+## 真实 FP8 样本
+
+[Bedovyy 标准版 FP8](https://huggingface.co/Bedovyy/Anima-FP8/blob/main/anima-base-v1.0-fp8.safetensors) 的 SHA256 为 `3d4a304753e671a77d56b95ebd56dde85d5b37452fa0d2b5a74e448efdeac72b`。2,609,414,678 字节。原文件含 435 个 BF16、250 个 E4M3FN、250 个标量 F32 `weight_scale` 以及 250 个 U8 `comfy_quant` 描述。加载器逐项核对类型和元数据，双端硬件测试还覆盖 E4M3FN 与 E5M2 每个有限码位。对照脚本独立用 PyTorch 将 FP8 展开成 FP32 并乘缩放后舍入到 FP16，真实整图结果见[兼容矩阵](compatibility.md)。E5M2 只有算子级结果。
 
 ## 真实 GGUF 样本
 
@@ -32,7 +36,7 @@ Forge 当前配置使用独立的 2.9B INT8、Qwen3 和图像 VAE。检查过的
 
 [n-Arno Anima-V1-Turbo-AIO-Q4_K](https://huggingface.co/n-Arno/Anima-P3-Turbo-AIO-Q4_K/blob/main/Anima-V1-Turbo-AIO-Q4_K.gguf) 的 SHA256 为 `8d94d08993514fae82d312b42c69ae3695f9b4ba72ad15374fb67580cebfba37`，文件大小 2,329,216,160 字节。实际含 431 个 BF16、280 个 Q4_K、168 个 Q6_K 和 310 个 Q8_0。sd.cpp 导出的 VAE 把五维卷积的输入和输出通道合并在一维中。加载器根据 VAE 特征矩阵和对应偏置的长度恢复了 61 个五维形状，无需改写数据。三组件的全部 1,189 个键和维度均与分离版一致。
 
-在 RTX 4080 SUPER 上通过 CUDA 对这份 AIO 进行了单文件冒烟测试。只指定 `--model`，使用 512×512、Euler、8 步、CFG 1、seed 1234，成功输出 PNG。该测试验证三组件加载和端到端执行。权重包含 Turbo 微调，尚无对应的独立逐层参考。AIO SafeTensors 目前只做了小型组合前缀测试，未验证真实整合文件。
+在 RTX 4080 SUPER 上通过 CUDA 对这份 AIO 进行了单文件冒烟测试。只指定 `--model`，使用 512×512、Euler、8 步、CFG 1、seed 1234，成功输出 PNG。该测试验证三组件加载和端到端执行。随后加入三合一 Turbo 与风格 LoRA 的同权重逐层对照，两个后端均通过。参考使用 Python 的 gguf.dequantize 独立解码模型，两轮测试采用的原始文件一致。AIO SafeTensors 目前只做了小型组合前缀测试，未验证真实整合文件。
 
 ## LoRA
 
@@ -40,7 +44,7 @@ Forge 当前配置使用独立的 2.9B INT8、Qwen3 和图像 VAE。检查过的
 
 `load_lora` 返回匹配层、未命中模块和形状错误。每一对满足 down 为 `[rank,in]`、up 为 `[out,rank]`，系数为 `strength * alpha / rank`，缺省 alpha 等于 rank。依照本机 Forge 的 `backend/nn/anima.py::BLOCK_MAPPINGS` 与 `extensions-builtin/sd_forge_lora/networks.py::process_anima`，按最高 DiT 块号推断训练深度，再将 28 层适配器映射到 40 层。只训练早期层的稀疏适配器可能存在歧义。不能把超出底模层数的适配器反向裁剪。
 
-两份真实样本按负强度 −1.25 加载，标准版分别命中 280 和 476 个目标模块。映射到 2.9B 或对应 INT8 后分别命中 400 和 596 个模块，后者包含 196 个 Qwen 目标。两份均无未匹配或维度错误。显式合并只对浮点底模使用，按行分块做 FP32 累加，最后一次舍入为 FP16。零强度直接跳过，不修改底模。实测一个样本在第一层 Q 投影上，相对于 FP64 未合并计算的相对 L2 为 0.00022885。INT8 和 GGML 使用运行时低秩分支，避免常驻整份解量化底模。
+两份真实样本按负强度 −1.25 加载，标准版分别命中 280 和 476 个目标模块。映射到 2.9B 或对应 INT8 后分别命中 400 和 596 个模块，后者包含 196 个 Qwen 目标。两份均无未匹配或维度错误。显式合并只对浮点底模使用，按行分块做 FP32 累加，最后一次舍入为 FP16。零强度直接跳过，不修改底模。实测一个样本在第一层 Q 投影上，相对于 FP64 未合并计算的相对 L2 为 0.00022885。INT8、FP8 和 GGML 使用运行时低秩分支，避免常驻整份解量化底模。
 
 ## 复现
 
@@ -49,7 +53,8 @@ Forge 当前配置使用独立的 2.9B INT8、Qwen3 和图像 VAE。检查过的
 ```powershell
 $env:ANIMA_MODELS = 'G:\sd-webui-forge-neo-aki-v1\sd-webui-forge-classic\models'
 $env:ANIMA_LORA = 'D:\adapters\my-anima-adapter.safetensors'
-$env:ANIMA_GGUF = 'artifacts/quant/anima-base-v1.0-Q4_K_S.gguf'
+$env:ANIMA_GGUF = (Resolve-Path 'artifacts/quant/anima-base-v1.0-Q4_K_S.gguf').Path
+$env:ANIMA_FP8 = (Resolve-Path 'artifacts/quant/anima-base-v1.0-fp8.safetensors').Path
 cargo test -p anima-loader -- --include-ignored --nocapture
 cargo test -p anima-model native_projection -- --ignored --nocapture
 cargo test --release -p anima-cuda packed_weights -- --ignored

@@ -91,3 +91,33 @@ GPU 为 RTX 4080 SUPER，驱动 621.14，参考使用 PyTorch 2.10.0+cu130。Qwe
 CUDA 标准版还做了 [384×256 的 Euler A / Simple 测试](validation/diagnostic-euler-a.csv)，8 步、shift 3、CFG 4、CPU 随机源、seed 1234。两端独立生成噪声，包括每一步的随机增量。参考与 CLI 都可通过附加 `--sampler euler-a --scheduler simple --steps 8 --width 384 --height 256 --shift 3` 并去掉 `--noise` 来复现，需替换原有的步数和尺寸选项。
 
 此组未通过上述 512×512 Euler 的阈值。初始噪声最大绝对误差 2.38e-7，首步正向速度相对 RMSE 0.000132，末步 latent 相对 RMSE 0.010135。VAE 相对 RMSE 0.092452 超过 0.08，RGB 为 31.478 dB 和 0.945681，分别低于 32 dB、0.95。后续已重放同一份 VAE 输入并补完 DPM++ 2M 和 SDE 的完整模型对照，见[采样与解码误差分析](samplers.md)。
+
+## 压缩权重和社区微调的重放方法
+
+以下命令复用上文的 `$py`、`$forge` 和仓库根目录。使用 `docs/weights.md` 指定版本，下载文件不参与分发。独立参考在读入 GGUF 后通过 Python gguf 0.19.0 解码，对整合式文件使用其内置 Qwen3、适配器和 VAE。FP8 E4M3FN 参考由 PyTorch 将字节按类型转换为 FP32 并乘各矩阵的 F32 缩放。输出按原有 ReferenceLinear 规则舍入，测量同权重执行误差。使用与 BF16 原模型的差异评估量化损失时需要另设实验。
+
+```powershell
+$m = Join-Path $forge 'models'
+$style = Join-Path $m 'Lora/Style/jinchi_style_anima_v1.safetensors'
+$q = 'artifacts/quant'
+$extra = @{
+    'fp8' = @('--model', "$q/anima-base-v1.0-fp8.safetensors")
+    'fp8_lora' = @('--model', "$q/anima-base-v1.0-fp8.safetensors", '--lora', "${style}:0.6")
+    'gguf' = @('--model', "$q/anima-base-v1.0-Q4_K_S.gguf")
+    'aio_lora' = @('--model', "$q/Anima-V1-Turbo-AIO-Q4_K.gguf", '--lora', "${style}:0.35",
+        '--cfg', '1', '--steps', '8', '--negative', 'low quality', '--prompt',
+        'masterpiece, best quality, scenery, red lighthouse on a rocky coast, ocean, clouds, sunset, waves, rocks, sea')
+    'silver' = @('--model', "$m/Stable-diffusion/silvermoonmixAnimaEvolved_v2329B_bf16.safetensors")
+}
+foreach ($id in $extra.Keys) {
+    $flags = $extra[$id]
+    & $py -B tools/reference.py --forge $forge @flags --output "artifacts/reference$id"
+    if ($LASTEXITCODE) { throw "Cannot generate reference $id" }
+}
+./tools/matrix.ps1 -Cases fp8,fp8_lora,gguf,aio_lora,silver -Out artifacts/new-matrix
+./tools/test-hardware.ps1 -Models $m -Gguf "$q/anima-base-v1.0-Q4_K_S.gguf" `
+    -Fp8 "$q/anima-base-v1.0-fp8.safetensors" -Lora $style `
+    -Lora2 "$m/Lora/Style/BlueArchiveStyleB1.safetensors"
+```
+
+执行验证时读取 manifest 指定的真实文件路径。若融合 checkpoint 内置文本和 VAE，两项路径与主文件相同，原生验证不会重新指定外部组件。脚本支持按 manifest 重放多份 LoRA，强度为零也保留。始终从可信的本地目录读取对照清单。

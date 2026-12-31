@@ -2,7 +2,7 @@
 
 Anima 系列的 Rust 原生文生图引擎。当前为 **0.1.0-dev**，提供命令行和可嵌入的 Rust 库。两种 GPU 后端共用词元化、条件编码、DiT、采样和解码代码。推理无需 Python、WebUI、模型转换或浏览器。
 
-标准版、2.9B、2.9B INT8 ConvRot 在 RTX 4080 SUPER 的 CUDA、Vulkan 上均已跑通。固定 Euler 样例包含各自开启与关闭 LoRA 的 12 组逐层对照。完整范围见 [兼容矩阵](docs/compatibility.md)。另两组短步数采样器测试仍有偏差，见 [误差分析](docs/samplers.md)。
+标准版、2.9B、2.9B INT8 ConvRot 在 RTX 4080 SUPER 的 CUDA、Vulkan 上均已跑通。固定 Euler 样例包含各自开启与关闭 LoRA 的 12 组逐层对照。另有 FP8 E4M3FN、独立 GGUF、三合一 Turbo GGUF 加 LoRA 的双端逐层对照。完整范围见 [兼容矩阵](docs/compatibility.md)。另两组短步数采样器测试仍有偏差，见 [误差分析](docs/samplers.md)。
 
 ## 快速生成
 
@@ -50,7 +50,7 @@ $cli = './anima-cli.exe'
 
 ## 构建
 
-使用稳定 Rust 与系统 C++17 编译器。Vulkan 着色器由构建脚本在编译期生成，使用时只需要系统 Vulkan 1.1 以上驱动。CUDA 后端动态加载 NVIDIA 驱动、CUDA 12 的 cuBLAS、NVRTC 及其依赖。可使用现有 CUDA 12.6 安装。Vulkan-only 构建不需要 NVIDIA 组件。Windows GNU 已实测，Linux x86_64 已交叉类型检查，其他环境详见兼容矩阵。
+使用稳定 Rust 与系统 C++17 编译器。Vulkan 着色器由构建脚本在编译期生成，使用时只需要系统 Vulkan 1.1 以上驱动。CUDA 后端动态加载 NVIDIA 驱动、CUDA 12 的 cuBLAS、NVRTC 及其依赖。可使用现有 CUDA 12.6 安装。Vulkan-only 构建不需要 NVIDIA 组件。Windows GNU 已实测，Linux x86_64 和 ARM64 已交叉类型检查，其他环境详见兼容矩阵。
 
 ```sh
 cargo build --locked --release -p anima-cli
@@ -62,6 +62,8 @@ cargo test --locked --workspace
 ```
 
 三条构建命令输出到同一个目录，按目标任选一条。设备测试需要在真实硬件上额外执行 `cargo test --release -p anima-cuda -- --ignored` 或 `cargo test --release -p anima-vulkan -- --ignored`。
+
+Windows x64 发行包可以从仓库根目录用 PowerShell 7 重建。运行 `./tools/package.ps1 -Flavor dual`，或者将参数设为 `cuda`、`vulkan`。程序、文档、许可证与可执行文件的 SHA256 清单位于 `artifacts/packages` 下的压缩包中。程序直接使用原始模型文件，发行包不含权重。复现实验所需的 tools 目录随源码提供。
 
 ## Rust 集成
 
