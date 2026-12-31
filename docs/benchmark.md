@@ -1,6 +1,38 @@
 # 性能与资源
 
-## 同卡基准
+## 完整应用同参数实测
+
+RTX 4080 SUPER，同一标准版 BF16 文件、Qwen3 0.6B 和 Qwen Image VAE。512×512、12 步、CFG 4、shift 1，单图、无 LoRA。红色木屋湖景提示与负面词保持一致。每种配置先生成种子 1234，再连续生成 1235、1236。表中为后两张的**单张时间均值**，括号内为去噪迭代次数每秒。热运行复用条件缓存，不计 PNG 写盘。每个程序单独使用显卡。固定次序且热样本只有两个，差距较小时需要增加样本复测。
+
+| 引擎 | Euler / Uniform | Euler A / Simple | DPM++ 2M / Normal |
+|---|---:|---:|---:|
+| Forge Neo，合并 CFG | 0.883 s (14.19) | 0.913 s (13.68) | 0.895 s (13.96) |
+| Forge Neo，串行 CFG | 1.033 s (12.03) | 1.107 s (11.20) | 1.081 s (11.57) |
+| ComfyUI | 未测 | 0.922 s (13.50) | 0.929 s (13.39) |
+| AnimaRust CUDA | 1.395 s (9.36) | 1.407 s (9.28) | 1.409 s (9.28) |
+| AnimaRust Vulkan 默认 | 3.159 s (4.01) | 3.135 s (4.05) | 3.187 s (3.99) |
+
+[逐张数据](benchmark/round2.csv)包含每个阶段、峰值显存和进程峰值工作集。CUDA 运行的是 0fba718 等价的嵌入 PTX 构建，Vulkan 为 4da8e1d 默认路径。Vulkan 精确路径的采样器误差须另见[轨迹测试](solver-matrix.md)。CUDA 关闭 KV 尾部优化时，三种采样器的平均热去噪分别为 1.506、1.424、1.430 秒，优化后为 1.282、1.293、1.294 秒。Vulkan 相同构建的新旧矩阵内核对照见 [Vulkan 实测](vulkan.md)。
+
+DPM++ 2M 的首次调用和热运行分项如下。原生首图计入创建引擎到首次 PNG 落盘，Python 端用初始化、加载、首次处理和 PNG 四段之和，不含解释器启动或隔离副本准备。设备内存的口径不同，原生按引擎缓冲区计数，PyTorch 按分配器已分配量计数。表中不包含驱动上下文本身。
+
+| 实现 | 首图 s | 热去噪 s | 热 VAE s | 设备分配峰值 MiB | 峰值工作集 MiB |
+|---|---:|---:|---:|---:|---:|
+| Forge 合并 CFG | 13.006 | 0.860 | 0.024 | 5603 | 11127 |
+| ComfyUI | 9.169 | 0.896 | 0.033 | 5733 | 8826 |
+| CUDA | 3.460 | 1.294 | 0.109 | 5413 | 5614 |
+| Vulkan 默认 | 7.817 | 3.004 | 0.181 | 6710 | 5164 |
+
+原生两端的投影使用 FP16 乘数、FP32 累加与激活。VAE 保持 FP32。Forge 的注意力、MLP 和解码器包含 FP16 运算，ComfyUI 的 Qwen 使用 BF16。ComfyUI 的 Euler A 使用自己的祖先噪声流。三方的参数、网格和输入模型一致，内部精度与随机流并不完全相同，因此表格仅衡量各应用实际等待时间。严格数值回归使用单独的同精度网络参考。完整应用的原始输入、时间步检查和配置见 [Forge Euler](forge-benchmark.md)、[Forge 两种采样器](forge-solvers.md)、[ComfyUI](comfy-benchmark.md)。
+
+```powershell
+foreach ($name in "euler","euler-a","dpmpp-2m") {
+    ./tools/benchmark.ps1 -Models $models -Exe $cli -Directory "artifacts/perf/$name" -Cases cuda,vulkan -Count 3 -Solver $name
+}
+python -B tools/benchmark_report.py --comfy docs/benchmark --native CUDA artifacts/perf cuda --native Vulkan artifacts/perf vulkan --output artifacts/perf/summary.csv
+```
+
+## 初次同卡基准
 
 Windows x86_64，RTX 4080 SUPER，驱动 621.14，设备报告 32760 MiB。Rust 1.97.0 GNU release，CUDA 12.6。标准版 BF16 权重、Qwen3 0.6B、Qwen Image VAE，512×512，Euler / Uniform，12 步、CFG 4、shift 1。参考脚本取本机 Forge 网络定义，使用 PyTorch 2.10.0+cu130 的 SDPA、FP16 GEMM 乘数和 FP32 累加。原生使用同类型乘数和累加。
 
