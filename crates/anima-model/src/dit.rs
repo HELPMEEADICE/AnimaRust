@@ -29,7 +29,7 @@ fn unpatchify(v: &[f32], h: usize, w: usize) -> Vec<f32> {
     z
 }
 
-fn spatial_rope(h: usize, w: usize) -> Vec<f32> {
+pub(crate) fn spatial_rope(h: usize, w: usize) -> Vec<f32> {
     let mut out = vec![0.; h * w * 128];
     // Forge rounds the exponent, power and reciprocal separately to half.
     let half = |x: f32| f16::from_f32(x).to_f32();
@@ -55,6 +55,11 @@ fn timestep(t: f32) -> Vec<f32> {
     }
     emb
 }
+pub(crate) struct Branch<'a, B: Backend> {
+    pub context: &'a Mat<B>,
+    pub kv: Option<crate::network::Kv<B>>,
+}
+
 impl<B: Backend> Network<B> {
     fn modulation(&self, t: &Mat<B>, global: &Mat<B>, prefix: &str) -> Result<Mat<B>> {
         let down = self.linear(t, &format!("{prefix}.1"))?;
@@ -73,17 +78,21 @@ impl<B: Backend> Network<B> {
         &self,
         latent: &[f32],
         t: f32,
-        ctx: &Mat<B>,
+        branches: &mut [Branch<'_, B>],
         (h, w): (usize, usize),
+        rope: &Mat<B>,
         trace: bool,
-        mut cache: Option<&mut crate::network::Kv<B>>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Vec<Vec<f32>>> {
         ensure!(latent.len() == h * w * 64, "invalid latent");
-        let mut x = self.linear(
+        ensure!(
+            (1..=2).contains(&branches.len()),
+            "invalid CFG branch count"
+        );
+        let input = self.linear(
             &self.tensor(&patchify(latent, h, w), 68)?,
             "x_embedder.proj.1",
         )?;
-        let rope = self.tensor(&spatial_rope(h, w), 128)?;
+        let mut states = vec![input];
         let time = self.tensor(&timestep(t), 2048)?;
         let down = self.linear(&time, "t_embedder.1.linear_1")?;
         let global = self.linear(&self.unary(Op::Silu, &down)?, "t_embedder.1.linear_2")?;
@@ -93,48 +102,60 @@ impl<B: Backend> Network<B> {
             for sub in ["self_attn", "cross_attn", "mlp"] {
                 let m =
                     self.modulation(&time, &global, &format!("{block}.adaln_modulation_{sub}"))?;
-                let y = self.op(
+                // Until the first cross-attention the two states are identical.
+                // They share immutable input and modulation on the same stream.
+                if i == 0 && sub == "cross_attn" && branches.len() == 2 {
+                    states.push(states[0].clone());
+                }
+                let p = format!("{block}.{sub}");
+                for (x, branch) in states.iter_mut().zip(branches.iter_mut()) {
+                    let y = self.op(
+                        Op::Ada { width: x.cols },
+                        &[&x.data, &m.data],
+                        x.rows,
+                        x.cols,
+                    )?;
+                    let out = match sub {
+                        "self_attn" => {
+                            self.attention(&y, &y, &p, Some((rope, rope)), trace && i == 0, None)?
+                        }
+                        "cross_attn" => {
+                            self.attention(&y, branch.context, &p, None, false, branch.kv.as_mut())?
+                        }
+                        _ => {
+                            let act =
+                                self.unary(Op::Gelu, &self.linear(&y, &format!("{p}.layer1"))?)?;
+                            self.linear(&act, &format!("{p}.layer2"))?
+                        }
+                    };
+                    ensure!(out.cols == x.cols, "invalid block output");
+                    *x = self.op(
+                        Op::Gate { width: x.cols },
+                        &[&x.data, &out.data, &m.data],
+                        x.rows,
+                        x.cols,
+                    )?;
+                }
+            }
+            if trace {
+                self.dump(&format!("block{i}"), &states[0])?;
+            }
+        }
+        let m = self.modulation(&time, &global, "final_layer.adaln_modulation")?;
+        states
+            .into_iter()
+            .map(|x| {
+                let x = self.op(
                     Op::Ada { width: x.cols },
                     &[&x.data, &m.data],
                     x.rows,
                     x.cols,
                 )?;
-                let p = format!("{block}.{sub}");
-                let out = match sub {
-                    "self_attn" => {
-                        self.attention(&y, &y, &p, Some((&rope, &rope)), trace && i == 0, None)?
-                    }
-                    "cross_attn" => {
-                        self.attention(&y, ctx, &p, None, false, cache.as_deref_mut())?
-                    }
-                    _ => {
-                        let act =
-                            self.unary(Op::Gelu, &self.linear(&y, &format!("{p}.layer1"))?)?;
-                        self.linear(&act, &format!("{p}.layer2"))?
-                    }
-                };
-                ensure!(out.cols == x.cols, "invalid block output");
-                x = self.op(
-                    Op::Gate { width: x.cols },
-                    &[&x.data, &out.data, &m.data],
-                    x.rows,
-                    x.cols,
-                )?;
-            }
-            if trace {
-                self.dump(&format!("block{i}"), &x)?;
-            }
-        }
-        let m = self.modulation(&time, &global, "final_layer.adaln_modulation")?;
-        x = self.op(
-            Op::Ada { width: x.cols },
-            &[&x.data, &m.data],
-            x.rows,
-            x.cols,
-        )?;
-        let y = self.linear(&x, "final_layer.linear")?;
-        ensure!(y.cols == 64, "unexpected patch output dimension");
-        Ok(unpatchify(&self.read(&y)?, h, w))
+                let y = self.linear(&x, "final_layer.linear")?;
+                ensure!(y.cols == 64, "unexpected patch output dimension");
+                Ok(unpatchify(&self.read(&y)?, h, w))
+            })
+            .collect()
     }
 }
 #[cfg(test)]

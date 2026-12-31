@@ -238,7 +238,11 @@ impl<B: Backend> Engine<B> {
         self.net.trace.0 = req.trace.clone();
         let start = Instant::now();
         let positive = self.condition(&req.prompt, "")?;
-        let negative = self.condition(&req.negative, "neg_")?;
+        let negative = if req.cfg != 1. || self.net.trace.0.is_some() {
+            Some(self.condition(&req.negative, "neg_")?)
+        } else {
+            None
+        };
         self.net.gpu.sync()?;
         let text = start.elapsed();
         if self.memory == Memory::Normal {
@@ -265,9 +269,15 @@ impl<B: Backend> Engine<B> {
         let mut first = true;
         // Keys and values are constant across all evaluations of the same
         // conditioning. Never share them between CFG branches or requests.
-        let cache = self.memory == Memory::High && positive.rows.max(negative.rows) <= 1024;
-        let mut pos_kv = cache.then(network::Kv::<B>::new);
-        let mut neg_kv = cache.then(network::Kv::<B>::new);
+        let mut branches = std::iter::once(&positive)
+            .chain(negative.as_ref())
+            .map(|context| dit::Branch::<B> {
+                context,
+                kv: (self.memory == Memory::High && context.rows <= 1024)
+                    .then(network::Kv::<B>::new),
+            })
+            .collect::<Vec<_>>();
+        let rope = net.tensor(&dit::spatial_rope(h / 16, w / 16), 128)?;
         let x = anima_sampler::sample(
             req.sampler,
             req.scheduler,
@@ -276,12 +286,14 @@ impl<B: Backend> Engine<B> {
             x,
             &mut rng,
             &mut |_, x, t| {
-                let p = net.predict(x, t, &positive, (h / 16, w / 16), first, pos_kv.as_mut())?;
-                if req.cfg == 1. && net.trace.0.is_none() {
+                let mut estimates = net
+                    .predict(x, t, &mut branches, (h / 16, w / 16), &rope, first)?
+                    .into_iter();
+                let p = estimates.next().context("missing positive prediction")?;
+                let Some(n) = estimates.next() else {
                     first = false;
                     return Ok(p);
-                }
-                let n = net.predict(x, t, &negative, (h / 16, w / 16), false, neg_kv.as_mut())?;
+                };
                 if first {
                     net.trace.save("pred", &p)?;
                     net.trace.save("neg_pred", &n)?;
@@ -302,7 +314,7 @@ impl<B: Backend> Engine<B> {
                 Ok(())
             },
         )?;
-        drop((pos_kv, neg_kv));
+        drop((branches, rope));
         let denoise = start.elapsed();
         if self.memory == Memory::Normal {
             net.clear_cache();
