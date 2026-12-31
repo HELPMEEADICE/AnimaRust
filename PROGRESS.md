@@ -1,6 +1,19 @@
 # AnimaRust 开发接续记录
 
-## 采样器与 GPU 接续检查点
+## 第二轮完成记录
+
+本记录提交前 HEAD 为 `cfb14e5`。完整 Git 历史和源码归档以最终 HEAD 为准，工作区为 K:/oss/AnimaRust。版本仍为 0.1.0-dev。下面的阶段记录保留了开发途中的失败证据，本节为当前状态。
+
+- `tools/fp16-flow.json` 和 CLI 校验器相对 `60e1b4a` 均未变化。已排除 CPU RNG、Normal 网格、分支调制、短 GQA、DiT 分组归约、注意力概率下溢和 DPM 标量算术引起的原始样例偏差。单纯提高主机数学函数精度无法对齐 CUDA 的逐操作舍入。
+- [轨迹复验](docs/solver-matrix.md)共 16 组、864 个节点。CUDA 与 Vulkan 精确模式的 176 份去噪 latent 和原始参考逐字节一致。VAE 与 RGB 仍有非零误差。Vulkan 在 `4ced58f` 的 512² DPM 20 步案例第 6 步开始偏离，第 19 步误差 0.05270。`a006021` 修复分组缩放，`840103e` 优化零尾部与分块，`5cf264e` 使 CLI 在设备支持时自动选择精确模式。最后一次运行 `artifacts/round2/auto-vulkan` 的整份 CSV 与 `docs/solver-matrix/vulkan.csv` 哈希相同。
+- CUDA 1024² Euler 28 步未注入噪声，44.550 dB / 0.997185。真实 PNG 为 `artifacts/round2/large/lake.png`。其余案例在 `artifacts/round2/solver-cuda` 和 `artifacts/round2/auto-vulkan`。原始参考在 `artifacts/solver-*/ref` 和 `artifacts/round2/more`，详细参数见各自 manifest。
+- [22 组回归](docs/regression.md)与 [GGUF LoRA](docs/gguf-lora.md)、[文本 LoRA](docs/text-lora.md) 已完成，模板和脚本见 tools。实机 RTX 4080 SUPER，Intel UHD 770 验证通用 Vulkan 算子和拒绝不支持的强制精确模式。
+- [计时、内存和对照说明](docs/benchmark.md)覆盖完整 Forge Neo、ComfyUI、CUDA、Vulkan 快速及精确模式。两端热运行尚慢于 Forge。开发机仅在项目内创建副本和输出，未修改原始安装。新版 256²、4 步连续生成各 100 张，每个设备分别有 100 份不同的解码像素，逐图结束时设备分配恒定。保留 `artifacts/round2/stress-*`。
+- 通过 cargo fmt、workspace clippy（含所有目标、特性和独立后端）、30 个常规测试、20 个设备或本地权重测试、5 个 Python 诊断单测。x86_64 与 aarch64 两个 Linux 目标通过 cargo check。硬件日志见 `artifacts/round2/qa`。
+- 三种 Windows ZIP 在 `artifacts/round2/packages`。构建码为 `5cf264e`，说明和性能表为 `e7ef8dc`，测试脚本为 `cfb14e5`。从 ZIP 解压并使用受限 PATH，四次 DPM++ 2M 验证均通过，单端与双端的同后端 PNG 哈希一致。双端 EXE SHA256 为 `3BC608BB2726F25223647EAF086643683EA83AF3F04C640FB7DA53ADC5D29D96`。运行时模块列表见 `artifacts/round2/smoke/*/modules.txt`。CUDA 加载驱动和 cuBLAS 12，Vulkan 未加载这些 DLL。未发现 NVRTC、Torch 或 Python 运行库。
+- 继续按 [ROADMAP](ROADMAP.md) 推进。优先在保证精度的前提下降低 DiT 与 FP32 VAE 延迟，完善其他 FP8 缩放、真实三合一 SafeTensors 与长提示验收。CUDA Graph 实验只验证固定缓冲区的投影。Turing 22GB、AMD、不同显存档位独显、Linux 实机和干净系统安装均未验证，不创建稳定标签。
+
+## 采样器与 GPU 接续检查点（历史）
 
 - 提交 0fba718 和 4ced58f 完成 CUDA 补偿注意力、Vulkan 精确计算路径和两端 DPM++ 2M 标量修正。埋入 PTX 的 Windows 包由构建机 NVRTC 编译，运行时需要驱动与 cuBLAS。CLI 可显式选用 `--vulkan-precise`。
 - RTX 4080 SUPER 上两个初始失败案例都已按原始限制通过。CUDA 的 8 个扩展测试中所有 latent 逐步一致，见 docs/solver-matrix/cuda.csv。Vulkan 384×256 原样例通过，正在复验其余 6 组。工具为 tools/solver_matrix.py，历史参考 artifacts/solver-*/ref 与 artifacts/round2/more，未注入噪声。
