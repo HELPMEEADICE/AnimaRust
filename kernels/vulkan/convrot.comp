@@ -1,0 +1,24 @@
+#version 450
+// Orthonormal (H4 x H4 x H4 x H4) / 16 on each 256 consecutive features.
+layout(local_size_x=64) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer X { float x[]; };
+layout(push_constant) uniform Params { uint groups; };
+shared float a[256];
+void main() {
+    uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    if(group>=groups) return;
+    uint base=group*256, i=gl_LocalInvocationID.x;
+    for(uint j=i;j<256;j+=64) a[j]=x[base+j];
+    for(uint s=1;s<256;s*=4) {
+        barrier();
+        uint j=i/s*(4*s)+i%s;
+        float p=a[j], q=a[j+s], r=a[j+2*s], t=a[j+3*s], v=p+q+r+t;
+        a[j]=v-2*t;
+        a[j+s]=v-2*r;
+        a[j+2*s]=v-2*q;
+        a[j+3*s]=v-2*p;
+    }
+    barrier();
+    for(uint j=i;j<256;j+=64) dst[base+j]=a[j]*0.0625;
+}

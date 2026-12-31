@@ -1,0 +1,39 @@
+#version 450
+layout(local_size_x=128) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer X { float x[]; };
+layout(binding=2,std430) readonly buffer W { float w[]; };
+layout(push_constant) uniform Params { uint rows, width, ada; float eps; };
+shared float sums[128];
+float reduce_sum(float value) {
+    uint i=gl_LocalInvocationID.x;
+    sums[i]=value;
+    barrier();
+    for (uint size=64;size>0;size/=2) {
+        if (i<size) sums[i]+=sums[i+size];
+        barrier();
+    }
+    float total=sums[0];
+    barrier();
+    return total;
+}
+void main() {
+    uint row=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    if (row>=rows) return;
+    uint lane=gl_LocalInvocationID.x, base=row*width;
+    float m=0.0;
+    if (ada!=0) {
+        for (uint i=lane;i<width;i+=128) m+=x[base+i];
+        m=reduce_sum(m)/width;
+    }
+    float v=0.0;
+    for (uint i=lane;i<width;i+=128) {
+        float a=x[base+i]-m;
+        v+=a*a;
+    }
+    float s=inversesqrt(reduce_sum(v)/width+eps);
+    for (uint i=lane;i<width;i+=128) {
+        float norm=(x[base+i]-m)*s;
+        dst[base+i]=(ada!=0)?norm*(1.0+w[i+width])+w[i]:norm*w[i];
+    }
+}

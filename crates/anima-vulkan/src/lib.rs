@@ -1,5 +1,6 @@
 //! Vulkan compute backend. All model operations execute as SPIR-V kernels.
 mod memory;
+mod ops;
 mod queue;
 use anyhow::{Context, Result, ensure};
 use gpu_allocator::MemoryLocation;

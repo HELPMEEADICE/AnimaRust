@@ -81,6 +81,7 @@ pub(crate) struct Device {
     pub vk: ash::Device,
     pub family: u32,
     pub limits: vk::PhysicalDeviceLimits,
+    pub subgroup32: bool,
     alloc: RefCell<Option<Allocator>>,
     pub current: Cell<u64>,
     pub peak: Cell<u64>,
@@ -104,12 +105,28 @@ impl Device {
             .queue_family_index(family)
             .queue_priorities(&[1.0])];
         let info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+        // SAFETY: query is a Vulkan 1.1 core command and gpu is live.
+        unsafe {
+            instance
+                .vk
+                .get_physical_device_properties2(gpu, &mut properties);
+        }
+        let subgroup32 = subgroup.subgroup_size == 32
+            && subgroup
+                .supported_stages
+                .contains(vk::ShaderStageFlags::COMPUTE)
+            && subgroup
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::ARITHMETIC);
         // SAFETY: gpu and family belong to this instance, queue index zero exists.
         let vk = unsafe { instance.vk.create_device(gpu, &info, None)? };
         let dev = Self {
             vk,
             family,
             limits: props.limits,
+            subgroup32,
             alloc: RefCell::new(None),
             current: Cell::new(0),
             peak: Cell::new(0),
