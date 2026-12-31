@@ -12,15 +12,18 @@ foreach ($backend in $Backends) {
         $params=(Get-Content "$ref/manifest.json" -Raw | ConvertFrom-Json).args
         $dst=Join-Path $Out "$backend$id"
         [void](New-Item -ItemType Directory -Force $dst)
-        $flags=@("validate","--model",$params.model,"--text-encoder",$params.text_encoder,
-             "--vae",$params.vae,"--backend",$backend,"--prompt",$params.prompt,
+        $flags=@("validate","--model",$params.model,"--backend",$backend,"--prompt",$params.prompt,
              "--negative",$params.negative,"--width",$params.width,"--height",$params.height,
              "--steps",$params.steps,"--cfg",$params.cfg,"--seed",$params.seed,"--shift",$params.shift,
              "--noise","$ref/noise.bin","--dump","$dst/trace","--output","$dst/result.png",
              "--reference",$ref)
-        if ($id.EndsWith("_lora")) {
-            $models=Split-Path (Split-Path $params.model)
-            $flags+=@("--lora","$models/Lora/Style/jinchi_style_anima_v1.safetensors:0.6")
+        if ($params.text_encoder -ne $params.model) { $flags+=@("--text-encoder",$params.text_encoder) }
+        if ($params.vae -ne $params.model) { $flags+=@("--vae",$params.vae) }
+        if ($params.sampler) { $flags+=@("--sampler",$params.sampler) }
+        if ($params.scheduler) { $flags+=@("--scheduler",$params.scheduler) }
+        if ($params.rng -eq "nv") { $flags+="--nv-rng" }
+        foreach ($spec in $params.lora) {
+            $flags+=@("--lora",$spec)
         }
         & $Exe @flags 1> "$dst/report.jsonl" 2> "$dst/progress.log"
         $status=$LASTEXITCODE

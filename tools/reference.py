@@ -233,11 +233,52 @@ def attach_lora(dit, forge, spec):
     return matches
 
 
+def gguf_layout(model):
+    """Identify integrated components independently from the Rust loader."""
+    from gguf import GGUFReader
+    names = [t.name for t in GGUFReader(model).tensors]
+    return (any(n.startswith("text_encoders.llm.") for n in names),
+            any(n.startswith("first_stage_model.") for n in names))
+
+
+def reference_weights(path, component):
+    """Read native samples with ggml's decoder. Only this oracle expands GGUF."""
+    if path.suffix.lower() != ".gguf":
+        return load_file(path)
+    import gguf
+    reader = gguf.GGUFReader(path)
+    prefixes = {"text": "text_encoders.llm.", "vae": "first_stage_model."}
+    result = {}
+    for t in reader.tensors:
+        kind = next((k for k, prefix in prefixes.items() if t.name.startswith(prefix)), "dit")
+        if kind != component:
+            continue
+        name = t.name.removeprefix(prefixes.get(kind, ""))
+        if name in result:
+            raise ValueError(f"Duplicate GGUF key {name}")
+        shape = reader.fields.get("comfy.gguf.orig_shape." + t.name)
+        dims = tuple(map(int, shape.contents() if shape else t.shape[::-1]))
+        value = gguf.dequantize(t.data, t.tensor_type)
+        result[name] = torch.from_numpy(value.reshape(dims).copy())
+    if component == "vae":
+        # GGUF stores at most four axes. The integrated file flattens the two
+        # channel axes of the 3D convolutions. The output bias fixes their split.
+        for name, value in result.items():
+            if not name.endswith(".weight") or value.ndim != 4:
+                continue
+            bias = result[name.removesuffix("weight") + "bias"]
+            if value.shape[0] != bias.numel():
+                result[name] = value.reshape(bias.numel(), -1, *value.shape[1:])
+    if not result:
+        raise ValueError(f"Missing {component} in {path}")
+    return result
+
+
 def load_vae(args, wan):
     decoder = nn.Module()
     decoder.conv2 = wan.CausalConv3d(16, 16, 1)
     decoder.decoder = wan.Decoder3d(dim=96, z_dim=16, temporal_upsample=[True, True, False])
-    return populate(decoder, {k: v for k, v in load_file(args.vae).items()
+    return populate(decoder, {k: v for k, v in reference_weights(args.vae, "vae").items()
                               if k.startswith(("decoder.", "conv2."))})
 
 
@@ -257,9 +298,9 @@ def load_models(args):
         pad_with_end=False, has_start_token=False, pad_to_max_length=False,
         max_length=99999999, min_length=1,
     )
-    enc = load_file(args.text_encoder)
+    enc = reference_weights(args.text_encoder, "text")
     base = {}
-    for key, value in load_file(args.model).items():
+    for key, value in reference_weights(args.model, "dit").items():
         key = key.removeprefix("net.").removeprefix("model.diffusion_model.")
         # 2.9B stores caches that Forge recomputes as non-persistent buffers.
         if key in {"pos_embedder.dim_spatial_range", "pos_embedder.dim_temporal_range", "pos_embedder.seq"}:
@@ -526,6 +567,12 @@ def options():
             parser.error("Select a separate --output for decoder-only diagnostics")
     weights = args.forge / "models"
     args.model = args.model or weights / "Stable-diffusion/anima-base-v1.0.safetensors"
+    if args.model.suffix.lower() == ".gguf":
+        text, vae = gguf_layout(args.model)
+        if text and not args.text_encoder:
+            args.text_encoder = args.model
+        if vae and not args.vae:
+            args.vae = args.model
     args.text_encoder = args.text_encoder or weights / "text_encoder/qwen_3_06b_base.safetensors"
     args.vae = args.vae or weights / "VAE/qwen_image_vae.safetensors"
     if min(args.width, args.height, args.steps, args.shift) <= 0 or args.width % 16 or args.height % 16:
