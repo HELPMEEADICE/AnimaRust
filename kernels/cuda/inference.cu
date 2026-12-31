@@ -1,0 +1,82 @@
+// NVRTC, no CUDA include path required. All activations are row major.
+extern "C" __global__ void pack(const float *x, unsigned short *y, unsigned len) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<len) asm("cvt.rn.f16.f32 %0, %1;" : "=h"(y[i]) : "f"(x[i]));
+}
+__device__ __forceinline__ float warp_sum(float a){
+    #pragma unroll
+    for(int d=16;d;d/=2) a+=__shfl_xor_sync(0xffffffff,a,d);
+    return a;
+}
+extern "C" __global__ void point(const float *x,const float *y,const float *z,float *out,
+    unsigned len,int op,int a,int b,int c,int d,int e,float f) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=len)return;
+    switch(op){
+    case 0:out[i]=x[i]+f*y[i%a];break;
+    case 1:out[i]=x[i]+y[i]*z[2*a+i%a];break;
+    case 2:out[i]=x[i]/(1.0f+expf(-x[i]));break;
+    case 3:out[i]=x[i]/(1.0f+expf(-x[i]))*y[i];break;
+    case 4:out[i]=0.5f*x[i]*(1.f+erff(x[i]*0.7071067811865475f));break;
+    case 5:{
+        int h=b/2, j=i%b, p=i/(a*b)*b+j%h;
+        out[i]=x[i]*y[p]+(j<h?-x[i+h]:x[i-h])*y[p+h];break;
+    }
+    case 6:{
+        int channel=i%c, t=i/c, pos=t/9+e, w=b*d;
+        int row=pos/w+t/3%3-1, col=pos%w+t%3-1;
+        out[i]=(row<0||row>=a*d||col<0||col>=w)?0.f:x[(row/d*b+col/d)*c+channel];break;
+    }
+    case 7:out[i]=x[i/c*a+b+i%c];break;
+    }
+}
+extern "C" __global__ void row_norm(const float *x,const float *w,float *out,
+        int rows,int width,float eps,int ada){
+    int row=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
+    if(row>=rows)return;
+    int lane=threadIdx.x%32;
+    x+=row*width; out+=row*width;
+    float m=0.f,v=0.f;
+    if(ada){
+        for(int i=lane;i<width;i+=32)m+=x[i];
+        m=warp_sum(m)/width;
+    }
+    for(int i=lane;i<width;i+=32){float u=x[i]-m;v+=u*u;}
+    float s=rsqrtf(warp_sum(v)/width+eps);
+    for(int i=lane;i<width;i+=32){
+        float u=(x[i]-m)*s;
+        out[i]=ada?u*(1.f+w[i+width])+w[i]:u*w[i];
+    }
+}
+// A warp holds a complete query and an online softmax accumulator. No S x S buffer.
+template<int N> __device__ void attend(const float *q,const float *k,const float *v,
+    float *out,int rows,int keys,int heads,int kv,int causal){
+    int row=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
+    if(row>=rows)return;
+    int lane=threadIdx.x%32;
+    const int D=32*N;
+    int base=row*D+lane,offset=(row%heads/(heads/kv))*D+lane;
+    float query[N],acc[N];
+    #pragma unroll
+    for(int j=0;j<N;j++){query[j]=q[base+j*32];acc[j]=0.f;}
+    int n=causal?row/heads+1:keys;
+    float m=-3.402823e38f,l=0;
+    for(int i=0;i<n;i++,offset+=kv*D){
+        float dot=0;
+        #pragma unroll
+        for(int j=0;j<N;j++)dot+=query[j]*k[offset+j*32];
+        dot=warp_sum(dot)*rsqrtf((float)D);
+        float mx=fmaxf(m,dot),a=__expf(m-mx),b=__expf(dot-mx);
+        l=l*a+b;
+        #pragma unroll
+        for(int j=0;j<N;j++)acc[j]=acc[j]*a+v[offset+j*32]*b;
+        m=mx;
+    }
+    #pragma unroll
+    for(int j=0;j<N;j++)out[base+j*32]=acc[j]/l;
+}
+#define ATTN(name,N) extern "C" __global__ void name(const float *q,const float *k,const float *v,float *out,int rows,int keys,int heads,int kv,int causal){attend<N>(q,k,v,out,rows,keys,heads,kv,causal);}
+ATTN(attn64,2)
+ATTN(attn128,4)
+ATTN(attn384,12)
+

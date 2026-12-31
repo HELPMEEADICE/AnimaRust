@@ -1,0 +1,339 @@
+//! CUDA Driver, NVRTC and cuBLAS. One ordered stream per engine.
+use anima_tensor::{Backend, Op};
+use anyhow::{Result, bail, ensure};
+use cudarc::{
+    cublas::{self, CudaBlas, sys::*},
+    driver::*,
+    nvrtc::compile_ptx,
+};
+use half::f16;
+use std::{cell::Cell, rc::Rc, sync::Arc};
+
+pub fn devices() -> Result<Vec<String>> {
+    (0..CudaContext::device_count()?)
+        .map(|i| {
+            let c = CudaContext::new(i as usize)?;
+            let (a, b) = c.compute_capability()?;
+            Ok(format!(
+                "{} sm_{a}{b} {} MiB",
+                c.name()?,
+                c.total_mem()? >> 20
+            ))
+        })
+        .collect()
+}
+
+enum Data {
+    Float(CudaSlice<f32>),
+    Half(CudaSlice<f16>),
+}
+impl Data {
+    fn spec(&self) -> (usize, bool) {
+        match self {
+            Self::Float(x) => (x.len(), false),
+            Self::Half(x) => (x.len(), true),
+        }
+    }
+    fn bytes(&self) -> u64 {
+        let (n, h) = self.spec();
+        n as u64 * if h { 2 } else { 4 }
+    }
+}
+type Counter = Rc<Cell<(u64, u64)>>;
+pub struct Allocation {
+    data: Data,
+    counter: Counter,
+}
+impl Allocation {
+    fn float(&self) -> Result<&CudaSlice<f32>> {
+        match &self.data {
+            Data::Float(x) => Ok(x),
+            _ => bail!("expected a float activation"),
+        }
+    }
+}
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        let (now, peak) = self.counter.get();
+        self.counter.set((now - self.data.bytes(), peak))
+    }
+}
+pub struct Cuda {
+    stream: Arc<CudaStream>,
+    blas: CudaBlas,
+    module: Arc<CudaModule>,
+    counter: Counter,
+}
+impl Cuda {
+    pub fn new(index: usize) -> Result<Self> {
+        let ctx = CudaContext::new(index)?;
+        let stream = ctx.new_stream()?;
+        let blas = CudaBlas::new(stream.clone())?;
+        let module = ctx.load_module(compile_ptx(include_str!(
+            "../../../kernels/cuda/inference.cu"
+        ))?)?;
+        Ok(Self {
+            stream,
+            blas,
+            module,
+            counter: Rc::default(),
+        })
+    }
+    fn track(&self, data: Data) -> Rc<Allocation> {
+        let (now, peak) = self.counter.get();
+        let next = now + data.bytes();
+        self.counter.set((next, peak.max(next)));
+        Rc::new(Allocation {
+            data,
+            counter: self.counter.clone(),
+        })
+    }
+    fn check(&self, a: &Allocation) -> Result<()> {
+        ensure!(
+            Rc::ptr_eq(&a.counter, &self.counter),
+            "buffer from a different CUDA engine"
+        );
+        Ok(())
+    }
+    fn gemm(
+        &self,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f16>,
+        y: &mut CudaSlice<f32>,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> Result<()> {
+        let s = &self.stream;
+        let len = (m * k) as u32;
+        // SAFETY: run validated dimensions and types. pack initializes all m*k
+        // elements before cuBLAS consumes them on this same stream. Column-major
+        // cuBLAS sees Y^T[n,m]=W[n,k] @ X^T[k,m]. Output is fresh, beta=0.
+        unsafe {
+            let mut temp = s.alloc::<f16>(len as usize)?;
+            let pack = self.module.load_function("pack")?;
+            s.launch_builder(&pack)
+                .arg(x)
+                .arg(&mut temp)
+                .arg(&len)
+                .launch(LaunchConfig::for_num_elems(len))?;
+            let (a, _a) = w.device_ptr(s);
+            let (b, _b) = temp.device_ptr(s);
+            let (c, _c) = y.device_ptr_mut(s);
+            let (alpha, beta) = (1f32, 0f32);
+            cublas::result::gemm_ex(
+                *self.blas.handle(),
+                cublasOperation_t::CUBLAS_OP_T,
+                cublasOperation_t::CUBLAS_OP_N,
+                n,
+                m,
+                k,
+                (&alpha as *const f32).cast(),
+                a as *const _,
+                cudaDataType_t::CUDA_R_16F,
+                k,
+                b as *const _,
+                cudaDataType_t::CUDA_R_16F,
+                k,
+                (&beta as *const f32).cast(),
+                c as *mut _,
+                cudaDataType_t::CUDA_R_32F,
+                n,
+                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )?;
+        }
+        Ok(())
+    }
+}
+impl Backend for Cuda {
+    type Buf = Rc<Allocation>;
+    fn upload(&self, data: &[f32]) -> Result<Self::Buf> {
+        Ok(self.track(Data::Float(self.stream.clone_htod(data)?)))
+    }
+    fn weight(&self, data: &[f16]) -> Result<Self::Buf> {
+        Ok(self.track(Data::Half(self.stream.clone_htod(data)?)))
+    }
+    fn read(&self, buf: &Self::Buf, len: usize) -> Result<Vec<f32>> {
+        self.check(buf)?;
+        let x = buf.float()?;
+        ensure!(len <= x.len(), "read past end");
+        Ok(self.stream.clone_dtoh(&x.slice(..len))?)
+    }
+    fn sync(&self) -> Result<()> {
+        Ok(self.stream.synchronize()?)
+    }
+    fn memory(&self) -> (u64, u64) {
+        self.counter.get()
+    }
+    fn concat(&self, chunks: &[(&Self::Buf, usize)]) -> Result<Self::Buf> {
+        let mut len = 0usize;
+        for &(buf, n) in chunks {
+            self.check(buf)?;
+            ensure!(
+                n > 0 && n <= buf.float()?.len() && n <= i32::MAX as usize - len,
+                "invalid chunk"
+            );
+            len += n;
+        }
+        ensure!(len > 0, "empty concatenation");
+        // SAFETY: chunks sum to len, initialized in order before returning.
+        let mut out = unsafe { self.stream.alloc::<f32>(len)? };
+        let mut start = 0;
+        for &(buf, n) in chunks {
+            self.stream.memcpy_dtod(
+                &buf.float()?.slice(..n),
+                &mut out.slice_mut(start..start + n),
+            )?;
+            start += n;
+        }
+        Ok(self.track(Data::Float(out)))
+    }
+    fn run(&self, op: Op, args: &[&Self::Buf], len: usize) -> Result<Self::Buf> {
+        use Op::*;
+        for b in args {
+            self.check(b)?;
+        }
+        op.validate(&args.iter().map(|b| b.data.spec()).collect::<Vec<_>>(), len)?;
+        let x = args[0].float()?;
+        let input = |i| -> Result<&CudaSlice<f32>> { args.get(i).unwrap_or(&args[0]).float() };
+        let s = &self.stream;
+        // SAFETY: validate checked input counts, bounds, dtypes, dimensions and
+        // signed index range. Every successful branch writes exactly len f32s.
+        // No buffer crosses streams and no output aliases any operand.
+        unsafe {
+            let mut out = s.alloc::<f32>(len)?;
+            let warp_cfg = |rows: usize| LaunchConfig {
+                grid_dim: (rows.div_ceil(4) as u32, 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            match op {
+                Gemm { m, n, k } => {
+                    let Data::Half(w) = &args[1].data else {
+                        bail!("expected half weights")
+                    };
+                    self.gemm(x, w, &mut out, m as i32, n as i32, k as i32)?;
+                }
+                Attention {
+                    q,
+                    k,
+                    heads,
+                    kv,
+                    dim,
+                    causal,
+                } => {
+                    ensure!(
+                        matches!(dim, 64 | 128 | 384),
+                        "unsupported attention head dimension {dim}"
+                    );
+                    let fun = self.module.load_function(&format!("attn{dim}"))?;
+                    s.launch_builder(&fun)
+                        .arg(x)
+                        .arg(input(1)?)
+                        .arg(input(2)?)
+                        .arg(&mut out)
+                        .arg(&((q * heads) as i32))
+                        .arg(&(k as i32))
+                        .arg(&(heads as i32))
+                        .arg(&(kv as i32))
+                        .arg(&(causal as i32))
+                        .launch(warp_cfg(q * heads))?;
+                }
+                Rms { width, .. } | Ada { width } => {
+                    let fun = self.module.load_function("row_norm")?;
+                    let (eps, ada) = match op {
+                        Rms { eps, .. } => (eps, 0i32),
+                        _ => (1e-6, 1),
+                    };
+                    s.launch_builder(&fun)
+                        .arg(x)
+                        .arg(input(1)?)
+                        .arg(&mut out)
+                        .arg(&((len / width) as i32))
+                        .arg(&(width as i32))
+                        .arg(&eps)
+                        .arg(&ada)
+                        .launch(warp_cfg(len / width))?;
+                }
+                _ => {
+                    let (id, a, b, c, d, e, f) = match op {
+                        Add { width, alpha } => (0i32, width, 0, 0, 0, 0, alpha),
+                        Gate { width } => (1, width, 0, 0, 0, 0, 0.),
+                        Silu => (2, 0, 0, 0, 0, 0, 0.),
+                        Swiglu => (3, 0, 0, 0, 0, 0, 0.),
+                        Gelu => (4, 0, 0, 0, 0, 0, 0.),
+                        Rope { heads, dim } => (5, heads, dim, 0, 0, 0, 0.),
+                        Im2Col {
+                            h,
+                            w,
+                            c,
+                            factor,
+                            offset,
+                        } => (6, h, w, c, factor, offset, 0.),
+                        Slice {
+                            stride,
+                            start,
+                            width,
+                        } => (7, stride, start, width, 0, 0, 0.),
+                        _ => unreachable!(),
+                    };
+                    let fun = self.module.load_function("point")?;
+                    s.launch_builder(&fun)
+                        .arg(x)
+                        .arg(input(1)?)
+                        .arg(input(2)?)
+                        .arg(&mut out)
+                        .arg(&(len as u32))
+                        .arg(&id)
+                        .arg(&(a as i32))
+                        .arg(&(b as i32))
+                        .arg(&(c as i32))
+                        .arg(&(d as i32))
+                        .arg(&(e as i32))
+                        .arg(&f)
+                        .launch(LaunchConfig::for_num_elems(len as u32))?;
+                }
+            }
+            Ok(self.track(Data::Float(out)))
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn gpu() -> Result<()> {
+        let gpu = Cuda::new(0)?;
+        let x = gpu.upload(&[2., 1., 3., 4.])?;
+        let w = gpu.weight(&[f16::ONE, f16::ZERO, f16::ONE, f16::ONE])?;
+        let y = gpu.run(Op::Gemm { m: 2, n: 2, k: 2 }, &[&x, &w], 4)?;
+        assert_eq!(gpu.read(&y, 4)?, [2., 3., 3., 7.]);
+        let z = gpu.run(
+            Op::Add {
+                width: 4,
+                alpha: -1.,
+            },
+            &[&y, &x],
+            4,
+        )?;
+        assert_eq!(gpu.read(&z, 4)?, [0., 2., 0., 3.]);
+        let z = gpu.upload(&[0.; 128])?;
+        let v = gpu.upload(&[vec![1.; 64], vec![3.; 64]].concat())?;
+        let a = gpu.run(
+            Op::Attention {
+                q: 2,
+                k: 2,
+                heads: 1,
+                kv: 1,
+                dim: 64,
+                causal: true,
+            },
+            &[&z, &z, &v],
+            128,
+        )?;
+        assert_eq!(gpu.read(&a, 128)?, [vec![1.; 64], vec![2.; 64]].concat());
+        Ok(())
+    }
+}
