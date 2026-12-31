@@ -138,6 +138,12 @@ fn denoise(x: &[f32], v: &mut [f32], sigma: f32) {
     }
 }
 
+// One scalar per step. Some expm1f implementations round to the wrong side
+// of a binary32 midpoint. Keep the time grid and all latent operations in f32.
+fn dpm_weight(h: f32) -> f32 {
+    (-f64::from(-h).exp_m1()) as f32
+}
+
 type Predict<'a> = dyn FnMut(usize, &[f32], f32) -> Result<Vec<f32>> + 'a;
 type After<'a> = dyn FnMut(usize, &[f32]) -> Result<()> + 'a;
 
@@ -205,7 +211,7 @@ pub fn sample(
                 let next = -t.ln();
                 let h = next - now;
                 let a = (-next).exp() / (-now).exp();
-                let b = -(-h).exp_m1();
+                let b = dpm_weight(h);
                 if let Some(old) = previous {
                     let r = (now + times[i - 1].ln()) / h;
                     let k = 1. / (2. * r);
@@ -251,6 +257,20 @@ pub fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dpm_weight_rounding() {
+        // Round 1-exp(-h) to f32 after a 70-digit Decimal evaluation.
+        // 0x3ef77f88 is step 6 of the eight-step Normal / shift 3 trace.
+        for (input, expected) in [
+            (0x33d6bf95, 0x33d6bf94),
+            (0x3dcccccd, 0x3dc2e49a),
+            (0x3ef77f88, 0x3ec441b2),
+            (0x40688ea8, 0x3f793caa),
+        ] {
+            assert_eq!(dpm_weight(f32::from_bits(input)).to_bits(), expected);
+        }
+    }
 
     #[test]
     fn normal_grid_uses_both_endpoints() -> Result<()> {

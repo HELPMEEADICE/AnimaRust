@@ -57,7 +57,7 @@ fn diagnostics(path: &Path, sampler: Sampler, grid: &[f32]) -> Result<()> {
             let next = -t.ln();
             let h = next - now;
             let a = (-next).exp() / (-now).exp();
-            let b = -(-h).exp_m1();
+            let b = (-f64::from(-h).exp_m1()) as f32;
             let k = if i > 0 {
                 1. / (2. * ((now + grid[i - 1].ln()) / h))
             } else {
