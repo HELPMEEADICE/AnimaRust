@@ -3,6 +3,9 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#if HEAD_DIM == 128
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #pragma use_vulkan_memory_model
 // Compensated adapter/DiT attention. Each subgroup streams 16 queries
 // through D-key tiles. Every cooperative operation is subgroup-uniform.
@@ -20,6 +23,9 @@ layout(push_constant) uniform Params { uint rows, keys, heads; };
 shared uvec2 ahi[32],alo[32],bhi[16],blo[16];
 shared uvec2 bhi2[16],blo2[16];
 shared float tile[128], prob[16*D], outputTile[16*D], inv[16];
+#if D==128
+shared float rowScale[16];
+#endif
 uvec2 pack(vec4 v) {return uvec2(packHalf2x16(v.xy),packHalf2x16(v.zw));}
 void split4(vec4 x,float scale,out uvec2 hi,out uvec2 lo) {
     // Truncate the high part and round the residual. Separately scale
@@ -67,7 +73,20 @@ void main() {
                             b[d]=value[(start+i)*stride+head+j+r];
                         }
                     }
-                    split4(a,lhsScale,ahi[lane],alo[lane]);
+                    float boost=1.0;
+#if D==128
+                    // A row can contain probabilities much smaller than
+                    // FP16 subnormals. Rescale each eight-term fragment
+                    // by a common power of two before splitting it.
+                    if(phase==1) {
+                        float mx=max(max(a.x,a.y),max(a.z,a.w));
+                        mx=max(mx,subgroupShuffleXor(mx,1));
+                        uint shift=min(56u,127u-(floatBitsToUint(mx)>>23));
+                        boost=uintBitsToFloat((127u+shift)<<23);
+                        if(s==0) rowScale[r]=boost;
+                    }
+#endif
+                    split4(a,boost*lhsScale,ahi[lane],alo[lane]);
                     if(lane<16) {
                         // NVIDIA TF32 reduces groups of four, while FP16
                         // reduces eight. Mask complementary K halves to
@@ -88,6 +107,15 @@ void main() {
                     coopMatLoad(bl,blo,0,2,gl_CooperativeMatrixLayoutColumnMajor);
                     coopMatLoad(bh2,bhi2,0,2,gl_CooperativeMatrixLayoutColumnMajor);
                     coopMatLoad(bl2,blo2,0,2,gl_CooperativeMatrixLayoutColumnMajor);
+#if D==128
+                    C factors;
+                    if(phase==1) {
+                        // A zero column stride broadcasts the 16 row
+                        // multipliers without assuming a lane layout.
+                        coopMatLoad(factors,rowScale,0,0,gl_CooperativeMatrixLayoutColumnMajor);
+                        for(uint i=0;i<part.length();++i) part[i]*=factors[i];
+                    }
+#endif
                     part=part*1024.0;
                     // Accumulate low * high, high * low and high * high,
                     // keeping the running sum in FP32 throughout.
@@ -98,6 +126,11 @@ void main() {
                     part=part*(1.0/1024.0);
                     part=coopMatMulAdd(ah,bh,part);
                     part=coopMatMulAdd(ah,bh2,part);
+#if D==128
+                    if(phase==1) {
+                        for(uint i=0;i<part.length();++i) part[i]/=factors[i];
+                    }
+#endif
                     if((kk&31)==0) {
                         // Reduce the first eight terms, then groups of 32.
                         acc=acc+part;

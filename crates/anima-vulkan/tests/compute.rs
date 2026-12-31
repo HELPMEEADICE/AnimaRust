@@ -547,6 +547,7 @@ fn full_compute() -> Result<()> {
         match Vulkan::with_precision(index, true) {
             Ok(precise) => {
                 assert!(precise.compensated_attention(128));
+                attention_tail(&precise)?;
                 for (q, k) in [(17, 65), (31, 128), (16, 129), (19, 384)] {
                     attention(&precise, 128, false, q, k, 4)?;
                 }
@@ -561,5 +562,35 @@ fn full_compute() -> Result<()> {
         gpu.trim()?;
         assert_eq!(gpu.memory(), (0, peak));
     }
+    Ok(())
+}
+// One strong key and a group of extremely small probabilities. Scaling
+// all probabilities together turns the second group's FP16 inputs into
+// zeros, even though their contribution remains representable in FP32.
+fn attention_tail(gpu: &Vulkan) -> Result<()> {
+    let mut q = vec![0.; 128];
+    let mut k = vec![0.; 16 * 128];
+    let mut v = vec![0.; 16 * 128];
+    q[0] = 8.;
+    for j in 1..16 {
+        k[j * 128] = -38.;
+    }
+    v[8 * 128] = 1.;
+    let out = gpu.run(
+        Op::Attention {
+            q: 1,
+            k: 16,
+            heads: 1,
+            kv: 1,
+            dim: 128,
+            causal: false,
+        },
+        &[&gpu.upload(&q)?, &gpu.upload(&k)?, &gpu.upload(&v)?],
+        128,
+    )?;
+    let actual = gpu.read(&out, 128)?;
+    let expected = (-304.0f32 / 128.0f32.sqrt()).exp();
+    check(&actual[..1], &[expected], expected * 2e-5);
+    check(&actual[1..], &[0.; 127], 0.);
     Ok(())
 }
