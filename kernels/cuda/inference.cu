@@ -14,7 +14,7 @@ extern "C" __global__ void point(const float *x,const float *y,const float *z,fl
     if(i>=len)return;
     switch(op){
     case 0:out[i]=x[i]+f*y[i%a];break;
-    case 1:out[i]=x[i]+y[i]*z[2*a+i%a];break;
+    case 1:out[i]=x[i]+__fmul_rn(y[i],z[2*a+i%a]);break;
     case 2:out[i]=x[i]/(1.0f+expf(-x[i]));break;
     case 3:out[i]=x[i]/(1.0f+expf(-x[i]))*y[i];break;
     case 4:out[i]=0.5f*x[i]*(1.f+erff(x[i]*0.7071067811865475f));break;

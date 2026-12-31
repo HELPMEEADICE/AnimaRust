@@ -56,3 +56,43 @@ extern "C" __global__ void text_angles(float *dst, unsigned count, int dim, floa
     dst[pos*dim+j]=cosf(a);
     dst[pos*dim+j+h]=sinf(a);
 }
+
+extern "C" __global__ void image_angles(const float* angles,float* table,int n){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    int index=(i/64)*128+i%64;
+    table[index]=cosf(angles[i]);
+    table[index+64]=sinf(angles[i]);
+}
+
+extern "C" __global__ void timestep(float t,float* table){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    float phase=t*expf((-9.210340371976184f*i)/1024.f);
+    table[i]=cosf(phase);
+    table[i+1024]=sinf(phase);
+}
+
+// Reproduce the four 32-element reductions in the split-half RMS/RoPE
+// path using one warp. Each octet works on a separate 32-element group.
+extern "C" __global__ void image_rotate(const float* input,const float* scale,
+        const float* table,float* out,int rows,int heads){
+    int row=4*blockIdx.x+threadIdx.x/32;
+    if(row>=rows)return;
+    int lane=threadIdx.x%32;
+    input+=128*row; out+=128*row; table+=128*(row/heads);
+    int j=(lane/8)*32+lane%8;
+    float sum=fmaf(input[j],input[j],input[j+16]*input[j+16])+
+              fmaf(input[j+8],input[j+8],input[j+24]*input[j+24]);
+    #pragma unroll
+    for(int d=4;d;d/=2)sum+=__shfl_xor_sync(0xffffffff,sum,d);
+    sum+=__shfl_xor_sync(0xffffffff,sum,16);
+    sum+=__shfl_xor_sync(0xffffffff,sum,8);
+    float inv=rsqrtf(sum*(1.f/128.f)+1.e-6f);
+    #pragma unroll
+    for(int i=lane;i<64;i+=32){
+        float a=(input[i]*inv)*scale[i], b=(input[i+64]*inv)*scale[i+64];
+        float c=table[i],s=table[i+64];
+        out[i]=fmaf(a,c,-b*s);
+        out[i+64]=fmaf(a,s,b*c);
+    }
+}

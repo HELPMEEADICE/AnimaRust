@@ -277,7 +277,12 @@ impl<B: Backend> Engine<B> {
                     .then(network::Kv::<B>::new),
             })
             .collect::<Vec<_>>();
-        let rope = net.tensor(&dit::spatial_rope(h / 16, w / 16), 128)?;
+        let phases = dit::spatial_phases(h / 16, w / 16);
+        let rope = network::Matrix {
+            data: net.gpu.spatial_angles(&phases)?,
+            rows: phases.len() / 64,
+            cols: 128,
+        };
         let x = anima_sampler::sample(
             req.sampler,
             req.scheduler,

@@ -265,6 +265,45 @@ impl Backend for Cuda {
             Ok(self.track(Data::Float(dst)))
         }
     }
+    fn time_features(&self, t: f32) -> Result<Self::Buf> {
+        ensure!(t.is_finite(), "invalid time");
+        let f = self.module.load_function("timestep")?;
+        // SAFETY: four blocks of 256 lanes generate two disjoint 1024-vectors.
+        unsafe {
+            let mut out = self.stream_alloc::<f32>(2048)?;
+            self.stream
+                .launch_builder(&f)
+                .arg(&t)
+                .arg(&mut out)
+                .launch(LaunchConfig {
+                    grid_dim: (4, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            Ok(self.track(Data::Float(out)))
+        }
+    }
+    fn spatial_angles(&self, phases: &[f32]) -> Result<Self::Buf> {
+        let n = phases.len();
+        ensure!(
+            n > 0 && n.is_multiple_of(64) && n <= i32::MAX as usize / 2,
+            "invalid phase table"
+        );
+        let f = self.module.load_function("image_angles")?;
+        let input = self.stream.clone_htod(phases)?;
+        // SAFETY: n is a whole number of 64-wide rows. Each lane
+        // stores one sine and cosine in different halves of the row.
+        unsafe {
+            let mut out = self.stream_alloc::<f32>(2 * n)?;
+            self.stream
+                .launch_builder(&f)
+                .arg(&input)
+                .arg(&mut out)
+                .arg(&(n as i32))
+                .launch(LaunchConfig::for_num_elems(n as u32))?;
+            Ok(self.track(Data::Float(out)))
+        }
+    }
     fn upload_bf16(&self, bytes: &[u8]) -> Result<Option<Self::Buf>> {
         ensure!(
             !bytes.is_empty() && bytes.len().is_multiple_of(2) && bytes.len() <= u32::MAX as usize,
@@ -520,6 +559,17 @@ impl Backend for Cuda {
                         .arg(&(causal as i32))
                         .launch(warp_cfg(q * heads))?;
                 }
+                RmsRope { heads, dim } => {
+                    let f = self.module.load_function("image_rotate")?;
+                    s.launch_builder(&f)
+                        .arg(x)
+                        .arg(input(1)?)
+                        .arg(input(2)?)
+                        .arg(&mut out)
+                        .arg(&((len / dim) as i32))
+                        .arg(&(heads as i32))
+                        .launch(warp_cfg(len / dim))?;
+                }
                 Rms { width, .. } | Ada { width } => {
                     let fast = match op {
                         Rms { .. } => matches!(width, 64 | 128 | 1024 | 2048 | 4096),
@@ -676,6 +726,15 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn gpu() -> Result<()> {
         let gpu = Cuda::new(0)?;
+        let x = gpu.upload(&[1.; 512])?;
+        let weights = gpu.upload(&[2.; 128])?;
+        let trig = gpu.spatial_angles(&[0.; 128])?;
+        let y = gpu.run(
+            Op::RmsRope { heads: 2, dim: 128 },
+            &[&x, &weights, &trig],
+            512,
+        )?;
+        assert!(gpu.read(&y, 512)?.iter().all(|v| (v - 2.).abs() < 2e-6));
         let x = gpu.upload(&[2., 1., 3., 4.])?;
         let w = gpu.weight(&[f16::ONE, f16::ZERO, f16::ONE, f16::ONE])?;
         let y = gpu.run(Op::Gemm { m: 2, n: 2, k: 2 }, &[&x, &w], 4)?;

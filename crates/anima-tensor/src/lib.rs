@@ -43,6 +43,9 @@ pub enum Op {
     Ada { width: usize },
     /// X[seq,heads,dim] rotate_half (split halves), Y[seq,dim] = cat(cos,sin)
     Rope { heads: usize, dim: usize },
+    /// DiT self-attention, RMSNorm (eps 1e-6) followed by split-half rotation.
+    /// Inputs are the projection, per-head scale, and per-token rotary table.
+    RmsRope { heads: usize, dim: usize },
     /// Q,K,V [seq, heads, dim], GQA k/v heads=kv, scale=1/sqrt(dim)
     Attention {
         q: usize,
@@ -89,6 +92,21 @@ pub trait Backend {
         }
         self.upload(&table)
     }
+    /// Return cosines followed by sines per row for a table of angles.
+    fn spatial_angles(&self, phases: &[f32]) -> Result<Self::Buf> {
+        let table = spatial_table(phases)?;
+        self.upload(&table)
+    }
+    /// Cosmos sinusoidal time input, before either modulation branch.
+    fn time_features(&self, t: f32) -> Result<Self::Buf> {
+        anyhow::ensure!(t.is_finite(), "invalid time");
+        let mut emb = vec![0.; 2048];
+        for i in 0..1024 {
+            let angle = t * (-10000f32.ln() * i as f32 / 1024.).exp();
+            (emb[i + 1024], emb[i]) = angle.sin_cos();
+        }
+        self.upload(&emb)
+    }
     fn weight(&self, data: &[f16]) -> Result<Self::Buf>;
     fn read(&self, buf: &Self::Buf, len: usize) -> Result<Vec<f32>>;
     fn run(&self, op: Op, args: &[&Self::Buf], len: usize) -> Result<Self::Buf>;
@@ -104,6 +122,22 @@ pub trait Backend {
     }
     /// Currently allocated and high-water bytes tracked by the runtime.
     fn memory(&self) -> (u64, u64);
+}
+
+pub fn spatial_table(phases: &[f32]) -> Result<Vec<f32>> {
+    anyhow::ensure!(
+        !phases.is_empty()
+            && phases.len().is_multiple_of(64)
+            && phases.len() <= i32::MAX as usize / 2,
+        "invalid phase table"
+    );
+    let mut table = vec![0.; phases.len() * 2];
+    for (row, angles) in table.chunks_exact_mut(128).zip(phases.chunks_exact(64)) {
+        for (i, angle) in angles.iter().enumerate() {
+            (row[i + 64], row[i]) = angle.sin_cos();
+        }
+    }
+    Ok(table)
 }
 
 pub fn rotary_size(length: usize, dim: usize, theta: f32) -> Result<usize> {
@@ -191,6 +225,13 @@ impl Op {
                 ensure!(width > 0 && len.is_multiple_of(width), "invalid layer norm");
                 ([len, product(&[2, width])?, 0], 2)
             }
+            RmsRope { heads, dim } => {
+                ensure!(
+                    dim == 128 && len.is_multiple_of(product(&[heads, dim])?),
+                    "invalid DiT rotary shape"
+                );
+                ([len, dim, len / heads], 3)
+            }
             Rope { heads, dim } => {
                 ensure!(
                     dim.is_multiple_of(2) && len.is_multiple_of(product(&[heads, dim])?),
@@ -266,6 +307,28 @@ impl Op {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rotary_bounds() {
+        assert_eq!(rotary_size(2, 128, 1e4).unwrap(), 256);
+        assert!(rotary_size(1, 3, 1e4).is_err());
+        assert!(rotary_size(0, 32, 1e4).is_err());
+        assert!(rotary_size(1, 2, f32::NAN).is_err());
+        assert!(rotary_size(usize::MAX, 128, 1e4).is_err());
+        assert!(spatial_table(&[0.; 63]).is_err());
+        let op = Op::RmsRope { heads: 2, dim: 128 };
+        assert!(
+            op.validate(&[(512, false), (128, false), (256, false)], 512)
+                .is_ok()
+        );
+        assert!(
+            op.validate(&[(512, false), (128, false), (128, false)], 512)
+                .is_err()
+        );
+        assert!(
+            op.validate(&[(512, false), (128, true), (256, false)], 512)
+                .is_err()
+        );
+    }
     #[test]
     fn rejects_bad_buffers() {
         let fp8 = Op::Fp8 {

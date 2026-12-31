@@ -29,31 +29,22 @@ fn unpatchify(v: &[f32], h: usize, w: usize) -> Vec<f32> {
     z
 }
 
-pub(crate) fn spatial_rope(h: usize, w: usize) -> Vec<f32> {
-    let mut out = vec![0.; h * w * 128];
+pub(crate) fn spatial_phases(h: usize, w: usize) -> Vec<f32> {
+    let mut out = vec![0.; h * w * 64];
     // Forge rounds the exponent, power and reciprocal separately to half.
     let half = |x: f32| f16::from_f32(x).to_f32();
     let theta = 10000. * 4f32.powf(42. / 40.);
     let freq: Vec<_> = (0..21)
         .map(|i| half(1. / half(theta.powf(half(i as f32 / 21.)))))
         .collect();
-    for (i, row) in out.chunks_exact_mut(128).enumerate() {
-        row[..22].fill(1.);
+    for (i, row) in out.chunks_exact_mut(64).enumerate() {
         for (offset, coord) in [(22, i / w), (43, i % w)] {
             for (j, &f) in freq.iter().enumerate() {
-                (row[offset + j + 64], row[offset + j]) = (coord as f32 * f).sin_cos();
+                row[offset + j] = coord as f32 * f;
             }
         }
     }
     out
-}
-fn timestep(t: f32) -> Vec<f32> {
-    let mut emb = vec![0.; 2048];
-    for i in 0..1024 {
-        let angle = t * (-10000f32.ln() * i as f32 / 1024.).exp();
-        (emb[i + 1024], emb[i]) = angle.sin_cos();
-    }
-    emb
 }
 pub(crate) struct Branch<'a, B: Backend> {
     pub context: &'a Mat<B>,
@@ -93,7 +84,11 @@ impl<B: Backend> Network<B> {
             "x_embedder.proj.1",
         )?;
         let mut states = vec![input];
-        let time = self.tensor(&timestep(t), 2048)?;
+        let time = crate::network::Matrix {
+            data: self.gpu.time_features(t)?,
+            rows: 1,
+            cols: 2048,
+        };
         let down = self.linear(&time, "t_embedder.1.linear_1")?;
         let global = self.linear(&self.unary(Op::Silu, &down)?, "t_embedder.1.linear_2")?;
         let time = self.unary(Op::Silu, &self.norm(&time, "t_embedding_norm.weight")?)?;
@@ -171,7 +166,7 @@ mod tests {
     }
     #[test]
     fn axes() {
-        let v = spatial_rope(3, 2);
+        let v = anima_tensor::spatial_table(&spatial_phases(3, 2)).unwrap();
         assert_eq!(v[128 + 22], 1.);
         assert_eq!(v[128 + 43], 1f32.cos());
         assert_eq!(v[256 + 22], 1f32.cos());

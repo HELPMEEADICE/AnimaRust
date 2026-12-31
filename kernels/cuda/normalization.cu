@@ -53,6 +53,6 @@ extern "C" __global__ void vector_norm(const float *x,const float *w,float *out,
     float inv=rsqrtf(r.y/width+eps);
     for(int i=narrow?lane:threadIdx.x;i<width;i+=narrow?32:128) {
         float v=(x[i]-r.x)*inv;
-        out[i]=ada?fmaf(v,1.f+w[i+width],w[i]):v*w[i];
+        out[i]=ada?__fmul_rn(v,1.f+w[i+width])+w[i]:v*w[i];
     }
 }

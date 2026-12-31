@@ -406,25 +406,42 @@ impl<B: Backend> Network<B> {
         } else {
             128
         };
-        let project = |input, which| -> Result<Mat<B>> {
+        let project = |input, which, table: Option<&Mat<B>>| -> Result<Mat<B>> {
             let p = self.linear(input, &format!("{name}.{which}_proj"))?;
-            self.norm(&p, &format!("{name}.{which}_norm.weight"))
+            let key = format!("{name}.{which}_norm.weight");
+            if let Some(table) = table {
+                if dit {
+                    ensure!(
+                        p.cols.is_multiple_of(dim) && table.rows == p.rows && table.cols == dim,
+                        "invalid DiT RoPE dimensions"
+                    );
+                    let w = self.vector(&key, dim)?;
+                    return self.op(
+                        Op::RmsRope {
+                            heads: p.cols / dim,
+                            dim,
+                        },
+                        &[&p.data, &w, &table.data],
+                        p.rows,
+                        p.cols,
+                    );
+                }
+                return self.rotate(&self.norm(&p, &key)?, table);
+            }
+            self.norm(&p, &key)
         };
-        let mut q = project(x, "q")?;
-        let (mut k, v) = if let Some(pair) = cache.as_deref().and_then(|c| c.get(name)) {
+        let q = project(x, "q", rot.map(|pair| pair.0))?;
+        let (k, v) = if let Some(pair) = cache.as_deref().and_then(|c| c.get(name)) {
             pair.clone()
         } else {
-            let k = project(ctx, "k")?;
+            let k = project(ctx, "k", rot.map(|pair| pair.1))?;
             let v = self.linear(ctx, &format!("{name}.v_proj"))?;
             if let Some(cache) = cache {
                 cache.insert(name.to_owned(), (k.clone(), v.clone()));
             }
             (k, v)
         };
-        if let Some((qr, kr)) = rot {
-            q = self.rotate(&q, qr)?;
-            k = self.rotate(&k, kr)?;
-        }
+
         if trace {
             self.dump("rope", &q)?;
         }
