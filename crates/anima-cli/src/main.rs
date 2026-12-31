@@ -67,6 +67,10 @@ struct Options {
     cfg: f32,
     #[arg(long, default_value_t = 1.)]
     shift: f32,
+    #[arg(long, default_value = "euler")]
+    sampler: anima_model::Sampler,
+    #[arg(long, default_value = "uniform")]
+    scheduler: anima_model::Scheduler,
     #[arg(long, default_value_t = 1)]
     seed: u64,
     #[arg(long, default_value_t = 1)]
@@ -164,6 +168,8 @@ fn run<B: Backend>(
         cfg: opt.cfg,
         seed: opt.seed,
         shift: opt.shift,
+        sampler: opt.sampler,
+        scheduler: opt.scheduler,
         nv_rng: opt.nv_rng,
         noise,
         trace: opt.dump.clone(),
@@ -197,10 +203,12 @@ fn run<B: Backend>(
             ));
         }
         let metadata = format!(
-            "{}\nNegative prompt: {}\nSteps: {}, Sampler: Euler, Scheduler: Uniform, Shift: {}, CFG scale: {}, Seed: {}, Size: {}x{}, Model: {}, LoRA: {:?}, Backend: {}, RNG: {}, AnimaRust {}",
+            "{}\nNegative prompt: {}\nSteps: {}, Sampler: {:?}, Scheduler: {:?}, Shift: {}, CFG scale: {}, Seed: {}, Size: {}x{}, Model: {}, LoRA: {:?}, Backend: {}, RNG: {}, AnimaRust {}",
             opt.prompt,
             req.negative,
             req.steps,
+            req.sampler,
+            req.scheduler,
             req.shift,
             req.cfg,
             req.seed,

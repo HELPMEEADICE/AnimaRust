@@ -92,6 +92,7 @@ dependencies = [
  "flate2",
  "half",
  "png",
+ "rayon",
  "serde_json",
  "tokenizers",
 ]

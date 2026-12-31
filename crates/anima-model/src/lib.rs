@@ -1,5 +1,6 @@
 //! Rust-native prompt to RGB inference. One engine owns one backend and its
 //! weight/conditioning caches. Keep the input files immutable while mapped.
+pub use anima_sampler::{Sampler, Scheduler};
 mod dit;
 mod network;
 pub mod prompt;
@@ -37,6 +38,8 @@ pub struct Request {
     pub steps: usize,
     pub cfg: f32,
     pub shift: f32,
+    pub sampler: Sampler,
+    pub scheduler: Scheduler,
     pub seed: u64,
     pub nv_rng: bool,
     pub noise: Option<Vec<f32>>,
@@ -53,6 +56,8 @@ impl Default for Request {
             cfg: 4.,
             seed: 1,
             shift: 1.,
+            sampler: Sampler::Euler,
+            scheduler: Scheduler::Uniform,
             nv_rng: false,
             noise: None,
             trace: None,
@@ -216,37 +221,44 @@ impl<B: Backend> Engine<B> {
                 cpu.sample(n)
             }
         };
-        let mut x = req.noise.clone().unwrap_or_else(|| rng(len));
+        let x = req.noise.clone().unwrap_or_else(|| rng(len));
         ensure!(
             x.len() == len && x.iter().all(|v| v.is_finite()),
             "initial noise must have {len} finite f32 values"
         );
         net.trace.save("noise", &x)?;
         let start = Instant::now();
-        let sigma = |i: usize| {
-            let u = (req.steps - i) as f32 / req.steps as f32;
-            req.shift * u / (1. + (req.shift - 1.) * u)
-        };
-        for i in 0..req.steps {
-            let t = sigma(i);
-            let p = net.predict(&x, t, &positive, (h / 16, w / 16), i == 0)?;
-            let n = net.predict(&x, t, &negative, (h / 16, w / 16), false)?;
-            if i == 0 {
-                net.trace.save("pred", &p)?;
-                net.trace.save("neg_pred", &n)?;
-            }
-            let dt = sigma(i + 1) - t;
-            for ((a, b), c) in x.iter_mut().zip(p).zip(n) {
-                *a += (c + req.cfg * (b - c)) * dt;
-            }
-            ensure!(
-                x.iter().all(|v| v.is_finite()),
-                "non-finite latent at step {}",
-                i + 1
-            );
-            net.trace.save(&format!("step{}", i + 1), &x)?;
-            ensure!(progress(i + 1, req.steps), "cancelled");
-        }
+        let mut first = true;
+        let x = anima_sampler::sample(
+            req.sampler,
+            req.scheduler,
+            req.steps,
+            req.shift,
+            x,
+            &mut rng,
+            &mut |_, x, t| {
+                let p = net.predict(x, t, &positive, (h / 16, w / 16), first)?;
+                let n = net.predict(x, t, &negative, (h / 16, w / 16), false)?;
+                if first {
+                    net.trace.save("pred", &p)?;
+                    net.trace.save("neg_pred", &n)?;
+                    first = false;
+                }
+                Ok(p.into_iter()
+                    .zip(n)
+                    .map(|(p, n)| n + req.cfg * (p - n))
+                    .collect())
+            },
+            &mut |step, x| {
+                ensure!(
+                    x.iter().all(|v| v.is_finite()),
+                    "non-finite latent at step {step}"
+                );
+                net.trace.save(&format!("step{step}"), x)?;
+                ensure!(progress(step, req.steps), "cancelled");
+                Ok(())
+            },
+        )?;
         let denoise = start.elapsed();
         if self.memory == Memory::Normal {
             net.clear_cache();
