@@ -103,7 +103,7 @@ fn run(
         // context. Driver allocations satisfy 2/4-byte scalar alignment. Every
         // mean CTA owns 32 columns of one head, 16 warps split N/16 rows each. Quant CTAs cover a single group
         // of 4/16 rows and 128 columns. Both supported N are multiples of 64,
-        // M of 128. Products fit u32. Each V CTA writes one aligned packed row
+        // M of 128. Products fit u32. Each V CTA reads 16-byte-aligned vectors and writes eight packed rows
         // with N entries. All launches, readbacks and releases are ordered on
         // this stream and no buffer or module is dropped before synchronization.
         unsafe {
@@ -147,7 +147,7 @@ fn run(
                 .arg(&mut vs)
                 .arg(&(n as u32))
                 .arg(&2.25f32)
-                .launch(config(128, 16, BATCH, 256))?;
+                .launch(config(16, 16, BATCH, n as u32 / 4))?;
         }
         if bench {
             times.push(stamp()?);
