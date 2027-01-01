@@ -143,6 +143,7 @@ impl Plan {
                 "dense_text_weights": "source to FP32", "dense_text_kernel": c.dense_text,
                 "text_projection": "fp32 dense",
                 "gemm": "cuBLASLt BF16 x BF16 -> BF16, FP32 accumulation",
+                "gemm_plan": "TN, first heuristic, 32 MiB per session, beta=0 full overwrite",
                 "attention": "SageAttention 2 SM89, per-thread INT8 QK, E4M3FN PV with FP16 tile and FP32 accumulation",
                 "vae": "BF16 tiled im2col and cuBLASLt, FP32 accumulation, BF16 bias and residual",
                 "vae_attention": "BF16 Tensor Core SDPA, FP32 online softmax and accumulation",
