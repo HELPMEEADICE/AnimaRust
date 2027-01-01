@@ -18,7 +18,7 @@ Rust 分步调用时，先用 `prepare_precision(&request)` 选择精度。相�
 
 标准版的 DPM++ 2M、Euler、Euler A 各跑 12、20、28 步，**567 个节点均与独立 Forge 参考逐字节一致**，包含 180 步 latent、VAE 和 RGB。详见[逐层验证](docs/numerical-validation.md)、[解码器](docs/sage-vae.md)、[内核映射](docs/forge-precision.md)与[性能实测](docs/benchmark.md)。2.9B 预览版和 Silvermoon 另有 [6 组 40 层轨迹](docs/benchmark/sage-40-a53.csv)，450 个节点与各自的 Forge 参考逐字节一致。仅验证这些实际输入和硬件。
 
-Vulkan、其他 GPU、量化、LoRA、长条件、串行 CFG、DPM SDE 及其他尺寸沿用原混合策略，设备支持时使用 FP16 注意力。每图 JSON 的 `precision` 包含生效的策略、内核和回退原因。显式 `--attention sage` 遇到不支持的设备、尺寸或适配器时会报错。要重放先前的[显式 FP16 矩阵](docs/mixed-matrix.md)，使用 `--precision auto --attention fp16`。512×384、Shift 3 的加权长提示，CUDA 与 Vulkan 的 48 个去噪 latent 与 Forge FP16 参考逐字节一致。
+Vulkan、其他 GPU、量化、在线或未完全匹配的 LoRA、长条件、串行 CFG、DPM SDE 及其他尺寸沿用原混合策略，设备支持时使用 FP16 注意力。每图 JSON 的 `precision` 包含生效的策略、内核和回退原因。显式 `--attention sage` 遇到不支持的设备、尺寸或适配器时会报错。要重放先前的[显式 FP16 矩阵](docs/mixed-matrix.md)，使用 `--precision auto --attention fp16`。512×384、Shift 3 的加权长提示，CUDA 与 Vulkan 的 48 个去噪 latent 与 Forge FP16 参考逐字节一致。
 
 | 选项 | 行为 |
 |---|---|
@@ -73,7 +73,7 @@ $cli = './anima-cli.exe'
 
 ### LoRA
 
-`--lora "D:/adapters/style.safetensors:0.85"` 可重复，支持 0、负值和大于 1 的强度。也可以在正向提示中写 `<lora:style:0.85>` 配合 `--lora-dir D:/adapters`，子目录名可写成相对路径。程序会报告命中数和未匹配模块。默认在原始输入上执行低秩增量。浮点底模可用 `--merge-lora` 生成独立的合并缓存。量化底模保持打包存储，使用默认低秩分支。LoKr 和 DoRA 会明确拒绝。
+`--lora "D:/adapters/style.safetensors:0.85"` 可重复，支持 0、负值和大于 1 的强度。也可以在正向提示中写 `<lora:style:0.85>` 配合 `--lora-dir D:/adapters`，子目录名可写成相对路径。程序会报告命中数和未匹配模块。默认在原始输入上执行低秩增量。浮点底模可用 `--merge-lora` 生成独立的合并缓存。在符合上方条件的 SM89 上，仅完整匹配自注意力、交叉注意力和 MLP 稠密投影的离线合并可进入 Sage。在线增量仍选常规路径。完整投影合并要额外占用约 3.28 或 4.69 GiB 主机内存，见[缓存与切换](docs/architecture.md)。量化底模保持打包存储，使用默认低秩分支。LoKr 和 DoRA 会明确拒绝。
 
 ## 构建
 

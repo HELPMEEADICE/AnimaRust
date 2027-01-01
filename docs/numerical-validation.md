@@ -162,3 +162,6 @@ foreach ($id in $extra.Keys) {
 标准版、高显存、合批 CFG 4、Shift 1、CPU 种子 1234、12 步 DPM++ 2M / Normal。用 `tools/forge_precision.py --profile fp16` 为每个尺寸独立采集，再用 `tools/mixed_matrix.py` 驱动 v55 的 CUDA 和 Vulkan。只传种子，未注入初始噪声或中间值。阈值仍为 `tools/fp16-flow.json`。原始参考在 `artifacts/mp/large/highres-forge`，完整 trace 和报告在 `artifacts/mp/large/highres-a55`。
 
 [四个尺寸的逐组结果](benchmark/fp16-resolutions-a55.csv)覆盖 768×768、1024×1024、832×1216 和 1216×832。八组共 440/440 项达标，424 项逐字节一致，包含 96/96 步 latent。各组最早的非零误差均出现在 VAE，只有 VAE、RGB 两个节点存在差别。RGB PSNR 62.265–64.989 dB，SSIM 最低 0.999831。逐层导出及磁盘写入影响运行耗时，不能用这些耗时做热推理比较。此组无 BF16 Sage 证据。
+## A56–A57 动态合并回归
+
+四组 BF16 的独立合并与自由采样数据见[Forge 精度记录](forge-precision.md)。动态切换测试使用真实 CUDA 引擎和两份 LoRA，先后加载 A、A+B、第二项无效的组合、再回到 A，检查失败后仍能生成 B 组合原图。随后令 CFG=1 进入 FP16，用独立 FP16 引擎核对像素，再恢复 Sage 和卸载。显式 Sage 引擎先合并双项再合并单项，并在拒绝在线增量后复查图像。两份 LoRA 合并前后目标并集都为 280，具有相同矩阵数的切换也必须失效缓存。A/B/A 和卸载后复核设备常驻字节。实测 `sage_auto` 通过，日志 `artifacts/mp/test-sage-merge-a57.log`。

@@ -139,11 +139,18 @@ pub enum Op {
     },
 }
 
+/// Immutable per-engine FP16 temporaries after merging all requested LoRAs.
+/// BF16 projections cast these once at upload, never between adapters.
+pub type MergedDit = std::sync::Arc<std::collections::HashMap<String, Vec<f16>>>;
+
 /// Per-engine BF16 DiT and VAE implementation. A new image starts with
 /// prepare(), even when its conditioning was served from the text cache.
 /// The pipeline owns its device resources and never borrows host inputs
 /// beyond the call that supplied them.
 pub trait SagePipeline {
+    /// Atomically replace all derived projection weights, including on unload.
+    /// The next prediction requires prepare() with new conditioning.
+    fn replace_merged(&mut self, weights: MergedDit);
     /// Two full row-major FP32 conditioning tensors in positive, negative order.
     fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()>;
     /// Return positive and negative velocities, in that order, before CFG.

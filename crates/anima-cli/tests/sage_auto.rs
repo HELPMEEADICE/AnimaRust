@@ -3,6 +3,7 @@
 #![cfg(feature = "cuda")]
 
 use anima_cuda::Cuda;
+use anima_loader::{Weights, load_lora_for_merge};
 use anima_model::{
     Attention, Engine, Memory, Precision, PrecisionPolicy, Request, Sampler, Scheduler,
     prompt::Tokenizers,
@@ -10,10 +11,82 @@ use anima_model::{
 use anima_tensor::Backend;
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::HashSet,
     env,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
+
+// The two files can target the same matrices. Count their union from
+// the supplied weights, independently of the engine's active cache.
+struct MergeCase {
+    adapters: Vec<(PathBuf, f32)>,
+    matched: Vec<usize>,
+    targets: usize,
+}
+
+impl MergeCase {
+    fn apply(&self, engine: &mut Engine<Cuda>) -> Result<()> {
+        let reports = engine.merge_loras(&self.adapters)?;
+        ensure!(reports.len() == self.adapters.len());
+        for ((report, (path, _)), &count) in reports.iter().zip(&self.adapters).zip(&self.matched) {
+            ensure!(
+                &report.path == path
+                    && report.matched == count
+                    && report.unmatched.is_empty()
+                    && report.errors.is_empty(),
+                "unexpected merge report {report:?}"
+            );
+        }
+        self.check(engine)
+    }
+
+    fn check(&self, engine: &Engine<Cuda>) -> Result<()> {
+        let actual = engine.merged_matrices();
+        ensure!(
+            actual == self.targets,
+            "expected {} merged matrices, got {actual}",
+            self.targets
+        );
+        Ok(())
+    }
+}
+
+fn merge_cases(model: &Path, text: &Path) -> Result<[MergeCase; 2]> {
+    let base = Weights::open(model)?;
+    let text = Weights::open(text)?;
+    let mut targets = HashSet::new();
+    let mut adapters = Vec::new();
+    let mut matched = Vec::new();
+    let mut add = |key: &str, strength: f32| -> Result<MergeCase> {
+        let path = PathBuf::from(env::var(key)?);
+        let lora = load_lora_for_merge(&path, &base, Some(&text), strength)?;
+        ensure!(
+            lora.errors.is_empty()
+                && lora.unmatched.is_empty()
+                && lora.layers.iter().any(|l| l.scale != 0.),
+            "{key} must be a matching nonzero DiT LoRA"
+        );
+        adapters.push((path, strength));
+        matched.push(lora.layers.len());
+        for layer in lora.layers {
+            ensure!(
+                layer.name.starts_with("blocks."),
+                "{key}: unexpected target {}",
+                layer.name
+            );
+            if layer.scale != 0. {
+                targets.insert(layer.name);
+            }
+        }
+        Ok(MergeCase {
+            adapters: adapters.clone(),
+            matched: matched.clone(),
+            targets: targets.len(),
+        })
+    };
+    Ok([add("ANIMA_LORA", 0.6)?, add("ANIMA_LORA2", 0.35)?])
+}
 
 fn draw(engine: &mut Engine<Cuda>, req: &Request, expected: Attention) -> Result<Vec<u8>> {
     let image = engine.generate(req, |_, _| true)?;
@@ -68,7 +141,7 @@ fn exact_f32(label: &str, actual: &[f32], expected: &[f32]) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires CUDA SM89, standard BF16 Anima, Qwen, VAE and a matching LoRA"]
+#[ignore = "requires CUDA SM89, standard BF16 Anima, Qwen, VAE and two matching DiT LoRAs"]
 fn sage_auto() -> Result<()> {
     let gpu = Cuda::new(0)?;
     if !gpu.capabilities().native_bf16 {
@@ -81,7 +154,8 @@ fn sage_auto() -> Result<()> {
     let model = PathBuf::from(env::var("ANIMA_MODEL")?);
     let text = PathBuf::from(env::var("ANIMA_TEXT")?);
     let vae = PathBuf::from(env::var("ANIMA_VAE")?);
-    let lora = [(PathBuf::from(env::var("ANIMA_LORA")?), 0.6)];
+    let [one, both] = merge_cases(&model, &text)?;
+    let lora = &one.adapters;
     let a = Request {
         prompt: "red cabin in a snowy forest, sunrise".into(),
         negative: "low quality, blurry".into(),
@@ -139,13 +213,80 @@ fn sage_auto() -> Result<()> {
     let pos = draw(&mut auto, &positive, Attention::Fp16).context("long positive")?;
     let neg = draw(&mut auto, &negative, Attention::Fp16).context("long negative")?;
     compare(&mut auto, &a, Attention::Sage, &first, "after long prompts")?;
-    let reports = auto.set_loras(&lora)?;
+    let reports = auto.set_loras(lora)?;
     ensure!(reports.len() == 1 && reports[0].matched > 0);
+    ensure!(auto.merged_matrices() == 0);
     let adapted = draw(&mut auto, &a, Attention::Fp16).context("LoRA loaded")?;
     auto.set_loras(&[])?;
     auto.encode_prompts(&a.prompt, &a.negative, None)?;
     ensure!(auto.precision().sage, "unloaded adapter retained its plan");
     compare(&mut auto, &a, Attention::Sage, &first, "after LoRA unload")?;
+
+    // Keep the prompts, noise and seed fixed. Only the merged weights
+    // change, including the combined self QKV and cached cross K/V.
+    auto.trim()?;
+    let live_base = auto.memory().0;
+    one.apply(&mut auto)?;
+    let merged_a = draw(&mut auto, &a, Attention::Sage).context("Auto single merge")?;
+    ensure!(merged_a != first, "single merge had no effect");
+    auto.trim()?;
+    let live_a = auto.memory().0;
+    both.apply(&mut auto)?;
+    let merged_b = draw(&mut auto, &a, Attention::Sage).context("Auto double merge")?;
+    ensure!(
+        merged_b != first && merged_b != merged_a,
+        "second adapter had no effect"
+    );
+    // Fail after a valid first file. A partially applied replacement
+    // would silently change the output even if the matrix count matched.
+    let mut invalid = both.adapters.clone();
+    invalid[0].1 = -0.5;
+    invalid[1].1 = f32::NAN;
+    let invalid = auto.merge_loras(&invalid).expect_err("invalid second LoRA");
+    ensure!(
+        invalid.to_string().contains("non-finite LoRA strength"),
+        "unexpected error: {invalid:#}"
+    );
+    ensure!(auto.precision().sage);
+    both.check(&auto)?;
+    compare(
+        &mut auto,
+        &a,
+        Attention::Sage,
+        &merged_b,
+        "failed merge kept B",
+    )?;
+    one.apply(&mut auto)?;
+    compare(
+        &mut auto,
+        &a,
+        Attention::Sage,
+        &merged_a,
+        "restored A after B",
+    )?;
+    auto.trim()?;
+    ensure!(
+        auto.memory().0 == live_a,
+        "resident bytes changed after merge A/B/A"
+    );
+    let merged_cfg1 = draw(&mut auto, &single, Attention::Fp16).context("merged CFG=1")?;
+    ensure!(merged_cfg1 != unguided, "CFG=1 dropped the merged LoRA");
+    one.check(&auto)?;
+    compare(
+        &mut auto,
+        &a,
+        Attention::Sage,
+        &merged_a,
+        "merged A after CFG=1",
+    )?;
+    one.check(&auto)?;
+    ensure!(auto.merge_loras(&[])?.is_empty() && auto.merged_matrices() == 0);
+    compare(&mut auto, &a, Attention::Sage, &first, "Auto merge unload")?;
+    auto.trim()?;
+    ensure!(
+        auto.memory().0 == live_base,
+        "resident bytes changed after merge unload"
+    );
     drop(auto);
 
     // Keep a single set of weights on the device. Compare actual pixels to
@@ -170,6 +311,35 @@ fn sage_auto() -> Result<()> {
         &sage.decode_latent(&z, 512, 512)?,
     )?;
     compare(&mut sage, &a, Attention::Sage, &first, "explicit Sage")?;
+    // Load B before A on an independent engine so both results must
+    // survive a different cache history. Online replacement is atomic.
+    both.apply(&mut sage)?;
+    compare(&mut sage, &a, Attention::Sage, &merged_b, "explicit Sage B")?;
+    let err = sage
+        .set_loras(lora)
+        .expect_err("Sage must reject online LoRA");
+    ensure!(
+        err.to_string().contains("LoRA"),
+        "unexpected error: {err:#}"
+    );
+    both.check(&sage)?;
+    compare(
+        &mut sage,
+        &a,
+        Attention::Sage,
+        &merged_b,
+        "rejected online replacement",
+    )?;
+    one.apply(&mut sage)?;
+    compare(&mut sage, &a, Attention::Sage, &merged_a, "explicit Sage A")?;
+    ensure!(sage.set_loras(&[])?.is_empty() && sage.merged_matrices() == 0);
+    compare(
+        &mut sage,
+        &a,
+        Attention::Sage,
+        &first,
+        "explicit Sage unload",
+    )?;
     drop(sage);
 
     let mut fp16 = explicit(Attention::Fp16)?;
@@ -194,7 +364,7 @@ fn sage_auto() -> Result<()> {
     ] {
         compare(&mut fp16, req, Attention::Fp16, rgb, label)?;
     }
-    fp16.set_loras(&lora)?;
+    fp16.set_loras(lora)?;
     compare(&mut fp16, &a, Attention::Fp16, &adapted, "explicit LoRA")?;
     ensure!(locked != adapted, "LoRA had no effect on the FP16 path");
     fp16.set_loras(&[])?;
@@ -205,5 +375,17 @@ fn sage_auto() -> Result<()> {
         &locked,
         "FP16 lock after unload",
     )?;
+    one.apply(&mut fp16)?;
+    compare(
+        &mut fp16,
+        &single,
+        Attention::Fp16,
+        &merged_cfg1,
+        "explicit merged CFG=1",
+    )?;
+    println!(
+        "Sage and Auto single/double merge matched ({} / {} unique targets), including CFG=1 recovery",
+        one.targets, both.targets
+    );
     Ok(())
 }

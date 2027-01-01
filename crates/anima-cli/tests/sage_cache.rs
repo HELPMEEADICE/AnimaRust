@@ -61,8 +61,9 @@ fn rejected<T>(result: Result<T>, reason: &str) -> Result<()> {
 
 fn rejected_inputs(engine: &mut Engine<Cuda>, req: &Request) -> Result<()> {
     let lora = [(PathBuf::from(env::var("ANIMA_LORA")?), 0.6)];
-    rejected(engine.set_loras(&lora), "does not support LoRA")?;
-    rejected(engine.merge_loras(&lora), "does not support LoRA")?;
+    // Online deltas are still unsupported. sage_auto covers offline merges.
+    rejected(engine.set_loras(&lora), "LoRA")?;
+    ensure!(engine.precision().sage && engine.merged_matrices() == 0);
 
     // The first file the shared encoder would write must remain untouched.
     let dir = env::temp_dir().join(format!(

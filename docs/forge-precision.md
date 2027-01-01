@@ -278,3 +278,17 @@ A46（`3cef395`）的 CUDA CLI 显式启用 Sage，在相同标准版、512²、
 | silvermoonmixAnimaEvolved_v2329B_bf16.safetensors | `3ecc8aa43b2a065f69f9499f8874dff27fc8699725b210671c454e97079dfa46` | `bf16-community-01` |
 
 A51 用显式 `--attention sage` 运行。Rust 依照完整的权重目录构造每请求 K/V 缓存和执行层数，`--prediction` 也执行至最后一层。每个模型的固定首步 109 项比位全部一致，独立自由采样各有 67 项逐字节一致，包括 40 层、正负预测、12 步 latent、VAE、RGB。原始记录为 `artifacts/mp/predict-{29b,community}-01.log` 及 `artifacts/mp/large/sage-matrix-a51-40`。未将固定输入用于自由采样。
+## A56 默认 BF16 下的离线 LoRA
+
+开发脚本在只读 Forge 外以 `-I -B` 运行 `tools/forge_precision.py --profile default --solver dpmpp-2m --block-inputs --dispatch`。单项为 jinchi_style_anima_v1（FP16，秩 32，强度 0.6），双项继续按顺序应用 BlueArchiveStyleB1（BF16，秩 48，强度 0.35）。四份独立采集位于 `artifacts/mp/large/bf16-{lora,multi,29b-lora,29b-multi}-01`。采集前后按同一顺序校验文件 SHA256。仅采集首块十个实际投影的合并权重用于隔离算子对照，自由采样程序只读取原始模型与适配器。
+
+| 阶段 | 输入与临时量 | 输出 | 实测与实现 |
+|---|---|---|---|
+| 补丁目标 | 稠密 BF16 底模 | 命中矩阵复制到 FP16 | SM89 全量加载，四次 online_lora 都为 false。Forge 的 patcher 在转换回模型类型之前调用 merge_lora_to_weight |
+| 增量 | 文件中的因子先升 FP32，mm 与缩放均为 FP32 | FP16 增量 | Dispatch 记录 aten.mm 和 aten.mul。Rust 以原始精度保留因子，按秩累加并在缩放后舍入 |
+| 权重更新 | 每个适配器按请求顺序加回 FP16 临时权重 | 最终一次转 BF16 | 28/40 层各 280/400 个合并目标。双项增加 mm 次数，目标数不变。模块入口观测到首块全部十个权重为 BF16 |
+| 投影缓存 | 命中项用合并值，未命中项直接取 BF16 原值 | BF16 单投影与拼接自注意力 QKV | 按引擎保存不可变派生权重，切换时废弃旧投影和跨注意力缓存，见[资源成本](architecture.md) |
+
+独立算子对照可在 `tools/test-hardware.ps1` 的环境下用 `ANIMA_MERGE_REFERENCES` 提供一个或多个绝对采集路径（Windows 用分号分隔），运行 `cargo test --release -p anima-model --lib merge::tests::native_projection -- --ignored --nocapture`。每组 62,914,560 个 BF16 值，共 251,658,240 个值逐位一致。日志为 `artifacts/mp/fixed-bf16-*-a56.log`。
+
+v56 CUDA Auto 自由采样使用独立 CPU 种子 1234、512²、DPM++ 2M Normal、12 步、CFG 4、Shift 1。四组 55、55、67、67 个节点全部逐字节一致，包括 48 步 latent。日志 `artifacts/mp/lora-sage-a56.log`，完整轨迹 `E:/AnimaRust-artifacts/2027-01-01-lora-sage-a56`。单次离线合并计时为 3.212、4.293、4.675、6.493 秒，独立采集只代表一次冷加载，不能当作热切换时间。在线 LoRA、文本或适配器分支、量化、低显存不使用这套 Sage 合并规则。

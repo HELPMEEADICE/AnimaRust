@@ -350,12 +350,21 @@ def worker(a):
     loras = [(str(Path(name).resolve()), float(scale)) for name, scale in
              (s.rsplit(":", 1) for s in a.lora)]
     if loras:
+        def lora_digests():
+            result = []
+            for path, _ in loras:
+                with open(path, "rb") as f:
+                    result.append(hashlib.file_digest(f, "sha256").hexdigest())
+            return result
+
+        report.update(lora_sha256=lora_digests(), lora_targets=[], lora_weights={})
         apply_loras(a.forge, model, loras)
         report["online_lora"] = dynamic_args.online_lora
         merge = patcher.merge_lora_to_weight
 
         @wraps(merge)
         def observe_merge(patches, weight, key, computation_dtype=torch.float32):
+            report["lora_targets"].append(str(key))
             stack.append("lora")
             try:
                 updated = merge(patches, weight, key, computation_dtype=computation_dtype)
@@ -571,6 +580,10 @@ def worker(a):
                 w = getattr(m, "weight", None)
                 layers[path] = dict(type=type(m).__qualname__, inputs=describe(args),
                                     kwargs=describe(kwargs), weight=describe(w))
+                if (loras and a.block_inputs and path.startswith("dit.blocks.0.")
+                        and path.endswith(("_proj", "mlp.layer1", "mlp.layer2"))):
+                    # Observe the actual weights after all patches and the final cast.
+                    report["lora_weights"][path] = raw_tensor(diag, path + ".weight", w)
                 if hasattr(w, "_qdata"):
                     layers[path].update(packed=describe(w._qdata), layout=str(w._layout_cls))
                 if getattr(w, "gguf_cls", None) is not None:
@@ -712,6 +725,8 @@ def worker(a):
         "backend/patcher/base.py", "backend/patcher/lora.py", "modules/processing.py",
         "modules_forge/packages/comfy/weight_adapter/lora.py")}
     if loras:
+        if lora_digests() != report["lora_sha256"]:
+            raise RuntimeError("LoRA data changed during capture")
         source = "extensions-builtin/sd_forge_lora/networks.py"
         sources[source] = hashlib.sha256((a.forge / source).read_bytes()).hexdigest()
     report.update(args=params, sources=sources, sigmas=grid, timesteps=times, cfg_batches=batches,

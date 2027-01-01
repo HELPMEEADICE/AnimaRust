@@ -20,6 +20,7 @@ struct Block {
     ops: Arc<CudaModule>,
     table: CudaSlice<f32>,
     weights: Weights,
+    merged: anima_tensor::MergedDit,
     cache: RefCell<HashMap<String, Rc<Buf>>>,
     cross_kv: Box<[Option<super::PackedKv>]>,
     validate: bool,
@@ -33,6 +34,33 @@ struct Block {
 }
 
 impl Block {
+    // The ordinary and concatenated QKV projections must observe the same
+    // overlay. Validate the byte count before handing any slice to the GPU.
+    fn append_weight(&self, key: &str, dst: &mut Vec<u16>) -> Result<()> {
+        let raw = self
+            .weights
+            .bf16_bytes(key)?
+            .context("BF16 weights required")?;
+        if let Some(data) = self.merged.get(key) {
+            ensure!(
+                data.len().checked_mul(2) == Some(raw.len()),
+                "invalid merged {key} length"
+            );
+            dst.extend(
+                data.iter()
+                    .map(|a| half::bf16::from_f32(a.to_f32()).to_bits()),
+            );
+        } else {
+            dst.extend(
+                raw.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|s| u16::from_le_bytes(*s)),
+            );
+        }
+        Ok(())
+    }
+
     fn embeds(&mut self, latent: &[u16], t: f32) -> Result<(Buf, Buf, Buf)> {
         ensure!(
             latent.len() == 2 * 65536 && t.is_finite(),
@@ -171,13 +199,8 @@ impl Block {
         if let Some(v) = self.cache.borrow().get(&key) {
             return Ok(v.clone());
         }
-        let raw = w.bf16_bytes(&key)?.context("BF16 weights required")?;
-        let words: Vec<_> = raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|s| u16::from_le_bytes(*s))
-            .collect();
+        let mut words = Vec::new();
+        self.append_weight(&key, &mut words)?;
         let buf = Rc::new(self.capture.upload(&self.stream, "sage.weight", &words)?);
         self.cache.borrow_mut().insert(key, buf.clone());
         Ok(buf)
@@ -391,16 +414,7 @@ impl Block {
                     self.weights.shape(&name) == Some(&[2048, 2048]),
                     "invalid QKV shape"
                 );
-                let raw = self
-                    .weights
-                    .bf16_bytes(&name)?
-                    .context("expected BF16 QKV")?;
-                all.extend(
-                    raw.as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|s| u16::from_le_bytes(*s)),
-                );
+                self.append_weight(&name, &mut all)?;
             }
             let w = Rc::new(self.capture.upload(&self.stream, "sage.weight", &all)?);
             self.cache.borrow_mut().insert(key, w.clone());
@@ -651,6 +665,7 @@ fn create(
         ops,
         table: norm::table(stream)?,
         weights,
+        merged: Default::default(),
         cache: RefCell::default(),
         cross_kv: std::iter::repeat_with(|| None).take(depth).collect(),
         validate,
@@ -747,6 +762,13 @@ pub(super) fn open(
 }
 
 impl anima_tensor::SagePipeline for Pipeline {
+    fn replace_merged(&mut self, weights: anima_tensor::MergedDit) {
+        self.block.cache.get_mut().clear();
+        self.block.cross_kv.fill_with(|| None);
+        self.condition = None;
+        self.step = 0;
+        self.block.merged = weights;
+    }
     fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()> {
         self.block.capture.stage("sage.condition");
         self.block.cross_kv.fill_with(|| None);

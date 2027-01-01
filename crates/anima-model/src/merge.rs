@@ -218,11 +218,83 @@ mod tests {
         assert!(precise(&base[..5], &[pair(1.)]).is_err());
     }
 
+    /// Independent input check. Read only model and ordered adapter arguments,
+    /// then compare the merged first-block weights with the Forge hook files.
+    fn check_merged_block(dir: &std::path::Path) -> Result<()> {
+        use anima_loader::{Weights, load_lora_for_merge};
+        use anyhow::Context;
+        use std::{collections::BTreeMap, fs, path::Path};
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+        let args = &manifest["args"];
+        let observed = manifest["lora_weights"]
+            .as_object()
+            .context("missing weight probes")?;
+        ensure!(manifest["online_lora"] == false && observed.len() == 10);
+        let model = Weights::open(Path::new(args["model"].as_str().context("model path")?))?;
+        let mut groups: BTreeMap<String, Vec<Layer>> = BTreeMap::new();
+        for spec in args["lora"].as_array().context("LoRA list")? {
+            let (path, scale) = spec
+                .as_str()
+                .and_then(|s| s.rsplit_once(':'))
+                .context("adapter")?;
+            let lora = load_lora_for_merge(Path::new(path), &model, None, scale.parse()?)?;
+            ensure!(lora.errors.is_empty() && lora.unmatched.is_empty());
+            for layer in lora.layers {
+                if layer.name.starts_with("blocks.0.") {
+                    groups.entry(layer.name.clone()).or_default().push(layer);
+                }
+            }
+        }
+        ensure!(groups.len() == observed.len());
+        let mut count = 0;
+        let mut total_errors = 0;
+        for (name, layers) in groups {
+            let path = format!(
+                "dit.{}",
+                name.strip_suffix(".weight").context("projection")?
+            );
+            let meta = &observed[&path];
+            ensure!(
+                meta["dtype"] == "bfloat16",
+                "unexpected final dtype for {path}"
+            );
+            let expected = fs::read(dir.join("diag").join(format!("{path}.weight.bin")))?;
+            let values = merge(&model.f16(&name)?, &layers, true)?;
+            ensure!(values.len().checked_mul(2) == Some(expected.len()));
+            let mut errors = 0;
+            for (i, (v, raw)) in values.iter().zip(expected.as_chunks::<2>().0).enumerate() {
+                let actual = half::bf16::from_f32(v.to_f32()).to_bits();
+                let reference = u16::from_le_bytes(*raw);
+                if actual != reference {
+                    if errors == 0 {
+                        eprintln!("{path}[{i}] BF16 {actual:04x}, Forge {reference:04x}");
+                    }
+                    errors += 1;
+                }
+            }
+            eprintln!("{path}: {errors} differences / {}", values.len());
+            total_errors += errors;
+            count += values.len();
+        }
+        eprintln!(
+            "{}: {total_errors} differences / {count} words",
+            dir.display()
+        );
+        ensure!(total_errors == 0, "merged weights differ from Forge");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires ANIMA_MODELS and ANIMA_LORA for a native adapter"]
     fn native_projection() -> Result<()> {
         use anima_loader::{Weights, load_lora};
         use std::path::PathBuf;
+        if let Some(dirs) = std::env::var_os("ANIMA_MERGE_REFERENCES") {
+            for dir in std::env::split_paths(&dirs) {
+                check_merged_block(&dir)?;
+            }
+        }
         let root = PathBuf::from(std::env::var("ANIMA_MODELS")?);
         let path = PathBuf::from(std::env::var("ANIMA_LORA")?);
         let w = Weights::open(&root.join("Stable-diffusion/anima-base-v1.0.safetensors"))?;

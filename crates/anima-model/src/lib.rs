@@ -156,6 +156,48 @@ impl PreparedRequest {
     }
 }
 
+// Limit sharing to the ten dense projections actually used by the SM89
+// block. The loader separately checks the index, target shape and rank.
+fn sage_lora_target(key: &str) -> bool {
+    let Some((index, suffix)) = key.strip_prefix("blocks.").and_then(|k| k.split_once('.')) else {
+        return false;
+    };
+    index.parse::<usize>().is_ok()
+        && matches!(
+            suffix,
+            "self_attn.q_proj.weight"
+                | "self_attn.k_proj.weight"
+                | "self_attn.v_proj.weight"
+                | "self_attn.output_proj.weight"
+                | "cross_attn.q_proj.weight"
+                | "cross_attn.k_proj.weight"
+                | "cross_attn.v_proj.weight"
+                | "cross_attn.output_proj.weight"
+                | "mlp.layer1.weight"
+                | "mlp.layer2.weight"
+        )
+}
+
+#[test]
+fn only_dense_dit_projections_accept_sage_lora() {
+    for key in [
+        "blocks.0.cross_attn.q_proj.weight",
+        "blocks.39.mlp.layer2.weight",
+    ] {
+        assert!(sage_lora_target(key));
+    }
+    for key in [
+        "llm_adapter.blocks.0.self_attn.k_proj.weight",
+        "blocks.0.mlp.layer1.bias",
+        "blocks.2.adaln_modulation_mlp.1.weight",
+        "blocks.0.self_attn.q_norm.weight",
+        "blocks.x.mlp.layer1.weight",
+        "model.layers.0.self_attn.k_proj.weight",
+    ] {
+        assert!(!sage_lora_target(key));
+    }
+}
+
 pub struct Engine<B: Backend> {
     adaptive: Option<AdaptiveSage>,
     // Drop backend-specific resources before releasing their owning backend.
@@ -294,8 +336,8 @@ impl<B: Backend> Engine<B> {
     /// Call again for a new request, even if dimensions and prompts are unchanged.
     pub fn prepare_precision(&mut self, req: &Request) -> Result<Plan> {
         if self.adaptive.is_some() {
-            let reason = if self.net.has_lora() {
-                Some("Sage does not support adapters")
+            let reason = if self.net.needs_adapter_fallback() {
+                Some("Sage requires offline merged dense DiT projection LoRA")
             } else if (req.width, req.height) != (512, 512) {
                 Some("Sage requires a 512x512 request")
             } else if req.cfg == 1. {
@@ -326,7 +368,7 @@ impl<B: Backend> Engine<B> {
         self.adaptive
             .as_mut()
             .is_some_and(|choice| !choice.reuse(input))
-            && !self.net.has_lora()
+            && !self.net.needs_adapter_fallback()
     }
     fn short_condition(&self, prompt: &str) -> Result<bool> {
         if let Some((_, cond)) = self.conditions.iter().find(|(p, _)| p == prompt) {
@@ -354,7 +396,8 @@ impl<B: Backend> Engine<B> {
                 .gpu
                 .sage_pipeline(&self.net.dit, self.net.decoder())
             {
-                Ok(pipeline) => {
+                Ok(mut pipeline) => {
+                    pipeline.replace_merged(self.net.merged_dit.clone());
                     self.sage = Some(pipeline);
                     self.net.plan = choice.mixed;
                 }
@@ -387,6 +430,10 @@ impl<B: Backend> Engine<B> {
     pub fn trim(&self) -> Result<()> {
         self.net.gpu.trim()
     }
+    /// Unique matrices with an active, nonzero offline merge.
+    pub fn merged_matrices(&self) -> usize {
+        self.net.merged_matrices()
+    }
     /// Replaces all active adapters atomically. Empty input unloads them.
     pub fn set_loras(&mut self, adapters: &[(PathBuf, f32)]) -> Result<Vec<AdapterReport>> {
         self.configure_loras(adapters, false)
@@ -401,8 +448,8 @@ impl<B: Backend> Engine<B> {
         merge: bool,
     ) -> Result<Vec<AdapterReport>> {
         ensure!(
-            self.sage.is_none() || self.adaptive.is_some() || adapters.is_empty(),
-            "SageAttention does not support LoRA"
+            self.sage.is_none() || self.adaptive.is_some() || adapters.is_empty() || merge,
+            "SageAttention does not support online LoRA"
         );
         let mut reports = vec![];
         let mut loaded = vec![];
@@ -430,18 +477,33 @@ impl<B: Backend> Engine<B> {
             });
             loaded.push(l);
         }
+        let share_dit = merge
+            && (self.sage.is_some() || self.adaptive.is_some())
+            && reports.iter().all(|r| r.unmatched.is_empty())
+            && loaded
+                .iter()
+                .flat_map(|l| &l.layers)
+                .all(|l| sage_lora_target(&l.name));
+        ensure!(
+            self.sage.is_none() || self.adaptive.is_some() || adapters.is_empty() || share_dit,
+            "SageAttention LoRA requires fully matched dense DiT projections"
+        );
         // A failed switch leaves the old adapters and precision untouched.
         // Build the proposed deltas under the fallback weight policy.
         let previous = self.net.plan;
         if let Some(choice) = &self.adaptive {
             self.net.plan = choice.base;
         }
-        let result = self.net.set_loras(loaded, merge);
+        let result = self.net.set_loras(loaded, merge, share_dit);
         self.net.plan = previous;
         result?;
         self.clear_prepared_precision();
-        if self.net.has_lora() {
-            self.select_sage(Some("Sage does not support adapters"));
+        if self.net.needs_adapter_fallback() {
+            self.select_sage(Some(
+                "Sage requires offline merged dense DiT projection LoRA",
+            ));
+        } else if let Some(sage) = self.sage.as_mut() {
+            sage.replace_merged(self.net.merged_dit.clone());
         }
         self.conditions.clear();
         Ok(reports)

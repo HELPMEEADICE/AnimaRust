@@ -4,6 +4,9 @@
 
 ### 混合精度开发版
 
+- CUDA SM89 的 BF16 Sage 支持在标准版及 2.9B 上离线合并 DiT 投影 LoRA。CLI 报告有序适配器、强度、合并方式和生效矩阵数。四组单、双 LoRA 的 244 个节点逐字节一致，见[合并测量](docs/forge-precision.md)。
+- 显式 FP16 在 CUDA、Vulkan 上新增四种大分辨率自由采样验证。Vulkan 对实测 RTX 4080 SUPER 默认使用双行调制，投影舍入有独立开关。CUDA DiT 和 Wan 共用一份同流 Lt 工作区。
+
 - Sage 的 DiT 与 Wan 解码器在同一流上共享 cuBLASLt 工作区。五组自由采样逐字节一致，引擎常驻分配减少 32 MiB，未测得稳定提速。
 
 - RTX 4080 SUPER Vulkan 为双分支时间调制使用独立的两行投影内核。两轮交错测试各 40 张热图，开启后中位耗时减少 19.58 ms。

@@ -50,6 +50,7 @@ pub(crate) struct Network<B: Backend> {
     cache: RefCell<HashMap<String, B::Buf>>,
     adapters: HashMap<String, Vec<Delta<B::Buf>>>,
     merged: HashMap<String, B::Buf>,
+    pub merged_dit: anima_tensor::MergedDit,
     host: RefCell<HashMap<String, Vec<half::f16>>>,
     scratch: RefCell<Vec<half::f16>>,
     pub cpu_offload: bool,
@@ -79,6 +80,7 @@ impl<B: Backend> Network<B> {
             cache: RefCell::default(),
             adapters: HashMap::new(),
             merged: HashMap::new(),
+            merged_dit: Default::default(),
             host: RefCell::default(),
             scratch: RefCell::default(),
             cpu_offload: false,
@@ -124,7 +126,7 @@ impl<B: Backend> Network<B> {
             &self.dit
         }
     }
-    pub fn set_loras(&mut self, loras: Vec<Lora>, merge: bool) -> Result<()> {
+    pub fn set_loras(&mut self, loras: Vec<Lora>, merge: bool, share_dit: bool) -> Result<()> {
         let mut adapters: HashMap<String, Vec<Delta<B::Buf>>> = HashMap::new();
         let mut groups: HashMap<String, Vec<anima_loader::Layer>> = HashMap::new();
         for lora in loras {
@@ -161,6 +163,7 @@ impl<B: Backend> Network<B> {
                 });
             }
         }
+        let mut merged_dit = HashMap::new();
         let mut merged = HashMap::new();
         for (name, layers) in groups {
             let source = self.source(&name);
@@ -178,6 +181,12 @@ impl<B: Backend> Network<B> {
                 self.plan.mixed_dit
             };
             let combined = crate::merge::merge(&base, &layers, mixed)?;
+            if share_dit {
+                // Keep one immutable temporary. Only the selected precision
+                // uploads it, avoiding two full sets of device projections.
+                merged_dit.insert(name, combined);
+                continue;
+            }
             let weight = if text && self.plan.float_text {
                 self.gpu.upload(&combined.to_f32_vec())?
             } else {
@@ -185,11 +194,18 @@ impl<B: Backend> Network<B> {
             };
             merged.insert(name, weight);
         }
+        if !self.merged_dit.is_empty() || !merged_dit.is_empty() {
+            self.clear_cache();
+        }
+        self.merged_dit = merged_dit.into();
         self.merged = merged;
         self.adapters = adapters;
         Ok(())
     }
-    pub fn has_lora(&self) -> bool {
+    pub fn merged_matrices(&self) -> usize {
+        self.merged.len() + self.merged_dit.len()
+    }
+    pub fn needs_adapter_fallback(&self) -> bool {
         !self.adapters.is_empty() || !self.merged.is_empty()
     }
     pub fn clear_cache(&self) {
@@ -493,6 +509,9 @@ impl<B: Backend> Network<B> {
             project_text(&w, &mut biased)?
         } else {
             let w = self.cached(&name, || {
+                if let Some(data) = self.merged_dit.get(&name) {
+                    return self.gpu.weight(data);
+                }
                 if self.cpu_offload {
                     let mut host = self.host.borrow_mut();
                     if let Some(data) = host.get(&name) {
