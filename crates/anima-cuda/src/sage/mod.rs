@@ -530,6 +530,31 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires an SM89 CUDA device"]
+    fn zero_value_channels_are_finite() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        if ctx.compute_capability()? != (8, 9) {
+            eprintln!("Sage zero-channel check requires SM89");
+            return Ok(());
+        }
+        let stream = ctx.default_stream();
+        let module = ctx.load_module(Ptx::from_src(generated_ptx()))?;
+        for n in [512, 687, 1024] {
+            let shape = Shape::checked(1, 128, n)?;
+            let q = stream.alloc_zeros::<u16>(128 * 2048)?;
+            let kv = stream.alloc_zeros::<u16>(n * 2048)?;
+            let (y, _) = execute(&module, None, shape, Mode::Check, [&q, &kv, &kv])?;
+            let words = stream.clone_dtoh(&y)?;
+            assert!(
+                words.iter().all(|x| x & 0x7fff == 0),
+                "N={n}, first={:04x}",
+                words[0]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bound_sage_offsets() {
         for (b, m, n) in [
             (0, 1, 1),

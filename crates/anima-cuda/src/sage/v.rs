@@ -17,7 +17,7 @@ pub fn ptx() -> String {
 )
 {
     .shared .align 4 .u32 warp_peaks[64];
-    .reg .pred %p;
+    .reg .pred %p, %zero;
     .reg .b16 %pair<2>;
     .reg .u32 %b,%h,%d,%bh,%channel,%thread,%n,%warp,%sm,%addr;
     .reg .u32 %a,%r,%j,%source,%maximum,%pack,%v<16>,%u<4>;
@@ -97,7 +97,11 @@ pub fn ptx() -> String {
     mul.rn.ftz.f32 %lo,%amax,%inv;
     @%p st.global.f32 [%scale+{}],%lo;
     rcp.approx.ftz.f32 %factor,%amax;
-    mul.rn.ftz.f32 %factor,%factor,%limit;"#,
+    mul.rn.ftz.f32 %factor,%factor,%limit;
+    // A zero output scale (including values flushed to zero) cannot
+    // represent any contribution. Avoid zero times infinity before E4M3.
+    setp.eq.ftz.f32 %zero, %lo, 0f00000000;
+    @%zero mov.f32 %factor, 0f00000000;"#,
             d * 32,
             d * 4
         )
@@ -142,7 +146,7 @@ const TAIL: &str = r#"
 .reqntid 256, 1, 1
 {
     .shared .align 4 .u32 tail_peaks[8];
-    .reg .pred %p;
+    .reg .pred %p, %zero;
     .reg .b16 %pair;
     .reg .u32 %b, %h, %d, %bh, %channel, %thread, %n, %padded;
     .reg .u32 %s, %j, %a, %z, %maximum, %sm, %addr;
@@ -209,6 +213,10 @@ V_MERGE:
     @%p st.global.f32 [%scale], %lo;
     rcp.approx.ftz.f32 %factor, %amax;
     mul.rn.ftz.f32 %factor, %factor, %limit;
+    // A zero output scale (including values flushed to zero) cannot
+    // represent any contribution. Avoid zero times infinity before E4M3.
+    setp.eq.ftz.f32 %zero, %lo, 0f00000000;
+    @%zero mov.f32 %factor, 0f00000000;
 
     // A thread writes one pair. Interleave pairs from each half of a
     // 16-token packet, padding the final packet with zero-valued inputs.
