@@ -2,6 +2,12 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A71 与 A70c 双端实测
+
+主线 `116170f` 已合入大图八通道量化。4 组 220 项与 Forge 默认 BF16 参考全等，225 个文件与 A68s 完全相同。两组第二张的 V 量化 CUDA Event 合计分别从 101.48、183.00 降到 18.39、36.54 ms。参考采集、合计时间与限制见[设备计时](docs/performance-optimization.md)。A69 开发包为旧冻结点。
+
+Vulkan 融合修订在 `experiment/a70-vk-large` 的 `f1260d8`，修复计划兼容与图像计数生命周期。A70c 的 110 个节点达标，130 份原生张量与两张 PNG 同 A70b。时间戳记录见[实测](docs/vulkan-epilogues.md)。继续保留 A70b 关闭组异常。A73 独立工作树的 20 个固定样例与 `legacy-long-a73-{0,1}` 真实轨迹均通过，仍依赖完整补偿。A74、A75、A76、A78 已编译，尚需整网、实卡和性能结果区分保留与淘汰。A77 读旧正支 15 投影，双支待独立采集。
+
 ## 2027-01-01 A69 完整回归及后续隔离实验
 
 更新时主线 `7f38599`，解压程序来自冻结的 `e17f181`。[A69](docs/release-a69.md)三种 Windows 程序、源码 ZIP 复核通过。8 次隔离出图、65 条自由采样、3823 个节点通过，884 步 latent 全等。新增 `tools/release_matrix.py` 以 A62 历史矩阵和 A68s 大图的 4243 个张量、65 张 PNG 和 9 份指标 CSV 为基线，全清单文件一致。原始报告 `artifacts/mp/nvme/audit-zip69-inventory.json`，未发布稳定版本。主线格式、Clippy、72 个常规 Rust 测试和 169 个 Python 开发工具测试已通过。
