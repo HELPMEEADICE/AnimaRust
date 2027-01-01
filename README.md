@@ -20,7 +20,7 @@ Rust 分步调用时，先用 `prepare_precision(&request)` 选择精度。相�
 
 标准版的 DPM++ 2M、Euler、Euler A 各跑 12、20、28 步，**567 个节点均与独立 Forge 参考逐字节一致**，包含 180 步 latent、VAE 和 RGB。详见[逐层验证](docs/numerical-validation.md)、[解码器](docs/sage-vae.md)、[内核映射](docs/forge-precision.md)与[性能实测](docs/benchmark.md)。2.9B 预览版和 Silvermoon 另有 [6 组 40 层轨迹](docs/benchmark/sage-40-a53.csv)，450 个节点与各自的 Forge 参考逐字节一致。仅验证这些实际输入和硬件。
 
-A62 之后的源代码另支持[显式 Sage 大尺寸实验](docs/sage-validation.md)。在标准模型与高显存模式下使用 `--attention sage` 可运行 768²、1024²、832×1216、1216×832。四个 12 步样例均通过，48 步 latent 完全一致。
+A68 起，标准版 28 层 SM89 高显存模式在 768²、1024²、832×1216、1216×832 也可[自动启用 Sage](docs/sage-validation.md)。要求引擎创建时可用显存至少 12 GiB、DPM++ 2M Normal、无 LoRA，保留短条件和合批 CFG 要求。四份 12 步自由采样的 220 项均与 Forge 逐字节一致，含 48 步 latent。A62 历史开发包不含此项。
 
 Vulkan、其他 GPU、量化、在线或未完全匹配的 LoRA、长条件、串行 CFG、DPM SDE 及其他尺寸沿用原混合策略，设备支持时使用 FP16 注意力。每图 JSON 的 `precision` 包含生效的策略、内核和回退原因。显式 `--attention sage` 遇到不支持的设备、尺寸或适配器时会报错。要重放先前的[显式 FP16 矩阵](docs/mixed-matrix.md)，使用 `--precision auto --attention fp16`。512×384、Shift 3 的加权长提示，CUDA 与 Vulkan 的 48 个去噪 latent 与 Forge FP16 参考逐字节一致。
 

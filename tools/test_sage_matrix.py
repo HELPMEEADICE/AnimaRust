@@ -408,6 +408,10 @@ class SageMatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "512x512"):
                 sage.command(self.exe, self.ref, meta)
             argv = sage.command(self.exe, self.ref, meta, large=True)
+            auto = sage.command(self.exe, self.ref, meta, "auto", large=True, large_auto=True)
+            self.assertEqual(auto[auto.index("--attention") + 1], "auto")
+            with self.assertRaises(ValueError):
+                sage.command(self.exe, self.ref, meta, "sage", large=True, large_auto=True)
             for flag, value in (("--width", str(w)), ("--height", str(h)), ("--attention", "sage")):
                 self.assertEqual(argv[argv.index(flag) + 1], value)
             sage.stage_shapes(meta, 28)

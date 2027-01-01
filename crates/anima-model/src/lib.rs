@@ -114,10 +114,27 @@ pub struct AdapterReport {
 struct AdaptiveSage {
     base: Plan,
     mixed: Plan,
+    // Snapshot before the engine allocates device weights. Rechecking free
+    // memory after loading them would oscillate between plans on each image.
+    initial_free: Option<u64>,
     prepared: Option<PreparedRequest>,
 }
 
 impl AdaptiveSage {
+    fn geometry(&self, w: usize, h: usize, merged: bool) -> Option<&'static str> {
+        if (w, h) == (512, 512) {
+            None
+        } else if !anima_tensor::supported_sage_size(w, h) {
+            Some("unsupported Auto Sage image size")
+        } else if self.mixed.dit_blocks != Some(28) || merged {
+            Some("large Auto Sage requires 28 blocks without LoRA")
+        } else if self.initial_free.is_none_or(|n| n < 12 << 30) {
+            Some("large Auto Sage requires 12 GiB free at engine creation")
+        } else {
+            None
+        }
+    }
+
     fn reuse(&mut self, input: ComponentInput<'_>) -> bool {
         // An unrelated component call starts fresh. Do not let a later
         // operation accidentally resume an earlier request's selection.
@@ -285,6 +302,7 @@ impl<B: Backend> Engine<B> {
                 None
             } else {
                 Some(AdaptiveSage {
+                    initial_free: net.gpu.available_bytes(),
                     base: net.plan,
                     mixed: Plan {
                         dit_blocks: Some(depth),
@@ -337,11 +355,17 @@ impl<B: Backend> Engine<B> {
     /// Matching standalone prompt and latent operations reuse this selection.
     /// Call again for a new request, even if dimensions and prompts are unchanged.
     pub fn prepare_precision(&mut self, req: &Request) -> Result<Plan> {
-        if self.adaptive.is_some() {
+        if let Some(choice) = &self.adaptive {
             let reason = if self.net.needs_adapter_fallback() {
                 Some("Sage requires offline merged dense DiT projection LoRA")
-            } else if (req.width, req.height) != (512, 512) {
-                Some("Sage requires a 512x512 request")
+            } else if let Some(reason) =
+                choice.geometry(req.width, req.height, !self.net.deferred.is_empty())
+            {
+                Some(reason)
+            } else if (req.width, req.height) != (512, 512)
+                && (req.sampler, req.scheduler) != (Sampler::Dpm2m, Scheduler::Normal)
+            {
+                Some("large Auto Sage requires DPM++ 2M Normal")
             } else if req.cfg == 1. {
                 Some("Sage requires two CFG branches")
             } else if req.sampler == Sampler::DpmSde {
@@ -361,8 +385,6 @@ impl<B: Backend> Engine<B> {
     }
     fn bind_sage_size(&mut self, width: usize, height: usize) -> Result<()> {
         if self.sage.is_some() {
-            // The adaptive policy still falls back for all larger images.
-            // They require an explicit request for the experimental pipeline.
             ensure!(
                 anima_tensor::supported_sage_size(width, height),
                 "unsupported Sage image size {width}x{height}"
@@ -632,10 +654,10 @@ impl<B: Backend> Engine<B> {
                 && z.iter().all(|v| v.is_finite()),
             "invalid VAE input"
         );
-        if self.standalone(ComponentInput::Latent(width, height)) {
-            self.select_sage(
-                ((width, height) != (512, 512)).then_some("Sage requires a 512x512 request"),
-            );
+        if self.standalone(ComponentInput::Latent(width, height))
+            && let Some(choice) = &self.adaptive
+        {
+            self.select_sage(choice.geometry(width, height, !self.net.deferred.is_empty()));
         }
         self.bind_sage_size(width, height)?;
         self.net.gpu.profile_label("image.begin");
@@ -936,6 +958,7 @@ mod sage_trace_tests {
         };
         let req = Request::default();
         let mut choice = AdaptiveSage {
+            initial_free: None,
             base: policy.resolve(caps, false)?,
             mixed: PrecisionPolicy {
                 attention: Attention::Sage,
@@ -944,6 +967,21 @@ mod sage_trace_tests {
             .resolve(caps, false)?,
             prepared: None,
         };
+        assert_eq!(choice.geometry(512, 512, true), None);
+        choice.mixed.dit_blocks = Some(28);
+        for (w, h) in [(768, 768), (1024, 1024), (832, 1216), (1216, 832)] {
+            choice.initial_free = None;
+            assert!(choice.geometry(w, h, false).is_some());
+            choice.initial_free = Some((12 << 30) - 1);
+            assert!(choice.geometry(w, h, false).is_some());
+            choice.initial_free = Some(12 << 30);
+            assert_eq!(choice.geometry(w, h, false), None);
+            assert!(choice.geometry(w, h, true).is_some());
+            choice.mixed.dit_blocks = Some(40);
+            assert!(choice.geometry(w, h, false).is_some());
+            choice.mixed.dit_blocks = Some(28);
+        }
+        assert!(choice.geometry(1664, 608, false).is_some());
         assert!(!choice.reuse(Latent(512, 512)));
         for input in [Latent(512, 384), Prompts("", "other")] {
             choice.prepared = Some(PreparedRequest::new(&req));

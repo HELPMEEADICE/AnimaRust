@@ -127,3 +127,15 @@ Remove-Item Env:ANIMA_SAGE_TRACE
 & $py -I -B tools/forge_precision.py --forge $forge --out $ref --profile default --solver dpmpp-2m --steps 12 --seed 1234 --shift 1 --width 768 --height 768 --dispatch --sage --block-inputs
 & $py -I -B tools/sage_matrix.py --large --dit-blocks 28 --attention sage --benchmark-config $config --exe $cli --inputs $inputs --references $ref --out $fresh
 ```
+
+## A68 大尺寸 Auto 核对
+
+同一组四份 Forge 原始参考、未改的 `tools/fp16-flow.json`、真实双分支、独立 CPU 随机源与种子 1234，DPM++ 2M Normal，12 步，CFG 4，shift 1，标准 28 层无 LoRA。A68r 两个方形各 55/55 全等，矩形各 53/55。A68s 四组各 55/55，含 48 个 latent 与全部 VAE、RGB。两组原始记录在 `artifacts/mp/nvme/sage-matrix-large-a68r`、`sage-matrix-large-a68s`。A68s 双端程序 SHA256 为 `2735619dafbf2f9ad53418dd3163217b8f9f63bb3d2105da0ca2ddee998f24b8`，后者 metrics.csv 为 `7fedfe6d1eb8c2be076f9c339651f194324d60d4944457524547a603cdefce56`。独立解码过程见[逐层记录](sage-vae.md)。
+
+```powershell
+& $py -I -B tools/sage_matrix.py --large-auto --attention auto --dit-blocks 28 --benchmark-config $config --exe $cli --inputs $inputs --references $ref --out $fresh
+```
+
+`--large-auto` 要求运行时实际启用 SM89 BF16、INT8 QK、FP8 V 和正确的高宽。回退将使检查失败。原 `--large --attention sage` 和 512² 验证独立保留。大图 Auto 选择在引擎初始化时读取一次可用显存，12 GiB 是本轮保守的自动选择门槛，同机标准 1024² CUDA-only 的连续进程整卡峰值为 9055 MiB。尚未验证 12 GiB 物理显卡，不保证并发进程下显存充足。
+
+[三轮逐图汇总](benchmark/sage-large-a68.csv)保留 12 条轨迹的初始参考摘要、CLI 摘要与指标摘要。各尺寸在三轮使用相同的 Forge 清单。另用 `sage_large_auto` 在实卡上验证新建引擎、同提示与尺寸下的采样器回退、离线 LoRA 触发的尺寸回退和卸载恢复。

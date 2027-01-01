@@ -229,3 +229,68 @@ fn sage_spatial_cache() -> Result<()> {
     );
     Ok(())
 }
+
+/// Exercise default selection and a fallback without changing the prompt or
+/// the image dimensions. A prepared fallback must not leak into the next draw.
+#[test]
+#[ignore = "requires SM89, 12 GiB free, standard BF16 weights and a matching DiT LoRA"]
+fn sage_large_auto() -> Result<()> {
+    let gpu = Cuda::new(0)?;
+    if !gpu.capabilities().native_bf16 || gpu.available_bytes().is_none_or(|n| n < 12 << 30) {
+        eprintln!("SKIP sage_large_auto: requires SM89 and 12 GiB free");
+        return Ok(());
+    }
+    let model = PathBuf::from(env::var("ANIMA_MODEL")?);
+    let text = PathBuf::from(env::var("ANIMA_TEXT")?);
+    let vae = PathBuf::from(env::var("ANIMA_VAE")?);
+    let lora = PathBuf::from(env::var("ANIMA_LORA")?);
+    let mut engine = Engine::open(gpu, &model, Some(&text), Some(&vae), Memory::Auto)?;
+    let req = Request {
+        prompt: "a red cabin, pine forest, snow".into(),
+        negative: "blurry".into(),
+        width: 768,
+        height: 768,
+        seed: 1234,
+        steps: 2,
+        sampler: Sampler::Dpm2m,
+        scheduler: Scheduler::Normal,
+        ..Default::default()
+    };
+    ensure!(engine.memory_mode() == Memory::High);
+    ensure!(engine.prepare_precision(&req)?.sage);
+    let reference = draw(&mut engine, &req)?.0;
+    let other = Request {
+        sampler: Sampler::Euler,
+        ..req.clone()
+    };
+    let fallback = engine.prepare_precision(&other)?;
+    ensure!(
+        !fallback.sage && fallback.auto_fallback.is_some() && fallback.sage_resolution.is_none()
+    );
+    engine.encode_prompts(&req.prompt, &req.negative, None)?;
+    ensure!(!engine.precision().sage && !engine.precision().source_text_weights);
+    ensure!(
+        draw(&mut engine, &req)?.0 == reference,
+        "stale text after fallback"
+    );
+    let report = engine.merge_loras(&[(lora, 0.6)])?;
+    ensure!(report[0].matched > 0 && report[0].unmatched.is_empty());
+    ensure!(!engine.prepare_precision(&req)?.sage);
+    let small = Request {
+        width: 512,
+        height: 512,
+        ..req.clone()
+    };
+    ensure!(engine.prepare_precision(&small)?.sage);
+    engine.set_loras(&[])?;
+    ensure!(
+        draw(&mut engine, &req)?.0 == reference,
+        "large Auto changed after unloading LoRA"
+    );
+    drop(engine);
+    ensure!(
+        draw(&mut open(Cuda::new(0)?)?, &req)?.0 == reference,
+        "large Auto differs from explicit Sage"
+    );
+    Ok(())
+}

@@ -18,3 +18,5 @@
 - Auto 的 Sage 决策在请求阶段完成。精度切换须同时作废文本、条件、权重与 KV 缓存。调用 `engine.prepare_precision(req)` 查看生成前的实际选择。历史显式 FP16 对照固定 `--attention fp16`，默认 BF16 对照用 `tools/sage_matrix.py --attention auto` 并核验真实 Sage 路由。两条参考不可混用。
 
 - A62 之后的四种大尺寸先用显式 `--attention sage` 验收。运行 `tools/sage_matrix.py --large` 时参考须带 `--dispatch`，禁止混入 512 参考。大尺寸 K 归约另用 `tools/sage_large_shapes.py` 检查，真实首块可对 `diag/sage` 运行 `check_sage`。相同词元数的横竖图必须重建 RoPE，查询头步幅和有效行数不可混用。实卡切换测试为 `sage_spatial_cache`。
+
+- 大图 Auto 走 `tools/sage_matrix.py --large-auto --attention auto`。明确区分 28 层 DPM++ 2M Normal 无 LoRA 的 Auto 门槛和显式 Sage。矩形固定解码用 `check_sage_vae.py --large-reference ... --require-seams`，保留两边各自的边缘行。相同种子和逐层比较均不得向自由采样回填参考数据。

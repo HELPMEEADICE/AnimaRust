@@ -8,6 +8,7 @@ digests. The validated profile covers all ten dense projections per block.
 Each run covers one DiT depth. --dit-blocks can pin it in advance.
 The default scope remains 512x512. --large is an independent, explicit
 Sage experiment on the standard 28-block model with Forge --dispatch.
+--large-auto --attention auto requires the same kernels via default selection.
 """
 
 import argparse
@@ -278,7 +279,7 @@ def stage_shapes(meta, depth):
     exact("root stages and shapes", meta["shapes"], expected)
 
 
-def command(exe, folder, meta, attention="sage", *, large=False):
+def command(exe, folder, meta, attention="sage", *, large=False, large_auto=False):
     if attention not in ("auto", "sage"):
         raise ValueError("Sage validation requires --attention auto or sage")
     check_sage_forge(meta)
@@ -287,11 +288,13 @@ def command(exe, folder, meta, attention="sage", *, large=False):
     size = a["width"], a["height"]
     if any(type(v) is not int for v in size):
         raise ValueError("Expected integer image dimensions")
+    if large_auto and (not large or attention != "auto"):
+        raise ValueError("The Auto large geometry check requires Auto attention")
     if large:
-        if (size not in LARGE_RESOLUTIONS or attention != "sage" or a["lora"]
+        if (size not in LARGE_RESOLUTIONS or attention != ("auto" if large_auto else "sage") or a["lora"]
                 or (a["steps"], a["sampler"], a["scheduler"], a["cfg"], a["shift"]) !=
                    (12, "dpmpp-2m", "normal", 4., 1.) or a.get("dispatch") is not True):
-            raise ValueError("--large requires a supported large resolution, --attention sage, Forge --dispatch, "
+            raise ValueError("Expected a supported large resolution, matching attention, Forge --dispatch, "
                              "12-step DPM++ 2M Normal, CFG 4, shift 1 and no LoRA")
         models = Path(a["forge"]) / "models"
         exact("standard Forge model paths", meta["models"], [str((models / f).resolve()) for f in forge_bench.FILES])
@@ -450,8 +453,7 @@ def preflight(ref, meta, benchmark, cache):
 
 
 def check_large_cli(stats, meta, depth):
-    # The paired timing validator deliberately requires 512x512. This separate
-    # experimental profile must authenticate the actual width and height.
+    # Both explicit Sage and Auto must report this exact geometry and route.
     w, h = meta["args"]["width"], meta["args"]["height"]
     if (w, h) not in LARGE_RESOLUTIONS or depth != 28:
         raise ValueError("Expected a standard 28-block large resolution experiment")
@@ -513,7 +515,8 @@ def run_case(args, ref, folder, config, benchmark, cache, expected_depth=None):
         job["manifest_sha256"] = digest
         json.dumps(meta, allow_nan=False)
         large = config.get("large", False)
-        argv = command(args.exe, folder, meta, config["attention"], large=large)
+        argv = command(args.exe, folder, meta, config["attention"], large=large,
+                       large_auto=config.get("large_auto", False))
         job.update(args=meta["args"], forge_precision=meta["precision"],
                    forge_attention=meta["attention"], sm=meta["sm"])
         checks = preflight(ref, meta, benchmark, cache)
@@ -562,10 +565,11 @@ def run(args):
     limits, limits_sha = read(matrix.LIMITS)
     benchmark, config_sha = read(args.benchmark_config) if args.benchmark_config else (None, None)
     depth = getattr(args, "dit_blocks", None)
-    large = getattr(args, "large", False)
+    large_auto = getattr(args, "large_auto", False)
+    large = getattr(args, "large", False) or large_auto
     if large:
-        if depth not in (None, 28) or args.attention != "sage":
-            raise ValueError("--large requires --attention sage and the 28-block model")
+        if depth not in (None, 28) or args.attention != ("auto" if large_auto else "sage"):
+            raise ValueError("Large checks require 28 blocks and a matching --attention mode")
         depth = 28
     config = dict(backend="cuda", precision="auto", attention=args.attention, memory="high",
                   requested_dit_blocks=depth,
@@ -575,6 +579,8 @@ def run(args):
                   model_digest_source="benchmark config" if benchmark else "current files only")
     if large:
         config["large"] = True
+        if large_auto:
+            config["large_auto"] = True
     if not args.verify_only:
         config.update(exe=str(args.exe), exe_sha256=sha256(args.exe),
                       inputs=str(args.inputs), inputs_sha256=sha256(args.inputs))
@@ -638,7 +644,10 @@ def main():
                    help="Require one depth. By default the first valid checkpoint determines it.")
     p.add_argument("--attention", choices=("auto", "sage"), default="sage",
                    help="Both modes require the actual CUDA SM89 Sage pipeline, including auto")
-    p.add_argument("--large", action="store_true",
+    geometry = p.add_mutually_exclusive_group()
+    geometry.add_argument("--large-auto", action="store_true",
+                          help="Require --attention auto to select the full large 28-block Sage pipeline.")
+    geometry.add_argument("--large", action="store_true",
                    help="Separate --attention sage experiment on 768x768, 1024x1024, 832x1216 or 1216x832. "
                         "Use Forge --dispatch, standard 28 blocks and 12-step DPM++ 2M Normal.")
     p.add_argument("--verify-only", action="store_true", help="Check references only, CPU, no Rust commands")
