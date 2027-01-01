@@ -12,6 +12,8 @@ Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的
 
 **Auto 仍在验收中。** 本机 RTX 4080 SUPER 上，无精度参数的 Forge 使用 BF16 和 SageAttention。当前原生混合路径对应实测的 Forge 显式 FP16、PyTorch 注意力配置，保留 FP32 文本矩阵、DiT 残差、采样和 VAE 注意力。512²、12 步的标准版显式 FP16 参考，双端均通过了 DPM++ 2M 合批与串行、Euler、Euler A 和单 LoRA 五组回归。请查看[逐层结果](docs/mixed-matrix.md)、[Forge 精度映射](docs/forge-precision.md)和[性能实测](docs/performance-optimization.md)。
 
+另在 512×384、Shift 3、串行 CFG 4 的两组加权长提示测试中，CUDA 与 Vulkan 的 48 个去噪 latent 与独立 Forge FP16 参考逐字节一致。详见 [Auto 长文本回归](docs/mixed-matrix.md)。
+
 | 选项 | 行为 |
 |---|---|
 | `--precision auto` | 默认。设备支持时用 FP16 分块注意力、半精度打包的 MLP 和卷积输入 |

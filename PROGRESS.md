@@ -2,6 +2,10 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 混合精度 A31
+
+提交 `8eac377`。A24、A25 保留两次长提示失败。A26 至 A32 的 40 层回放从 61 处差异降至 0，A28 出现非有限值，禁止采用无符号指数。完整数据见[长提示矩阵](docs/mixed-matrix.md)。A31 自由采样 CUDA 和 Vulkan 共四组全过，48 步 latent 全等。A31 格式、clippy 和工作区测试通过。CPU RNG 零符号修复在 `6128031`，已同步构建 benchmark_inputs。所有失败记录仍在，原始大文件自 A24 起使用 `artifacts/mp/large`。下一步继续硬件、Precise 和归档复验，优先采集中间量并实现本机 SM89 BF16/SageAttention2，实测 cuBLASLt 计划缓存。A20 包不含本次改动。
+
 ## 2027-01-01 混合精度 A23
 
 提交 `2b1488b`。A20 包已验证，见[清单与校验](docs/release-a20.md)。原有精确模式基线未改。A21 至 A23 的 [Shift 3 长提示](docs/mixed-matrix.md) 引入独立 Forge 参考，修正 CUDA M=768 的投影归约与长 Qwen GQA。A23 双端 4 个文本实卡测试和两个混合测试通过。格式、clippy 与工作区测试通过。CUDA 110/110 个节点通过，106 个同字节。Vulkan 两组仍超限，首层 Qwen 注意力差两个值，适配器自注意力和末层投影待修复。详见 `artifacts/mp/x23-vulkan` 与 `artifacts/mp-matrix-v23`。A23 初版语法错误记录于 `text-a23.log`，修正后见 `text-a23b.log`。

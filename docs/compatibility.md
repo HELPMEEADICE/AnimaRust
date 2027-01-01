@@ -61,3 +61,4 @@ Turbo 使用内置文本编码器及 VAE，512×512，8 步，CFG 1，seed 1234�
 | Anima-2.9B-preview-v1 | `fp16-29b` | 63.11 | 63.16 |
 | Silvermoon Mix Anima Evolved v23 2.9B BF16 | `fp16-community` | 63.74 | 63.72 |
 | 标准 + jinchi 0.6 + BlueArchiveStyleB1 0.35 | `fp16-multi` | 63.50 | 63.55 |
+A31 标准版长提示实测覆盖 687 个 Qwen 词元和 781 个 T5 词元，Shift 3，显式 FP16，双端各两组自由采样通过。详见[长文本回归](mixed-matrix.md)。BF16/SageAttention2、其他头尺寸和其他设备尚需独立验证。

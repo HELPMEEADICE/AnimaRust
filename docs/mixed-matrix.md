@@ -112,3 +112,19 @@ A15 在此基础上改进解码器。双端合批 DPM++ 2M [完整 110 节点](b
 
 - [A20 包](benchmark/mp-matrix-v20-long.csv) 四组均超限。CUDA 首块 Q 投影有 15139 个元素不同。[A21](benchmark/mp-matrix-v21.csv) 和 [A22](benchmark/mp-matrix-v22.csv) 将混合 DiT 的 M=768 方阵投影改成无拆分累加，首块 Q 全等，长提示仍超限。诊断模式 `ANIMA_TRACE_PROJECTIONS=1` 配合单图 `--dump` 额外导出首层正向文本、适配器及 DiT 投影，不用于计时。
 - [A23](benchmark/mp-matrix-v23.csv) CUDA 两组各通过 55 项，其中 53 项逐字节一致，包括每一步 latent。另两项是 VAE 和 RGB。DPM++ 2M 和 Euler A 的 RGB PSNR 分别为 60.60 与 47.54 dB。Vulkan 仍从第 11 步和 VAE 开始超限，保留失败数据。固定输入的结果另见[精度映射](forge-precision.md)。
+## A24 至 A31 的 Vulkan 长提示修复
+
+[A24](benchmark/mp-matrix-v24.csv) 给长适配器切换到补偿 SDPA，同时依据 cuBLASLt 记录修正混合 DiT 最后投影。M=384/768、N=64、K=2048 分三段，M=256/512 分五段，负向预测恢复逐字节一致。[A25](benchmark/mp-matrix-v25.csv) 将 Qwen 的 PV 缩放改为每四个键独立一组，首层 1406976 个输出完全一致，最终文本从第 325 行起仍有偏差。两次完整采样均未达标。
+
+为定位剩余误差，`ANIMA_TRACE_PROJECTIONS=1` 与 `ANIMA_TRACE_ALL_TEXT=1` 在单图验证时导出每一层正向文本注意力。运行 `cargo run -p anima-vulkan --release --example check_text_attention -- artifacts/mp/large/x26-cuda/diag`，输入为原生 CUDA 自由采样产生的 Q、K、V 和对应注意力输出。该测试仅定位后端算子差异。独立 Forge 参考保持不变。
+
+| 固定输入实验 | 40 层位差数 | 结论 |
+|---|---:|---|
+| A26 | 61 | 28 层 Qwen 有 54 个不同值，12 组适配器注意力有 7 个 |
+| A27 | 34 | 仅按最大相对概率分配范围，使 V 的低位丢失 |
+| A28 | 261127 | 放大后的概率可超过 1，无符号移位导致非有限值 |
+| A29 | 13 | 有符号指数修正溢出，独立分配 V 的指数范围 |
+| A30 | 3 | 适配器按八项独立缩放，12 组全部一致，Qwen 仍有误差 |
+| A31、A32 | 0 | 限制每键放大幅度，保留行内四项分组和乘加顺序 |
+
+原始输出在 `artifacts/mp/qcmp-26.log` 至 `qcmp-32.log`。A31 另从种子启动 [两端完整自由采样](benchmark/mp-matrix-v31.csv)，四组共 220 个节点通过，212 个逐字节一致，包括 48 个逐步 latent。剩下八项为 VAE 和 RGB。DPM++ 2M 的 CUDA / Vulkan PSNR 为 60.60 / 60.67 dB，Euler A 为 47.54 / 47.62 dB。未改变任何阈值。

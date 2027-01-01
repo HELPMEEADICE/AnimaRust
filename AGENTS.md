@@ -3,6 +3,7 @@
 - 精度策略归 `anima-model::PrecisionPolicy`。默认 Auto 当前走 Forge 显式 FP16 + PyTorch 对照路径，本机无参数 BF16 + SageAttention 仍待实现。不得混用参考数据。Precise 复验须显式传 `--precision precise` 或兼容的 `--vulkan-precise`。
 - 改动混合路径时以 `tools/mixed_matrix.py` 检验全部节点，按实际 CFG 形态配对，固定 latent 解码另用 `tools/check_mixed_vae.py`。SM89 混合自注意力每个 lane 依次累加四条间距 32 的通道，不能替换 Precise 的归约。GPU 独占执行，性能剖析与冷热基准分开。
 
+- 长 Qwen 的因果掩码同时排除未来键的最大值与分母。可用 `ANIMA_TRACE_PROJECTIONS=1` 与 `ANIMA_TRACE_ALL_TEXT=1` 在单图模式导出 40 组注意力，固定输入回放仅用于诊断，自由采样仍与独立 Forge 轨迹比较。
 - 正式引擎使用稳定 Rust。禁止 Burn（含传递依赖）、Torch、LibTorch、ONNX Runtime、Python 运行时、外部推理进程和 CPU 冒充 GPU。Python 只允许出现在独立参考验证或开发工具。Forge 目录只读，运行对照时加 `-B`。
 - 不要求预转换、合并或生成模型副本。必须以模型头、官方配置和本机 Forge 实现交叉验证。映射期间不得修改或截断文件。新增 unsafe 代码要在调用处说明边界、对齐、生命周期、同步和释放规则。
 - `anima-tensor` 定义命令和尺寸约束。`anima-model` 共享所有网络逻辑。新增算子先检查长度溢出，再实现两端内核及实卡对照。Vulkan-only 编译不能链接 CUDA。GPU 资源属于对应引擎，禁止跨设备混用。
