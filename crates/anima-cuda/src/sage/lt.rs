@@ -6,7 +6,7 @@ use cudarc::{
     driver::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut, sys::CUevent_flags},
 };
 use serde_json::json;
-use std::{mem::MaybeUninit, sync::Arc};
+use std::{cell::RefCell, mem::MaybeUninit, rc::Rc, sync::Arc};
 
 pub(super) const LIMIT: usize = 32 << 20;
 const CANDIDATES: usize = 16;
@@ -33,7 +33,10 @@ pub struct Session {
     conv_mask: Option<u32>,
     log_conv: bool,
     handle: Handle,
-    scratch: CudaSlice<u8>,
+    // The two handles retain different reduction policies. Their exclusive
+    // host loans and common CUDA stream serialize scratch access without
+    // a device-wide synchronization between projection and decoding.
+    scratch: Rc<RefCell<CudaSlice<u8>>>,
     stream: Arc<CudaStream>,
 }
 
@@ -91,18 +94,25 @@ impl Session {
             conv_mask: None,
             log_conv: false,
             handle: Handle(lt::create_handle()?),
-            scratch: stream.alloc_zeros(LIMIT)?,
+            scratch: Rc::new(RefCell::new(stream.alloc_zeros(LIMIT)?)),
             stream: stream.clone(),
         })
     }
 
-    pub fn decoder(stream: &Arc<CudaStream>) -> Result<Self> {
-        let mut lt = Self::new(stream)?;
-        // Wan convolution accumulates the full channel reduction before
-        // rounding to BF16. Forbid in-place BF16 split-K partial sums.
-        lt.conv_mask = Some(0);
-        lt.log_conv = std::env::var_os("ANIMA_SAGE_VAE_TRACE").is_some();
-        Ok(lt)
+    pub fn decoder(&self, stream: &Arc<CudaStream>) -> Result<Self> {
+        ensure!(
+            Arc::ptr_eq(&self.stream, stream),
+            "Lt workspace belongs to another stream"
+        );
+        Ok(Self {
+            // Force full channel reduction before rounding to BF16. The
+            // DiT handle must never inherit this restriction from the VAE.
+            conv_mask: Some(0),
+            log_conv: std::env::var_os("ANIMA_SAGE_VAE_TRACE").is_some(),
+            handle: Handle(lt::create_handle()?),
+            scratch: self.scratch.clone(),
+            stream: self.stream.clone(),
+        })
     }
 
     pub fn project(
@@ -199,7 +209,8 @@ impl Session {
         );
         let (xp, _x) = x.device_ptr(stream);
         let (wp, _w) = w.device_ptr(stream);
-        let (work, _work) = self.scratch.device_ptr_mut(stream);
+        let mut scratch = self.scratch.try_borrow_mut()?;
+        let (work, _work) = scratch.device_ptr_mut(stream);
         let (alpha, beta) = (1f32, 0f32);
         for (index, algo) in algos[..count as usize].iter().enumerate() {
             // SAFETY: the successful query initialized count entries.
@@ -238,7 +249,7 @@ impl Session {
                     }
                     // SAFETY: the checked shape defines complete contiguous
                     // allocations, all CUDA-aligned. Only C=D aliases (beta=0).
-                    // Scratch belongs to this session. Guards order accesses
+                    // Scratch is exclusively borrowed. Guards order accesses
                     // and release on the same stream. Host descriptors live
                     // through submission, the session synchronizes on drop.
                     unsafe {

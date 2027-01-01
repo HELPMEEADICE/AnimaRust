@@ -150,7 +150,7 @@ impl Plan {
                 "text_projection": "fp32 dense",
                 "gemm": "cuBLASLt BF16 x BF16 -> BF16, FP32 accumulation",
                 "cross_kv": "per-request INT8 K, FP8 V and FP32 scales, invalidated before each conditioning upload",
-                "gemm_plan": "TN, first heuristic, 32 MiB per session, beta=0 full overwrite",
+                "gemm_plan": "TN, first heuristic, 32 MiB shared on the same stream, beta=0 full overwrite",
                 "attention": "SageAttention 2 SM89, per-thread INT8 QK, E4M3FN PV with FP16 tile and FP32 accumulation",
                 "vae": "BF16 implicit MMA stem, tiled im2col and cuBLASLt (no split-K), FP32 accumulation and RGB FMA, BF16 bias and residual",
                 "vae_attention": "BF16 Tensor Core SDPA, FP32 online softmax and accumulation",
@@ -158,7 +158,7 @@ impl Plan {
                 "sampler": "fp32", "cfg": "two batched branches", "resolution": [512, 512],
                 "condition_rows": 512, "quantized": false, "quantization": null,
                 "fallback": null, "packed_mlp_kernel": null, "packed_gelu_col": false,
-                "memory_accounting": "Backend tracked live and peak plus current Sage resident bytes. Includes both persistent Lt workspaces. Excludes transient Sage activations and kernel allocation peaks.",
+                "memory_accounting": "Backend tracked live and peak plus current Sage resident bytes. Includes one 32 MiB Lt workspace shared by DiT and VAE. Excludes transient Sage activations and kernel allocation peaks.",
                 "differences": "SM89 BF16. Convolution and SDPA equivalence verified only for the tested driver, weights, shapes and requests."
             });
         }

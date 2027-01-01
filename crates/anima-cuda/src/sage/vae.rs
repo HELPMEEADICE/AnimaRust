@@ -2,7 +2,7 @@
 //! model and stream. Activations and decoded pixels are local to each call.
 use super::{
     config,
-    lt::{Dtype, LIMIT, Session},
+    lt::{Dtype, Session},
     profile::Capture,
 };
 use anima_loader::Weights;
@@ -129,6 +129,7 @@ impl Decoder {
         model: Weights,
         ops: Arc<CudaModule>,
         capture: Capture,
+        dit: &Session,
     ) -> Result<Self> {
         ensure!(
             stream.context().compute_capability()? == (8, 9),
@@ -140,7 +141,7 @@ impl Decoder {
             stream: stream.clone(),
             capture,
             model,
-            lt: Session::decoder(stream)?,
+            lt: dit.decoder(stream)?,
             ops,
             cache: HashMap::new(),
         })
@@ -159,14 +160,9 @@ impl Decoder {
         Ok(())
     }
 
-    /// Device parameter payloads plus this decoder's private cuBLASLt workspace.
+    /// The pipeline counts the common Lt workspace once alongside the DiT.
     pub(super) fn resident_bytes(&self) -> u64 {
-        LIMIT as u64
-            + self
-                .cache
-                .values()
-                .map(|w| w.num_bytes() as u64)
-                .sum::<u64>()
+        self.cache.values().map(|w| w.num_bytes() as u64).sum()
     }
 
     // Each exact parameter name has one layout in this immutable model. Return

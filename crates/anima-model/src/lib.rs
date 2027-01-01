@@ -378,7 +378,7 @@ impl<B: Backend> Engine<B> {
         self.memory
     }
     /// Tracked live and high-water bytes plus current Sage residency, including
-    /// both Lt workspaces. Temporary Sage activations are not counted.
+    /// one shared Lt workspace. Temporary Sage activations are not counted.
     pub fn memory(&self) -> (u64, u64) {
         let (live, peak) = self.net.gpu.memory();
         let resident = self.sage.as_deref().map_or(0, SagePipeline::resident_bytes);

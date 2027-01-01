@@ -722,7 +722,7 @@ pub(super) fn open(
         capture.clone(),
     )?;
     let ops = stream.context().load_module(super::aux_ptx(true)?)?;
-    let decoder = super::vae::Decoder::new(stream, decoder.clone(), ops, capture)?;
+    let decoder = super::vae::Decoder::new(stream, decoder.clone(), ops, capture, &block.lt)?;
     let diagnostic = std::env::var_os("ANIMA_SAGE_TRACE").is_some_and(|v| v == "1");
     let inspect = std::env::var("ANIMA_SAGE_INSPECT")
         .ok()
