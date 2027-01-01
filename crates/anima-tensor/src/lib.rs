@@ -84,6 +84,8 @@ pub enum Op {
     HalfAda { width: usize, final_layer: bool },
     /// X[seq,heads,dim] rotate_half (split halves), Y[seq,dim] = cat(cos,sin)
     Rope { heads: usize, dim: usize },
+    /// Forge eager split-half Qwen rotation, with two separately rounded products.
+    TextRope { heads: usize, dim: usize },
     /// DiT self-attention, RMSNorm (eps 1e-6) followed by split-half rotation.
     /// Inputs are the projection, per-head scale, and per-token rotary table.
     RmsRope { heads: usize, dim: usize },
@@ -297,7 +299,7 @@ impl Op {
                 );
                 ([len, dim, len / heads], 3)
             }
-            Rope { heads, dim } => {
+            Rope { heads, dim } | TextRope { heads, dim } => {
                 ensure!(
                     dim.is_multiple_of(2) && len.is_multiple_of(product(&[heads, dim])?),
                     "invalid rotary embedding"

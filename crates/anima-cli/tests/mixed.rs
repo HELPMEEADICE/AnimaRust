@@ -137,6 +137,35 @@ fn matrices<B: Backend>(gpu: &B) -> Result<()> {
     Ok(())
 }
 
+fn text_rotary<B: Backend>(gpu: &B) -> Result<()> {
+    for dim in [64, 128] {
+        let heads = 3;
+        let src = wave(7 * heads * dim, 18);
+        let table = wave(7 * dim, 137);
+        let x = gpu.upload(&src)?;
+        let t = gpu.upload(&table)?;
+        let op = Op::TextRope { heads, dim };
+        ensure!(
+            op.validate(&[(src.len(), false), (table.len() - 1, false)], src.len())
+                .is_err(),
+            "truncated table"
+        );
+        let out = gpu.run(op, &[&x, &t], src.len())?;
+        let expected = src.chunks_exact(dim).enumerate().flat_map(|(row, v)| {
+            let cs = &table[row / heads * dim..][..dim];
+            (0..dim).map(move |i| {
+                let j = i % (dim / 2);
+                let partner = if i < dim / 2 { -v[i + dim / 2] } else { v[j] };
+                v[i] * cs[j] + partner * cs[j + dim / 2]
+            })
+        });
+        for (a, b) in gpu.read(&out, src.len())?.into_iter().zip(expected) {
+            assert_eq!(a.to_bits(), b.to_bits(), "eager text rotation");
+        }
+    }
+    Ok(())
+}
+
 fn half_rotary<B: Backend>(gpu: &B) -> Result<()> {
     let (heads, dim) = (3, 128);
     let angles = [(1., 0.), (0.6, 0.8), (-0.8, 0.6)];
@@ -420,6 +449,7 @@ fn exercise<B: Backend>(gpu: B) -> Result<()> {
     rounding(&gpu)?;
     packed(&gpu)?;
     matrices(&gpu)?;
+    text_rotary(&gpu)?;
     half_rotary(&gpu)?;
     modulation(&gpu)?;
     if gpu.capabilities().half_attention {

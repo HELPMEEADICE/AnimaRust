@@ -75,10 +75,10 @@ void main() {
         }
         case 5: {
             uint h=b/2, j=i%b, p=i/(a*b)*b+j%h;
-            // Split-half rotation always fuses the left input's product.
+            // Eager text rotation rounds both products before adding.
             float partner=(j<h)?-x[i+h]:x[i-h];
             if(c==0) dst[i]=x[i]*y[p]+partner*y[p+h];
-            else if(b==64) {
+            else if(c==2 || b==64) {
                 precise float z0=x[i]*y[p]+partner*y[p+h];
                 dst[i]=z0;
             }

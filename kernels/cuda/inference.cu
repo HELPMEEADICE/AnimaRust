@@ -44,9 +44,9 @@ extern "C" __global__ void point(const float *x,const float *y,const float *z,fl
         int h=b/2, j=i%b, p=i/(a*b)*b+j%h;
         float u=x[i],v=j<h?-x[i+h]:x[i-h];
         float c0=y[p],s0=y[p+h];
-        // Adapter addcmul uses separately rounded products. Split-half RoPE
-        // in Qwen and the DiT fuses the left lane in both expressions.
-        out[i]=b==64 ? __fmul_rn(u,c0)+__fmul_rn(v,s0) :
+        // The eager Qwen and adapter paths round both products before
+        // adding. Retain fused split-half arithmetic for the precise path.
+        out[i]=(b==64||c==1) ? __fmul_rn(u,c0)+__fmul_rn(v,s0) :
                (j<h?fmaf(u,c0,v*s0):fmaf(v,s0,u*c0));
         break;
     }

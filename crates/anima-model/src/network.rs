@@ -451,9 +451,16 @@ impl<B: Backend> Network<B> {
             "invalid RoPE dimensions"
         );
         self.op(
-            Op::Rope {
-                heads: x.cols / freqs.cols,
-                dim: freqs.cols,
+            if self.plan.float_text {
+                Op::TextRope {
+                    heads: x.cols / freqs.cols,
+                    dim: freqs.cols,
+                }
+            } else {
+                Op::Rope {
+                    heads: x.cols / freqs.cols,
+                    dim: freqs.cols,
+                }
             },
             &[&x.data, &freqs.data],
             x.rows,

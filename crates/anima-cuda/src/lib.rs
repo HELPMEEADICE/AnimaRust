@@ -932,6 +932,7 @@ impl Backend for Cuda {
                         Silu => (2, 0, 0, 0, 0, 0, 0.),
                         Swiglu => (3, 0, 0, 0, 0, 0, 0.),
                         Gelu => (4, 0, 0, 0, 0, 0, 0.),
+                        TextRope { heads, dim } => (5, heads, dim, 1, 0, 0, 0.),
                         Rope { heads, dim } => (5, heads, dim, 0, 0, 0, 0.),
                         Im2Col {
                             h,
