@@ -44,6 +44,14 @@ void store_gelu(C tile, uint start) {
     H result=H(tile);
     coopMatStore(result,packedOut,start/8,n/8,gl_CooperativeMatrixLayoutRowMajor);
 }
+#elif ROUND_VARIANT
+#include "round.glsl"
+// Keep the full FP32 K reduction. Match the separate point shader's
+// binary16 round-to-nearest-even, including signed zeros and subnormals.
+void store_round(C tile, uint start) {
+    for(uint i=0;i<tile.length();i++) tile[i]=half_round(tile[i]);
+    coopMatStore(tile,dst,start,n,gl_CooperativeMatrixLayoutRowMajor);
+}
 #endif
 
 void main(){
@@ -100,6 +108,15 @@ void main(){
     store_gelu(c21,(r+32)*n+c+16);
     store_gelu(c30,(r+48)*n+c);
     store_gelu(c31,(r+48)*n+c+16);
+#elif ROUND_VARIANT
+    store_round(c00,r*n+c);
+    store_round(c01,r*n+c+16);
+    store_round(c10,(r+16)*n+c);
+    store_round(c11,(r+16)*n+c+16);
+    store_round(c20,(r+32)*n+c);
+    store_round(c21,(r+32)*n+c+16);
+    store_round(c30,(r+48)*n+c);
+    store_round(c31,(r+48)*n+c+16);
 #else
     coopMatStore(c00,dst,r*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
     coopMatStore(c01,dst,r*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);

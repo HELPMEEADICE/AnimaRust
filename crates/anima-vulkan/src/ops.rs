@@ -105,6 +105,85 @@ fn mod2_matches_cooperative_bits() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires ANIMA_VK_ROUND_GEMM=1 and NVIDIA Vulkan cooperative matrices"]
+fn round128_matches_separate_fp32_bits() -> Result<()> {
+    if std::env::var_os("ANIMA_VK_ROUND_GEMM").is_none_or(|v| v != "1") {
+        eprintln!("SKIP round128: set ANIMA_VK_ROUND_GEMM=1 to test the experimental shader");
+        return Ok(());
+    }
+    let gpu = Vulkan::with_precision(0, false)?;
+    let [m, n, k] = [2048usize; 3];
+    let signal = |i: usize| {
+        let v = (i as u32).wrapping_mul(0x9e37_79b9);
+        let v = (v ^ (v >> 16)).wrapping_mul(0x85eb_ca6b);
+        (v as i32 >> 16) as f32 / 32768.
+    };
+    let mut input = (0..m * k).map(signal).collect::<Vec<_>>();
+    let mut weights = (0..n * k)
+        .map(|i| f16::from_f32(signal(i + 71) / 8.))
+        .collect::<Vec<_>>();
+    // The first eight columns exercise ties of both parities, subnormals,
+    // signed zeros and the overflow boundary, with ordinary finite inputs.
+    // All other columns are dense to check every step of the K reduction.
+    for (i, row) in input.chunks_exact_mut(k).enumerate() {
+        let sign = if i % 2 == 0 { 1. } else { -1. };
+        row[0] = sign;
+        row[1] = sign;
+        row[k - 1] = sign / 4096.;
+    }
+    weights[..8 * k].fill(f16::ZERO);
+    weights[0] = f16::ONE;
+    weights[k] = f16::ONE;
+    weights[k + 1] = f16::from_f32(1. / 2048.);
+    weights[2 * k] = f16::ONE;
+    weights[2 * k + 1] = f16::from_f32(3. / 2048.);
+    weights[4 * k - 1] = f16::from_f32(1. / 4096.);
+    weights[5 * k - 1] = f16::from_f32(1. / 8192.);
+    weights[6 * k - 1] = f16::from_f32(3. / 8192.);
+    weights[6 * k] = f16::MAX;
+    weights[6 * k + 1] = f16::from_f32(15.);
+    weights[7 * k] = f16::MAX;
+    weights[7 * k + 1] = f16::from_f32(16.);
+    let x = gpu.upload(&input)?;
+    let w = gpu.weight(&weights)?;
+    let shape = [m, n, k];
+    let candidate = gpu
+        .try_rounded_gemm(&x, &w, shape)?
+        .context("requested round128 unavailable on this device")?;
+    ensure!(gpu.try_rounded_gemm(&x, &w, [m / 2, n, k])?.is_none());
+    ensure!(gpu.try_rounded_gemm(&w, &x, shape).is_err());
+    ensure!(
+        gpu.try_rounded_gemm(&gpu.upload(&[1.])?, &w, shape)
+            .is_err()
+    );
+    let raw = gpu.run(Op::MixedGemm { m, n, k }, &[&x, &w], m * n)?;
+    let separate = gpu.run(Op::RoundF16, &[&raw], m * n)?;
+    let expected = gpu.read(&separate, m * n)?;
+    let actual = gpu.read(&candidate, m * n)?;
+    for (j, bits) in [0x3c00, 0x3c00, 0x3c02, 1, 0, 2, 0x7bff, 0x7c00]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(actual[j].to_bits(), f16::from_bits(bits).to_f32().to_bits());
+        assert_eq!(
+            actual[n + j].to_bits(),
+            f16::from_bits(bits | 0x8000).to_f32().to_bits()
+        );
+    }
+    for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "round128 at ({}, {})",
+            i / n,
+            i % n
+        );
+    }
+    eprintln!("round128: {} FP32 words matched", actual.len());
+    Ok(())
+}
+
+#[test]
 fn gelu128_requires_complete_dit_expansion_tiles() {
     for m in [512, 768, 1024, 1536, 2048] {
         assert!(gelu128_shape(m, 8192, 2048) && gemm128_shape(m, 8192, 2048));
@@ -416,7 +495,11 @@ impl Backend for Vulkan {
             } else {
                 "packed FP16, FP32 accumulation"
             },
-            gemm: if self.device.mod2 {
+            gemm: if self.device.round_gemm && self.device.mod2 {
+                "FP16 cooperative 128x128 on aligned dense GEMM / mod2 for mixed [2,256,2048] and [2,6144,256] / experimental round128 for dense 2048^3 / FP32 accumulation"
+            } else if self.device.round_gemm {
+                "FP16 cooperative 128x128 on aligned dense GEMM / experimental round128 for dense 2048^3 / FP32 accumulation"
+            } else if self.device.mod2 {
                 "FP16 cooperative 128x128 on aligned dense GEMM / mod2 for mixed [2,256,2048] and [2,6144,256] / FP32 accumulation"
             } else if self.device.gemm128 {
                 "FP16 cooperative 128x128 on aligned dense GEMM / FP32 accumulation"
@@ -628,6 +711,35 @@ impl Backend for Vulkan {
 
     fn available_bytes(&self) -> Option<u64> {
         self.device.available()
+    }
+
+    fn try_rounded_gemm(&self, x: &Buf, w: &Buf, [m, n, k]: [usize; 3]) -> Result<Option<Buf>> {
+        // This shape always selects the unsplit cooperative128 path when
+        // gemm128 is enabled. Never replace the aligned Precise reductions.
+        if !self.device.round_gemm || [m, n, k] != [2048; 3] {
+            return Ok(None);
+        }
+        self.check(x)?;
+        self.check(w)?;
+        let op = Op::MixedGemm { m, n, k };
+        let len = m.checked_mul(n).context("rounded GEMM output overflow")?;
+        op.validate(
+            &[
+                (x.0.len, x.0.kind == Kind::Half),
+                (w.0.len, w.0.kind == Kind::Half),
+            ],
+            len,
+        )?;
+        let out = self.pool.get(&self.device, len, Kind::Float)?;
+        self.queue.borrow_mut().dispatch(
+            "round128",
+            include_bytes!(concat!(env!("OUT_DIR"), "/round128.spv")),
+            &[&out.0.data, &x.0.data, &w.0.data],
+            &[m as u32, n as u32, k as u32, 0, 0, 0, 0, 0],
+            [(n / 128) as u32, (m / 128) as u32, 1],
+            Some(op),
+        )?;
+        Ok(Some(out))
     }
 
     fn run(&self, op: Op, args: &[&Buf], len: usize) -> Result<Buf> {

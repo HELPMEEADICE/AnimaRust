@@ -147,6 +147,7 @@ pub(crate) struct Device {
     pub cooperative: bool,
     pub gemm128: bool,
     pub mod2: bool,
+    pub round_gemm: bool,
     pub fused_gelu: bool,
     pub shuffle: bool,
     pub stream_attention: bool,
@@ -254,6 +255,13 @@ impl Device {
         if request_mod2.is_some_and(|v| v == "1") {
             eprintln!("Vulkan ANIMA_VK_MOD2=1: enabled={mod2}, gemm128={gemm128}");
         }
+        // This variant rounds the accumulator in registers and stores
+        // widened FP32 values. It needs no FP16 accumulator store support.
+        let request_round = std::env::var_os("ANIMA_VK_ROUND_GEMM").is_some_and(|v| v == "1");
+        let round_gemm = gemm128 && request_round;
+        if request_round {
+            eprintln!("Vulkan ANIMA_VK_ROUND_GEMM=1: enabled={round_gemm}, gemm128={gemm128}");
+        }
         // GELU converts the final FP32 fragment into a 16x16 FP16
         // accumulator for storage. The MMA instructions still use FP32.
         // Default only on the measured RTX 4080 SUPER. Other NVIDIA
@@ -303,6 +311,7 @@ impl Device {
             cooperative,
             gemm128,
             mod2,
+            round_gemm,
             fused_gelu,
             // The zero-stride cooperative broadcast is validated on NVIDIA.
             // Other vendors retain the shared-memory implementation.

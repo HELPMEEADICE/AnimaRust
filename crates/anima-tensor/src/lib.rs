@@ -219,6 +219,17 @@ pub trait Backend {
     fn weight(&self, data: &[f16]) -> Result<Self::Buf>;
     fn read(&self, buf: &Self::Buf, len: usize) -> Result<Vec<f32>>;
     fn run(&self, op: Op, args: &[&Self::Buf], len: usize) -> Result<Self::Buf>;
+    /// Optional fusion of MixedGemm [m,n,k] followed by RoundF16. Return
+    /// widened FP32 values with both operations' original rounding points.
+    /// None keeps the caller's ordinary projection and separate rounding.
+    fn try_rounded_gemm(
+        &self,
+        _x: &Self::Buf,
+        _weight: &Self::Buf,
+        _shape: [usize; 3],
+    ) -> Result<Option<Self::Buf>> {
+        Ok(None)
+    }
     fn concat(&self, chunks: &[(&Self::Buf, usize)]) -> Result<Self::Buf>;
     fn sync(&self) -> Result<()>;
     /// Finish pending work and relinquish reusable idle allocations, if present.

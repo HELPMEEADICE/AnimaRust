@@ -402,9 +402,33 @@ impl<B: Backend> Network<B> {
             && !self.adapters.contains_key(&name)
             && src.shape(&format!("{prefix}.bias")).is_none();
         let gelu = |w: &B::Buf| self.op(Op::GemmGelu { m: x.rows, n, k }, &[&x.data, w], x.rows, n);
+        // Only these dense DiT projections end in a single RoundF16. Keep
+        // bias, pending deltas and every other projection on the old path.
+        let try_rounded = |w: &B::Buf| -> Result<Option<Mat<B>>> {
+            if activate
+                || !self.plan.mixed_dit
+                || self.plan.quantized
+                || [x.rows, n, k] != [2048; 3]
+                || !prefix.starts_with("blocks.")
+                || !prefix.ends_with("_proj")
+                || self.adapters.contains_key(&name)
+                || src.shape(&format!("{prefix}.bias")).is_some()
+            {
+                return Ok(None);
+            }
+            let y = self.gpu.try_rounded_gemm(&x.data, w, [x.rows, n, k])?;
+            Ok(y.map(|data| Matrix {
+                data,
+                rows: x.rows,
+                cols: n,
+            }))
+        };
         let result = if let Some(w) = self.merged.get(&name) {
             if compact {
                 return gelu(w);
+            }
+            if let Some(y) = try_rounded(w)? {
+                return Ok(y);
             }
             if text && self.plan.float_text {
                 project_text(w, &mut biased)?
@@ -491,6 +515,9 @@ impl<B: Backend> Network<B> {
             })?;
             if compact {
                 return gelu(&w);
+            }
+            if let Some(y) = try_rounded(&w)? {
+                return Ok(y);
             }
             if self.packed_mlp(prefix) {
                 self.op(Op::HalfGemm { m: x.rows, n, k }, &[&x.data, &w], x.rows, n)?

@@ -142,3 +142,8 @@ A52 使用 `ANIMA_VK_MOD2=1` 试验 M=2、(N,K)=(256,2048) 或 (6144,256) 的无
 
 独立实卡比位用不同的两行输入和首尾列选择器，12,800 个 FP32 结果全部一致，另检查两种实现的物理分配行数。标准版和 2.9B 各一条、长提示两条显式 FP16 自由采样全部通过。232 个节点与 A50 的对应指标逐行一致，其中 224 项逐字节匹配 Forge，包括全部 48 步 latent。原始记录为 `artifacts/mp/vkmod2-unit-a52.log`、`artifacts/mp/large/vkmod2-a52`。
 A55 在通过能力检查的 RTX 4080 SUPER 上默认启用双行调制。其他 NVIDIA 设备可用 `ANIMA_VK_MOD2=1` 显式试验，`0` 禁用，Precise 不进入该实现。两轮实测和遥测范围见[设备计时](performance-optimization.md)。
+## A54 混合精度投影舍入
+
+用 `ANIMA_VK_ROUND_GEMM=1` 让协作矩阵 128×128 shader 在完成 FP32 累加后对寄存器里的结果逐个调用同一 half_round，再按 FP32 写回。只允许形状 2048³、无偏置、无待加增量、稠密混合 DiT 的注意力投影。普通投影、未命中形状、不支持该特性的设备和 Precise 保留原路径。开启后日志和 JSON 报告能力，实际调用次数以时间戳为准。
+
+实卡 `round128_matches_separate_fp32_bits` 覆盖舍入中点、正负零、次正规数、溢出边界和密集归约，4,194,304 个 FP32 结果与两次 dispatch 逐位一致。日志在 `artifacts/mp/vkround-unit-a54.log`。独立自由采样 `artifacts/mp/large/vkround-a54` 覆盖标准和 2.9B DPM++ 2M 及长提示两种求解器。232 项达标，224 项和全部 48 步 latent 逐字节相同，232 项误差与 A50 一致。详见[整图性能](performance-optimization.md)。

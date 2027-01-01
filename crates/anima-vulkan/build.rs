@@ -54,6 +54,7 @@ fn main() {
         "cooperative128",
         "mod2",
         "gelu128",
+        "round128",
         "patch68",
         "attention",
         "causal_short",
@@ -80,7 +81,7 @@ fn main() {
             "stream.comp".to_owned()
         } else if name == "packed_vae96" {
             "cooperative.comp".to_owned()
-        } else if name == "gelu128" {
+        } else if matches!(name, "gelu128" | "round128") {
             "cooperative128.comp".to_owned()
         } else if let Some(original) = name.strip_prefix("packed_") {
             format!("{original}.comp")
@@ -117,6 +118,7 @@ fn main() {
                 .replace("VAE_96", if name == "packed_vae96" { "1" } else { "0" })
                 .replace("PATCH_INPUT", if name == "patch68" { "1" } else { "0" })
                 .replace("GELU_VARIANT", if name == "gelu128" { "1" } else { "0" })
+                .replace("ROUND_VARIANT", if name == "round128" { "1" } else { "0" })
                 .replace(r#"#include "gelu.glsl""#, &gelu)
                 .replace(r#"#include "math.glsl""#, &math)
                 .replace(r#"#include "round.glsl""#, &round)
