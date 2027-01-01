@@ -197,12 +197,14 @@ def check_cfg(c, job):
                          f"{job['cfg_batch']}, expected {expected}")
 
 
-def check_sage_config(c):
-    if "vulkan" in c["engines"] or c["forge_precision"] != "default":
+def check_sage_config(c, *, automatic=False):
+    # Explicit Sage applies to every selected native backend. Automatic
+    # selection can pair CUDA Sage with a separate Vulkan fallback.
+    if (not automatic and "vulkan" in c["engines"]) or c["forge_precision"] != "default":
         raise ValueError("Sage requires Forge default and CUDA SM89, no Vulkan")
-    if (c["memory"] != "high" or c["precision"] != "auto"
+    if (c["memory"] not in (("high", "auto") if automatic else ("high",)) or c["precision"] != "auto"
             or any(c[k + "_precision"] not in (None, "auto") for k in ("dit", "text", "vae"))):
-        raise ValueError("Sage requires --memory high and Auto precision for every component")
+        raise ValueError("Sage requires High memory and Auto precision for every component")
     if (c["width"], c["height"]) != (512, 512) or cfg_batch(c) != 2 or c["lora"]:
         raise ValueError("Sage requires 512x512, batched CFG with CFG > 1, and no LoRA")
 
@@ -225,9 +227,9 @@ def check_sage_native(plan, jobs):
     # A CLI supporting --attention does not by itself guarantee the SM89 pipeline ran.
     expected = dict(mode="auto", sage=True, accelerated_bf16=True, dit="bf16",
                     source_text_weights=True, text="fp32-dense", residual="bf16",
-                    sampler="fp32", quantized=False, resolution=[512, 512], fallback=None)
+                    sampler="fp32", quantized=False, resolution=[512, 512], condition_rows=512, fallback=None)
     for key, value in expected.items():
-        if key not in plan or plan[key] != value:
+        if key not in plan or type(plan[key]) is not type(value) or plan[key] != value:
             raise ValueError(f"Unexpected CUDA Sage {key}, expected {value!r}")
     for key, markers in (("attention", ("SageAttention", "SM89", "INT8", "E4M3FN")),
                          ("gemm", ("cuBLASLt", "BF16", "FP32")),
@@ -237,6 +239,59 @@ def check_sage_native(plan, jobs):
     for job in jobs:
         if job.get("memory") != "High":
             raise ValueError(f"CUDA Sage seed {job['seed']} did not use High memory")
+
+
+def check_fp16_native(plan):
+    attention = plan.get("attention")
+    if (plan.get("sage") is not False or plan.get("accelerated_bf16") is not False
+            or plan.get("dit") != "fp16" or not isinstance(attention, str)
+            or "FP16" not in attention or "SageAttention" in attention
+            or plan.get("fallback") is not None):
+        raise ValueError("Expected native FP16 DiT attention with Sage disabled and no fallback")
+
+
+def check_native_route(c, backend, plan, jobs):
+    requested = c["attention"]
+    # Older CLIs omit this flag. A missing flag is kept as unknown and
+    # cannot establish either a pinned FP16 route or a Sage comparison.
+    if "sage" in plan and type(plan["sage"]) is not bool:
+        raise ValueError(f"Invalid {backend} Sage flag")
+    if requested == "fp16":
+        check_fp16_native(plan)
+    if requested == "sage" or plan.get("sage"):
+        if backend != "cuda" or c["gpu"].get("compute_cap") != "8.9":
+            raise ValueError("Sage requires CUDA on an NVIDIA SM89 GPU")
+        if requested not in (None, "auto", "sage"):
+            raise ValueError(f"Unexpected Sage pipeline for --attention {requested}")
+        check_sage_config(c, automatic=requested != "sage")
+        check_sage_native(plan, jobs)
+    elif (plan.get("accelerated_bf16") or plan.get("dit") == "bf16"
+          or "SageAttention" in (plan.get("attention") or "")):
+        raise ValueError("Native components indicate Sage without a confirmed Sage route")
+
+
+def verified_routes(c, out, processes):
+    """Resolve each engine from its recorded plans, independent of launch order.
+
+    Auto may start CUDA before Forge. Check the Forge worker's complete
+    parameter metadata once CUDA has actually selected the Sage pipeline.
+    """
+    routes = {}
+    for engine in c["engines"]:
+        plans = [p["precision"] for p in processes if p["engine"] == engine]
+        if len(plans) != c["cold"] or any(p != plans[0] for p in plans):
+            raise ValueError(f"Missing or different precision plans across {engine} processes")
+        if engine != "forge":
+            plan = plans[0]
+            routes[engine] = {k: plan.get(k) for k in ("sage", "attention", "dit", "fallback")}
+    if routes.get("cuda", {}).get("sage") and "forge" in c["engines"]:
+        root = Path(c["forge_results"] or out)
+        for launch in range(1, c["cold"] + 1):
+            report = json.loads((root / f"forge-{launch}/results.json").read_bytes())
+            check_sage_forge(report)
+            if report.get("gpu") != c["gpu"]["name"]:
+                raise ValueError(f"Forge Sage GPU name differs in launch {launch}")
+    return routes
 
 
 def run(c, out, backend, launch, count):
@@ -269,10 +324,7 @@ def run(c, out, backend, launch, count):
         if (not isinstance(precision, dict) or precision.get("mode") != c["precision"]
                 or any(j["precision"] != precision for j in jobs)):
             raise ValueError(f"Missing or changing native precision in {folder}")
-        if c.get("attention") == "sage":
-            check_sage_native(precision, jobs)
-        elif precision.get("sage"):
-            raise ValueError(f"Unexpected CUDA Sage pipeline in {folder}")
+        check_native_route(c, backend, precision, jobs)
         write(folder / "results.json", jobs)
     if len(jobs) != count:
         raise ValueError(f"Missing images in {folder}")
@@ -460,6 +512,12 @@ def configure(args):
     if "<lora:" in args.prompt.lower():
         raise ValueError("Use --lora PATH:WEIGHT for both runtimes")
     c = vars(args).copy()
+    # Only resolve new benchmark requests here. native_command also reconstructs
+    # archived launch records, which must retain their original flag lists.
+    c["requested_attention"] = args.attention
+    if (args.forge_precision == "fp16" and args.attention in (None, "auto")
+            and (args.dit_precision or args.precision) != "precise"):
+        c["attention"] = "fp16"
     if sage:
         check_sage_config(c)
     c.update(forge=str(forge), out=str(out), scheduler=SOLVERS[args.solver], batch_size=1,
@@ -503,7 +561,7 @@ def main():
     for component in ("dit", "text", "vae"):
         parser.add_argument(f"--{component}-precision", choices=["auto", "precise", "fast"])
     parser.add_argument("--attention", choices=["auto", "reference", "fp16", "sage"],
-                        help="sage selects the experimental Forge default / CUDA SM89 BF16 comparison")
+                        help="Forge default leaves Auto to the CLI. The fp16 profile pins mixed DiT to FP16.")
     parser.add_argument("--forge-precision", choices=["default", "fp16"], default="default")
     parser.add_argument("--memory", choices=["auto", "high", "normal", "low", "cpu-offload"],
                         help="Default: high for Sage, auto otherwise")
@@ -526,9 +584,11 @@ def main():
     c = configure(args)
     if not shutil.which("nvidia-smi"):
         raise RuntimeError("This paired NVIDIA benchmark requires nvidia-smi")
-    sage = c["attention"] == "sage"
-    c["gpu"] = gpu_sample(capability=True) if sage else gpu_sample()
-    if sage and c["gpu"].get("compute_cap") != "8.9":
+    explicit_sage = c["attention"] == "sage"
+    auto_cuda = ("cuda" in c["engines"] and c["attention"] in (None, "auto")
+                 and c["forge_precision"] == "default" and c["precision"] == "auto")
+    c["gpu"] = gpu_sample(capability=True) if explicit_sage or auto_cuda else gpu_sample()
+    if explicit_sage and c["gpu"].get("compute_cap") != "8.9":
         raise ValueError("Sage requires an NVIDIA SM89 GPU")
     out = Path(c["out"])
     if c["forge_results"]:
@@ -541,6 +601,7 @@ def main():
         rows.extend(images)
         steps.extend(intervals)
         processes.append(proc)
+    routes = verified_routes(c, out, processes)
     table(out / "images.csv", rows)
     stats = []
     if not args.save_images:
@@ -570,8 +631,8 @@ def main():
     ]
     if c["forge_results"]:
         limits.append("Forge was run earlier. Check both telemetry logs for clock, load and thermal differences.")
-    if sage:
-        limits.append("Experimental SM89 SageAttention comparison. Kernel reduction orders, prompt caches "
+    if routes.get("cuda", {}).get("sage"):
+        limits.append("Verified SM89 SageAttention selection on CUDA. Kernel reduction orders, prompt caches "
                       "and memory policies can differ. Timings do not establish arithmetic equivalence.")
         if "forge" in c["engines"]:
             limits.append("Forge default: checked loaded BF16 weights and configured attention functions "
@@ -581,10 +642,13 @@ def main():
                           "BF16 DiT and VAE, INT8 QK and E4M3FN PV. See the CLI memory accounting scope.")
     for engine in c["engines"]:
         plans = [p["precision"] for p in processes if p["engine"] == engine]
-        if any(p != plans[0] for p in plans):
-            raise ValueError(f"Different precision plans across {engine} processes")
         if engine != "forge":
-            for key in ("cfg", "differences", "memory_accounting"):
+            if routes[engine]["sage"] is None:
+                limits.append(f"{engine} did not report a Sage selection flag. Its route is unverified.")
+            elif not routes[engine]["sage"] and c["forge_precision"] == "default":
+                limits.append(f"{engine} selected {routes[engine]['attention']} without Sage. "
+                              "Check differences from Forge default separately.")
+            for key in ("cfg", "fallback", "differences", "memory_accounting"):
                 if plans[0].get(key):
                     limits.append(f"{engine} {key}: {plans[0][key]}")
     if inputs:
@@ -597,7 +661,7 @@ def main():
         limits.append("Smoke run does not meet the sample count for a benchmark.")
     if args.save_images:
         limits.append("Image capture only. PNG output and progress change the workload. No performance comparison.")
-    write(out / "report.json", dict(config=c, processes=processes, images=rows, stats=stats,
+    write(out / "report.json", dict(config=c, native_routes=routes, processes=processes, images=rows, stats=stats,
                                      first_rgb=checks, inputs=inputs, caveats=limits, strict_comparison=False))
     if args.save_images:
         print("Captured all PNGs. Run check_bench_images.py for per-image comparisons.")

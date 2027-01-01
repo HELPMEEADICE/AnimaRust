@@ -27,7 +27,7 @@ class SageMatrixTests(unittest.TestCase):
         forge = self.root / "installation" / "forge"
         self.exe = self.root / "fixture.exe"
         self.exe.write_bytes(b"fixture")
-        self.args = Namespace(references=[self.ref], exe=self.exe, inputs=self.exe, verify_only=False,
+        self.args = Namespace(references=[self.ref], exe=self.exe, inputs=self.exe, verify_only=False, attention="sage",
                               out=self.root / "results", benchmark_config=self.root / "config.json")
         sources = {}
         for key in ("backend/attention.py", "backend/nn/anima.py", "backend/nn/llm/llama.py",
@@ -82,6 +82,12 @@ class SageMatrixTests(unittest.TestCase):
             self.assertEqual(argv[argv.index("--" + key) + 1], value)
         for key in ("--reference", "--noise", "--lora", "--nv-rng", "--serial-cfg"):
             self.assertNotIn(key, argv)
+        for attention in ("auto", "sage"):
+            args = sage.command(self.exe, self.ref, self.meta, attention)
+            self.assertEqual(args.count("--attention"), 1)
+            self.assertEqual(args[args.index("--attention") + 1], attention)
+        with self.assertRaisesRegex(ValueError, "attention"):
+            sage.command(self.exe, self.ref, self.meta, "fp16")
         for bad in (dict(width=768), dict(cfg=1), dict(serial=True), dict(profile="fp16"), dict(steps=3),
                     dict(noise="fixed.bin"), dict(scheduler="normal"), dict(lora=["a:1"]), dict(negative="bad")):
             with patch.dict(self.meta["args"], bad), self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -105,8 +111,9 @@ class SageMatrixTests(unittest.TestCase):
 
     def test_reject_device_plan_or_memory_mismatch(self):
         sage.check_cli(self.stats, self.meta)
-        for bad in (dict(memory="Low"), dict(device_name="Other"), dict(cfg_batch=1),
+        for bad in (dict(memory="Low"), dict(device_name="Other"), dict(cfg_batch=1), dict(backend="vulkan"),
                     dict(precision=dict(self.plan, condition_rows=256)),
+                    dict(precision=dict(self.plan, sage=1)), dict(precision=dict(self.plan, fallback="FP16")),
                     dict(precision=dict(self.plan, sage=False)), dict(precision=dict(self.plan, vae="fp16"))):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 sage.check_cli(dict(self.stats, **bad), self.meta)
@@ -124,6 +131,27 @@ class SageMatrixTests(unittest.TestCase):
         self.args.out = self.ref / "invalid"
         with self.assertRaises(ValueError):
             sage.run(self.args)
+
+    def test_auto_never_accepts_a_fallback_even_with_matching_tensors(self):
+        self.args.attention = "auto"
+
+        def execute(argv, folder, *args):
+            self.assertEqual(argv[argv.index("--attention") + 1], "auto")
+            trace = folder / "trace"
+            trace.mkdir()
+            for key in self.meta["shapes"]:
+                shutil.copyfile(self.ref / f"{key}.bin", trace / f"{key}.bin")
+            return dict(self.stats, precision=dict(self.plan, sage=False, fallback="hardware")), []
+
+        with (patch.object(sage, "preflight", self.mock_checks), patch.object(sage.matrix, "execute", execute),
+              patch.object(sage.matrix, "check_draws", return_value={}), redirect_stdout(StringIO())):
+            self.assertEqual(sage.run(self.args), 1)
+        report = json.loads((self.args.out / "report.json").read_bytes())
+        self.assertEqual(report["config"]["attention"], "auto")
+        job = report["jobs"][0]
+        self.assertFalse(job["passed"])
+        self.assertEqual(job["exact"], 3)
+        self.assertIn("active Sage", job["errors"][0])
 
     def test_keep_failed_and_missing_nodes_and_continue_to_next_case(self):
         bad = self.root / "refs" / "bad"

@@ -45,6 +45,7 @@ class MixedMatrix(unittest.TestCase):
     def test_exact_inputs_and_merged_lora(self):
         command, batch = self.launch()
         self.assertEqual(batch, 2)
+        self.assertEqual(command[command.index("--attention") + 1], "fp16")
         for key in matrix.FIELDS:
             self.assertEqual(command[command.index("--" + key.replace("_", "-")) + 1], str(self.meta["args"][key]))
         for forbidden in ("--noise", "--reference", "--serial-cfg", "--lora", "--nv-rng", str(self.ref)):
@@ -57,6 +58,28 @@ class MixedMatrix(unittest.TestCase):
         self.assertIn("--serial-cfg", command)
         self.assertIn("--merge-lora", command)
         self.assertEqual([command[i + 1] for i, key in enumerate(command) if key == "--lora"], specs)
+
+    def test_route_follows_profile_and_checks_active_cli(self):
+        with (patch.dict(self.meta, profile="default"), patch.dict(self.meta["args"], profile="default")):
+            self.assertNotIn("--attention", self.launch()[0])
+        plan = dict(mode="auto", dit="fp16", sage=False, accelerated_bf16=False,
+                    attention="FP16 cooperative, online FP32 softmax", fallback=None)
+        for i, change in enumerate(({}, dict(sage=True), dict(dit="bf16"), dict(sage=None),
+                                    dict(accelerated_bf16=True), dict(fallback="disabled"),
+                                    dict(attention="FP32 online"))):
+            folder = self.root / str(i)
+            folder.mkdir()
+            argv, batch = matrix.launch(self.exe, "vulkan", folder, self.meta)
+            self.assertEqual(argv[argv.index("--attention") + 1], "fp16")
+            stats = dict(backend="vulkan", cfg_batch=2, steps_s=[.1, .1], seed=7, precision=plan | change)
+
+            def run(command, *, stdout, **kwargs):
+                stdout.write(json.dumps(stats).encode())
+                return Namespace(returncode=0)
+
+            with patch.object(matrix.subprocess, "run", run):
+                _, errors = matrix.execute(argv, folder, self.meta, "vulkan", batch)
+            self.assertEqual(bool(errors), bool(change))
 
     def test_bad_manifest_rejected(self):
         for key, replacement in [("seed", 71), ("prompt", "lake"), ("negative", "sky"),

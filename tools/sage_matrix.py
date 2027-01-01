@@ -23,7 +23,9 @@ import mixed_matrix as matrix
 from precision_bench import SOLVERS, check_sage_forge, check_sage_native, sha256, write
 
 
-def command(exe, folder, meta):
+def command(exe, folder, meta, attention="sage"):
+    if attention not in ("auto", "sage"):
+        raise ValueError("Sage validation requires --attention auto or sage")
     check_sage_forge(meta)
     a = meta["args"]
     if ((a["width"], a["height"]) != (512, 512) or a["serial"] is not False or a["lora"]
@@ -43,7 +45,7 @@ def command(exe, folder, meta):
     argv, batch = matrix.launch(exe, "cuda", folder, meta)
     if batch != 2:
         raise ValueError("Sage requires two CFG branches")
-    return [*argv, "--attention", "sage", "--device", "0"]
+    return [*argv, "--attention", attention, "--device", "0"]
 
 
 def source_checks(ref, meta):
@@ -120,6 +122,8 @@ def preflight(ref, meta, benchmark, cache):
 
 
 def check_cli(stats, meta):
+    exact("Sage backend", stats["backend"], "cuda")
+    exact("active Sage route", stats["precision"].get("sage"), True)
     check_sage_native(stats["precision"], [stats])
     exact("CUDA device name", stats["device_name"], meta["gpu"])
     exact("Sage condition length", stats["precision"]["condition_rows"], 512)
@@ -130,13 +134,13 @@ def check_cli(stats, meta):
 
 def run_case(args, ref, folder, config, benchmark, cache):
     rows, errors = [], []
-    job = dict(case=ref.name, reference=str(ref), backend="cuda", errors=errors,
+    job = dict(case=ref.name, reference=str(ref), backend="cuda", attention=config["attention"], errors=errors,
                strict_precision_match=False)
     try:
         meta, digest = read(ref / "manifest.json")
         job["manifest_sha256"] = digest
         json.dumps(meta, allow_nan=False)
-        argv = command(args.exe, folder, meta)
+        argv = command(args.exe, folder, meta, config["attention"])
         job.update(args=meta["args"], forge_precision=meta["precision"],
                    forge_attention=meta["attention"], sm=meta["sm"])
         checks = preflight(ref, meta, benchmark, cache)
@@ -176,7 +180,7 @@ def run(args):
         raise ValueError("Duplicate reference path")
     limits, limits_sha = read(matrix.LIMITS)
     benchmark, config_sha = read(args.benchmark_config) if args.benchmark_config else (None, None)
-    config = dict(backend="cuda", precision="auto", attention="sage", memory="high",
+    config = dict(backend="cuda", precision="auto", attention=args.attention, memory="high",
                   verify_only=args.verify_only, references=list(map(str, refs)),
                   limits=limits, limits_sha256=limits_sha, benchmark_config_sha256=config_sha,
                   benchmark_config=str(args.benchmark_config) if benchmark else None,
@@ -234,6 +238,8 @@ def main():
     p.add_argument("--exe", type=Path, default=Path("target/release/anima-cli" + matrix.SUFFIX))
     p.add_argument("--inputs", type=Path, default=Path("target/release/examples/benchmark_inputs" + matrix.SUFFIX))
     p.add_argument("--benchmark-config", type=Path)
+    p.add_argument("--attention", choices=("auto", "sage"), default="sage",
+                   help="Both modes require the actual CUDA SM89 Sage pipeline, including auto")
     p.add_argument("--verify-only", action="store_true", help="Check references only, CPU, no Rust commands")
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()

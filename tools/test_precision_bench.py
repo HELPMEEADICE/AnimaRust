@@ -1,4 +1,5 @@
 """CPU-only checks for paired benchmark accounting and read-only reuse."""
+from argparse import Namespace
 from collections import Counter
 import hashlib
 import json
@@ -14,6 +15,40 @@ import precision_bench as bench
 
 
 class TimingTests(unittest.TestCase):
+    def test_pin_new_fp16_launch_and_preserve_archived_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake = root / "model"
+            fake.write_bytes(b"test")
+            common = dict(forge=root / "install/forge", out=root / "out", memory=None,
+                          engines=None, forge_results=None, smoke=True, width=512, height=512,
+                          cfg=4, shift=1, steps=12, prompt="lake", negative="rain", seed=7,
+                          lora=[], serial_cfg=False, solver="dpmpp-2m", exe=fake,
+                          inputs=None, noise=None, rng="CPU", model=fake, text_encoder=fake, vae=fake,
+                          dit_precision=None, text_precision=None, vae_precision=None,
+                          forge_precision="fp16", precision="auto")
+            for attention in (None, "auto", "fp16", "reference"):
+                cfg = bench.configure(Namespace(**common, attention=attention))
+                expected = "reference" if attention == "reference" else "fp16"
+                self.assertEqual(cfg["requested_attention"], attention)
+                self.assertEqual(cfg["attention"], expected)
+                for engine in ("cuda", "vulkan"):
+                    command = bench.native_command(cfg, engine, 1, root)
+                    self.assertEqual(command.count("--attention"), 1)
+                    self.assertEqual(command[command.index("--attention") + 1], expected)
+                old = dict(cfg, attention=attention)
+                del old["requested_attention"]
+                old_cmd = bench.native_command(old, "cuda", 1, root)
+                self.assertEqual("--attention" in old_cmd, attention is not None)
+                if attention:
+                    self.assertEqual(old_cmd[old_cmd.index("--attention") + 1], attention)
+            for change in (dict(precision="precise"), dict(dit_precision="precise"),
+                           dict(forge_precision="default")):
+                cfg = bench.configure(Namespace(**(common | change), attention="auto"))
+                self.assertEqual(cfg["attention"], "auto")
+            self.assertEqual(cfg["memory"], "auto")
+            self.assertEqual(cfg["engines"], list(bench.ENGINES))
+
     def test_capability_query_only_for_sage(self):
         for enabled in (False, True):
             fields = bench.GPU_FIELDS + (",compute_cap" if enabled else "")
@@ -114,7 +149,7 @@ class TimingTests(unittest.TestCase):
 
 class SageTests(unittest.TestCase):
     def setUp(self):
-        self.plan = dict(mode="auto", sage=True, accelerated_bf16=True, dit="bf16",
+        self.plan = dict(mode="auto", sage=True, accelerated_bf16=True, dit="bf16", condition_rows=512,
                          source_text_weights=True, text="fp32-dense", residual="bf16",
                          sampler="fp32", quantized=False, resolution=[512, 512], fallback=None,
                          memory_accounting="Includes both persistent Lt workspaces.",
@@ -123,7 +158,7 @@ class SageTests(unittest.TestCase):
                          vae="BF16 tiled im2col and cuBLASLt, FP32 accumulation",
                          vae_attention="BF16 Tensor Core SDPA, FP32 online softmax")
         self.components = ("dit", "text", "vae")
-        self.forge = dict(profile="default", sm=[8, 9], flags=[],
+        self.forge = dict(profile="default", sm=[8, 9], gpu="Test", flags=[],
                           attention=dict(dit="attention_sage", qwen="attention_pytorch",
                                          vae="pytorch_attention_vae"),
                           precision={k: {"torch.bfloat16": 20} for k in self.components},
@@ -168,7 +203,55 @@ class SageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "1247"):
             bench.check_sage_native(self.plan, jobs)
 
+    def test_auto_mixed_backends_and_checked_forge_routes(self):
+        c = dict(engines=["forge", "cuda", "vulkan"], precision="auto", memory="auto",
+                 forge_precision="default", attention="auto", gpu=dict(compute_cap="8.9", name="Test"),
+                 width=512, height=512, cfg=4, serial_cfg=False, lora=[], cold=1, forge_results=None,
+                 dit_precision=None, text_precision=None, vae_precision=None)
+        jobs = [dict(memory="High", seed=7)]
+        fallback = dict(sage=False, accelerated_bf16=False, attention="FP16 cooperative",
+                        dit="fp16", fallback="SM89 Sage unavailable on this backend or device")
+        bench.check_native_route(c, "cuda", self.plan, jobs)
+        bench.check_native_route(c, "vulkan", fallback, jobs)
+        for bad in (dict(attention="reference"), dict(attention="fp16"), dict(forge_precision="fp16"),
+                    dict(memory="normal"), dict(gpu=dict(compute_cap="7.5")), dict(precision="fast")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.check_native_route(c | bad, "cuda", self.plan, jobs)
+        for plan in (dict(self.plan, sage=False), dict(self.plan, sage=1),
+                     dict(self.plan, condition_rows=513), dict(self.plan, fallback="FP16")):
+            with self.assertRaises(ValueError):
+                bench.check_native_route(c, "cuda", plan, jobs)
+        with self.assertRaises(ValueError):
+            bench.check_native_route(c, "vulkan", self.plan, jobs)
+        with self.assertRaises(ValueError):
+            bench.check_native_route(c, "cuda", self.plan, [dict(memory="Low", seed=7)])
+        with self.assertRaises(ValueError):
+            bench.check_native_route(c | dict(attention="fp16"), "vulkan", fallback, jobs)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            saved = root / "forge-1/results.json"
+            saved.parent.mkdir()
+            processes = [dict(engine="cuda", precision=self.plan), dict(engine="vulkan", precision=fallback),
+                         dict(engine="forge", precision=self.forge)]
+            for invalid in (dict(sm=[8, 0]), dict(gpu="Other"), dict(attention={}), dict(precision={})):
+                saved.write_text(json.dumps(self.forge | invalid), "utf-8")
+                with self.assertRaises(ValueError):
+                    bench.verified_routes(c, root, processes)
+            saved.write_text(json.dumps(self.forge), "utf-8")
+            selected = bench.verified_routes(c, root, processes)
+            self.assertTrue(selected["cuda"]["sage"])
+            self.assertFalse(selected["vulkan"]["sage"])
+            self.assertEqual(selected["vulkan"]["fallback"], fallback["fallback"])
+            saved.write_text(json.dumps({"sm": [7, 5]}), "utf-8")
+            processes[0]["precision"] = fallback
+            self.assertFalse(bench.verified_routes(c, root, processes)["cuda"]["sage"])
+
     def test_paired_sage_cold_hot_and_report(self):
+        for choice in ("sage", "auto", None):
+            with self.subTest(attention=choice):
+                self.run_pair(choice)
+
+    def run_pair(self, choice):
         from PIL import Image
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -199,7 +282,11 @@ class SageTests(unittest.TestCase):
 
             def monitor(folder, command, **kwargs):
                 self.assertEqual(command[1], "benchmark")
-                for flag, value in dict(attention="sage", memory="high", precision="auto", backend="cuda").items():
+                self.assertEqual("--attention" in command, choice is not None)
+                if choice:
+                    self.assertEqual(command[command.index("--attention") + 1], choice)
+                memory = "high" if choice == "sage" else "auto"
+                for flag, value in dict(memory=memory, precision="auto", backend="cuda").items():
                     self.assertEqual(command[command.index("--" + flag) + 1], value)
                 jobs = records(folder, "cuda", int(command[command.index("--batch-size") + 1]))
                 for job in jobs:
@@ -208,20 +295,27 @@ class SageTests(unittest.TestCase):
                 (folder / "stdout.log").write_text("\n".join(map(json.dumps, jobs)), encoding="utf-8")
 
             out = root / "results"
-            argv = ["bench", "--out", str(out), "--attention", "sage", "--exe", str(fake),
+            argv = ["bench", "--out", str(out), "--exe", str(fake),
                     "--forge", str(root / "install" / "private"), "--model", str(fake),
                     "--text-encoder", str(fake), "--vae", str(fake), "--inputs", str(fake)]
+            if choice:
+                argv.extend(["--attention", choice])
+            if choice != "sage":
+                argv.extend(["--engines", "forge", "cuda"])
             with (patch.object(sys, "argv", argv), patch.object(bench, "gpu_sample", return_value=gpu),
                   patch.object(bench, "monitor", monitor), patch.object(bench, "isolate", isolate),
                   patch.object(bench.shutil, "which", return_value="mock"),
                   patch.object(bench, "verify_inputs", return_value=dict(errors=[])), patch("builtins.print")):
-                with patch.dict(gpu, compute_cap="7.5"), self.assertRaisesRegex(ValueError, "SM89"):
-                    bench.main()
+                if choice == "sage":
+                    with patch.dict(gpu, compute_cap="7.5"), self.assertRaisesRegex(ValueError, "SM89"):
+                        bench.main()
                 self.assertFalse(out.exists())
                 bench.main()
             report = json.loads((out / "report.json").read_text("utf-8"))
             self.assertFalse(report["strict_comparison"])
             self.assertEqual(report["config"]["engines"], ["forge", "cuda"])
+            self.assertEqual(report["config"]["requested_attention"], choice)
+            self.assertTrue(report["native_routes"]["cuda"]["sage"])
             self.assertEqual(report["config"]["gpu"]["compute_cap"], "8.9")
             self.assertTrue(any("SageAttention" in line for line in report["caveats"]))
             self.assertTrue(any(self.plan["memory_accounting"] in line for line in report["caveats"]))

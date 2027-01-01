@@ -25,7 +25,7 @@ class BenchmarkImages(unittest.TestCase):
         self.gpu = dict(name="Fixture", uuid="gpu", driver_version="fixture-1")
         self.grid = [1., .5, 0.]
 
-    def capture(self, save=True, fail=False):
+    def capture(self, save=True, fail=False, legacy=False):
         fake = self.root / "fake"
         fake.write_bytes(b"fixture")
         argv = ["fixture", "--out", str(self.source), "--forge", str(self.root / "install/forge"),
@@ -52,7 +52,11 @@ class BenchmarkImages(unittest.TestCase):
                                noise_sha256=[str(seed)], cfg_batches=[2, 2],
                                infotext=f"lake\nNegative prompt: cloud\nSeed: {seed}")
                 else:
-                    job.update(precision=dict(mode="auto"), cfg_batch=2, started_unix_ns=2,
+                    plan = dict(mode="auto")
+                    if not legacy:
+                        plan.update(sage=False, accelerated_bf16=False, dit="fp16",
+                                    attention="FP16 SDPA", fallback="Sage requires 512x512")
+                    job.update(precision=plan, cfg_batch=2, started_unix_ns=2,
                                model_open_s=.5, gpu_init_s=.1)
                 jobs.append(job)
             if engine == "forge":
@@ -93,6 +97,10 @@ class BenchmarkImages(unittest.TestCase):
 
     def test_complete_capture_includes_all_warm_and_hot_images(self):
         self.capture()
+        report = audit.load(self.source / "report.json")
+        for route in report["native_routes"].values():
+            self.assertIs(route["sage"], False)
+            self.assertEqual(route["fallback"], "Sage requires 512x512")
         result = self.check(0)
         self.assertEqual(result["counts"], {"passed": 32})
         self.assertEqual(len(result["files"]), 48)
@@ -101,7 +109,10 @@ class BenchmarkImages(unittest.TestCase):
             audit.audit(self.source, self.out)
 
     def test_missing_historical_outputs_are_unavailable(self):
-        self.capture(save=False)
+        self.capture(save=False, legacy=True)
+        report = audit.load(self.source / "report.json")
+        self.assertTrue(all(r["sage"] is None for r in report["native_routes"].values()))
+        self.assertTrue(any("unverified" in caveat for caveat in report["caveats"]))
         # An unverified image copied into an old run must not supply a missing pair.
         Image.new("RGB", (16, 16)).save(self.source / "forge-3/first-0002.png")
         result = self.check(2)

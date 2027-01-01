@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from check_forge_precision import verify
 from compare import compare
-from precision_bench import sha256, write
+from precision_bench import check_fp16_native, sha256, write
 
 CORE = ("fp16", "fp16-euler", "fp16-euler-a-v2", "fp16-serial", "fp16-lora-v2")
 QUANT = ("quant-fp8", "quant-gguf", "quant-int8")
@@ -64,6 +64,11 @@ def launch(exe, device, folder, meta):
     command = [str(exe), "validate", "--backend", device, "--precision", "auto",
                "--memory", "high", "--dump", str(folder / "trace"),
                "--output", str(folder / "result.png")]
+    # The historical FP16 captures used Forge's PyTorch attention profile.
+    # Quantized default captures and the shared Sage launcher retain their
+    # own routing. Do not infer precision from a capture directory name.
+    if meta["profile"] == "fp16":
+        command.extend(("--attention", "fp16"))
     for key in FIELDS:
         command.extend(("--" + key.replace("_", "-"), str(a[key])))
     if serial:
@@ -130,6 +135,11 @@ def execute(command, folder, meta, device, cfg_batch):
             errors.append(f"{key}={stats.get(key)!r}, expected {expected!r}")
     if stats["precision"]["mode"] != "auto" or len(stats["steps_s"]) != meta["args"]["steps"]:
         errors.append("Wrong precision or step count")
+    if meta["profile"] == "fp16":
+        try:
+            check_fp16_native(stats["precision"])
+        except ValueError as exc:
+            errors.append(str(exc))
     return stats, errors
 
 
@@ -146,7 +156,8 @@ def run(args, cases):
     args.out.mkdir(parents=True, exist_ok=False)
     write(args.out / "config.json", dict(exe=str(args.exe), exe_sha256=sha256(args.exe),
           inputs_sha256=sha256(args.inputs), limits=limits, limits_sha256=sha256(LIMITS),
-          references=str(args.references), cases=cases, devices=args.devices, precision="auto"))
+          references=str(args.references), cases=cases, devices=args.devices, precision="auto",
+          attention_by_profile={"fp16": "fp16", "default": "auto"}))
     failures = 0
     with ((args.out / "summary.jsonl").open("x", encoding="utf-8") as jobs,
           (args.out / "metrics.jsonl").open("x", encoding="utf-8") as records,
