@@ -107,27 +107,31 @@ template<int D,int T,bool Tiled=false> __device__ void mixed_attention(const flo
             m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,1));
             m=fmaxf(m,__shfl_xor_sync(0xffffffff,m,2));
             float scale=exp2f(mx[r]-m);
-            mx[r]=m; sum[r]=__fmul_rn(sum[r],scale);
+            mx[r]=m;
             #pragma unroll
             for(int j=0;j<D/8;j++){
                 acc[j][2*r]*=scale;acc[j][2*r+1]*=scale;
             }
+            // One denominator per MMA lane until the end of the row.
+            // Match the 64-key cuDNN tile: accumulate 16 exponents, then
+            // rescale the previous partial and add this tile in one FMA.
+            float p=0.f;
             #pragma unroll
-            for(int group=0;group<T/8;group+=4){
-                float p=0.f;
+            for(int j=0;j<T/8;j++){
                 #pragma unroll
-                for(int j=group;j<group+4;j++){
-                    #pragma unroll
-                    for(int u=0;u<2;u++) {
-                        float a=exp2f(score[j][2*r+u]-m);
-                        score[j][2*r+u]=a;
-                        p+=a;
-                    }
+                for(int u=0;u<2;u++) {
+                    float a=exp2f(score[j][2*r+u]-m);
+                    score[j][2*r+u]=a;
+                    p=__fadd_rn(p,a);
                 }
-                p+=__shfl_xor_sync(0xffffffff,p,1);
-                p+=__shfl_xor_sync(0xffffffff,p,2);
-                sum[r]+=p;
             }
+            if(T==32){
+                // The second half of this tile contains logical zero keys.
+                float a=exp2f(-m);
+                #pragma unroll
+                for(int j=0;j<8;j++)p=__fadd_rn(p,a);
+            }
+            sum[r]=__fmaf_rn(sum[r],scale,p);
         }
         #pragma unroll
         for(int z=0;z<T/8;z+=2) {
@@ -150,26 +154,27 @@ template<int D,int T,bool Tiled=false> __device__ void mixed_attention(const flo
         }
     }
     #pragma unroll
-    for(int r=0;r<2;r++)if(base+r*8<M) {
-        // All skipped scores are zero. The first such tile may raise
-        // the maximum even when every live key scored below zero.
+    for(int r=0;r<2;r++) {
         if(padding){
-            if(mx[r]<0){
-                float scale=exp2f(mx[r]);
-                sum[r]=__fmul_rn(sum[r],scale);
-                mx[r]=0;
-                #pragma unroll
-                for(int j=0;j<D/8;j++){
-                    acc[j][2*r]*=scale;acc[j][2*r+1]*=scale;
-                }
-            }
-            float t=exp2f(-mx[r]),p=0.f;
+            // The first skipped tile may raise a negative maximum.
+            float scale=exp2f(fminf(mx[r],0.f));
+            float t=exp2f(-fmaxf(mx[r],0.f)),p=0.f;
             #pragma unroll
-            for(int j=0;j<8;j++)p=__fadd_rn(p,t);
-            p+=p;p+=p;
-            for(int j=0;j<padding;j+=32)sum[r]+=p;
+            for(int j=0;j<16;j++)p=__fadd_rn(p,t);
+            sum[r]=__fmaf_rn(sum[r],scale,p);
+            #pragma unroll
+            for(int j=0;j<D/8;j++){
+                acc[j][2*r]*=scale;acc[j][2*r+1]*=scale;
+            }
+            // For T=32 one half tile of padding was already accounted for.
+            for(int j=64;j<=padding-64;j+=64)sum[r]=__fadd_rn(sum[r],p);
         }
-        float inv=__frcp_rn(sum[r]);
+        float total=sum[r];
+        total+=__shfl_xor_sync(0xffffffff,total,1);
+        total+=__shfl_xor_sync(0xffffffff,total,2);
+        if(base+r*8>=M)continue;
+        float inv;
+        asm("rcp.approx.f32 %0,%1;" : "=f"(inv) : "f"(total));
         #pragma unroll
         for(int j=0;j<D/8;j++) {
             int off=(base+r*8)*stride+j*8+2*y;

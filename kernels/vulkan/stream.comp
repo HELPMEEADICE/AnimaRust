@@ -41,7 +41,9 @@ void main(){
     uint width=keys==512&&limit==32?32:T;
     const float neg=-3.402823e38;
     float peak=neg;
-    precise float total=0.0;
+    // Each shader lane keeps the two adjacent MMA lane sums separately.
+    // Combine lanes just once after the final tile, in xor-1, xor-2 order.
+    precise vec2 partial=vec2(0.0);
     A query[D/16];
     C accum[D/16];
     for(uint i=lane;i<16*D/4;i+=32){
@@ -78,21 +80,23 @@ void main(){
         m=max(m,subgroupShuffleXor(m,1));
         float rescale=exp2(peak-m);
         peak=m;
-        total*=rescale;
         if(y==0)rowScale[r]=rescale;
-        for(uint j=0;j<width;j+=32){
-            precise vec2 sum=vec2(0);
-            for(uint t=0;t<32;t+=8){
-                uint i=r*T+j+t+4*y;
-                vec4 p;
-                for(uint u=0;u<4;u++)p[u]=exp2(score[i+u]-m);
-                stage[i/4]=pack4(p);
-                sum+=p.xz;
-                sum+=p.yw;
-            }
-            precise float part=sum.x+sum.y;
-            total+=part+subgroupShuffleXor(part,1);
+        precise vec2 sum=vec2(0.0);
+        for(uint t=0;t<width;t+=8){
+            uint i=r*T+t+4*y;
+            vec4 p;
+            for(uint u=0;u<4;u++)p[u]=exp2(score[i+u]-m);
+            stage[i/4]=pack4(p);
+            sum+=p.xz;
+            sum+=p.yw;
         }
+        if(width<T){
+            // Complete the skipped half of the first logical tile with
+            // eight additions to each chain, preserving FP32 rounding.
+            float weight=exp2(-m);
+            for(uint j=0;j<8;j++)sum+=vec2(weight);
+        }
+        partial=fma(partial,vec2(rescale),sum);
         barrier();
         C scales;
         // Zero column-major stride broadcasts row factors without assuming
@@ -119,19 +123,18 @@ void main(){
     }
     float tailScale=1.0;
     if(limit<keys){
-        // A full 128-key negative prefix must be rescaled only when the
-        // third tile begins. Preserve four independent eight-term chains
-        // and the original order of the 32-term denominator updates.
+        // A negative 128-key prefix first sees the zero maximum on tile
+        // three. The 32-key path already accounted for 64 logical keys.
         float m=max(peak,0.0);
         tailScale=exp2(peak-m);
-        total*=tailScale;
         float weight=exp2(-m);
-        precise float chain=0.0;
-        for(uint i=0;i<8;i++)chain+=weight;
-        precise float pair=chain+chain;
-        precise float group=pair+pair;
-        for(uint i=limit;i<keys;i+=32)total+=group;
+        precise float sum=0.0;
+        for(uint i=0;i<16;i++)sum+=weight;
+        partial=fma(partial,vec2(tailScale),vec2(sum));
+        for(uint i=max(limit,64u)+T;i<keys;i+=T)partial+=vec2(sum);
     }
+    precise float pair=partial.x+partial.y;
+    precise float total=pair+subgroupShuffleXor(pair,1);
     // The scores are dead. Reuse that storage for a bounded 16x64
     // writeback tile to avoid writing rows past the logical allocation.
     [[unroll]] for(uint part=0;part<D/T;part++){

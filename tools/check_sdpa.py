@@ -20,21 +20,27 @@ def check(status, operation):
         raise RuntimeError(f"{operation} failed with status {status}")
 
 
-def compile_kernel():
-    """Compile the same source directly, without involving the network or CLI."""
+def compile_kernel(source=None, *, compile_only=False):
+    """Compile a diagnostic kernel, optionally stopping at PTX without a device."""
     if os.name == "nt":
-        driver = ct.WinDLL("nvcuda.dll")
-        files = (Path(torch.__file__).parent / "lib").glob("nvrtc64_*.dll")
+        lib = Path(torch.__file__).parent / "lib"
+        files = lib.glob("nvrtc64_*.dll")
         runtime = next((path for path in files if ".alt." not in path.name), None)
         if not runtime:
             raise RuntimeError("Expected NVRTC in the PyTorch CUDA distribution")
+        # NVRTC loads this DLL by name. Preload the matching local builtins
+        # without mutating PATH or the reference Python installation.
+        builtins = lib / (runtime.stem.rsplit("_", 1)[0].replace("nvrtc64", "nvrtc-builtins64") + ".dll")
+        if builtins.exists():
+            _builtins = ct.WinDLL(str(builtins))
         rtc = ct.WinDLL(str(runtime))
     else:
-        driver = ct.CDLL("libcuda.so.1")
         rtc = ct.CDLL(ctypes.util.find_library("nvrtc") or "libnvrtc.so")
+    if source is None:
+        source = SOURCE.read_bytes()
     program = ct.c_void_p()
     check(
-        rtc.nvrtcCreateProgram(ct.byref(program), SOURCE.read_bytes(), b"sdpa.cu", 0, None, None),
+        rtc.nvrtcCreateProgram(ct.byref(program), source, b"sdpa.cu", 0, None, None),
         "nvrtcCreateProgram",
     )
     try:
@@ -51,7 +57,10 @@ def compile_kernel():
     finally:
         check(rtc.nvrtcDestroyProgram(ct.byref(program)), "nvrtcDestroyProgram")
 
+    if compile_only:
+        return ptx.value
     # PyTorch owns the active context. Only this module is created/unloaded here.
+    driver = ct.WinDLL("nvcuda.dll") if os.name == "nt" else ct.CDLL("libcuda.so.1")
     module = ct.c_void_p()
     check(driver.cuModuleLoadData(ct.byref(module), ptx), "cuModuleLoadData")
     return driver, module
