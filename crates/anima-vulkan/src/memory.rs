@@ -118,6 +118,7 @@ pub fn devices() -> Result<Vec<String>> {
 }
 
 pub(crate) struct Device {
+    pub profile: Option<Box<anima_tensor::profile::Report>>,
     pub vk: ash::Device,
     pub family: u32,
     pub limits: vk::PhysicalDeviceLimits,
@@ -127,6 +128,7 @@ pub(crate) struct Device {
     pub shuffle: bool,
     pub sdpa64: bool,
     pub aligned: bool,
+    pub name: String,
     physical: vk::PhysicalDevice,
     memory_budget: bool,
     alloc: RefCell<Option<Allocator>>,
@@ -229,7 +231,8 @@ impl Device {
         info = info.enabled_extension_names(&enabled);
         // SAFETY: gpu and family belong to this instance, queue index zero exists.
         let vk = unsafe { instance.vk.create_device(gpu, &info, None)? };
-        let dev = Self {
+        let mut dev = Self {
+            profile: None,
             vk,
             family,
             limits: props.limits,
@@ -241,6 +244,7 @@ impl Device {
             sdpa64: matrix_8
                 && (precise || std::env::var_os("ANIMA_VULKAN_SDPA").is_none_or(|v| v != "0")),
             aligned: precise,
+            name: props.device_name_as_c_str()?.to_string_lossy().into_owned(),
             shuffle,
             physical: gpu,
             memory_budget,
@@ -258,7 +262,22 @@ impl Device {
             allocation_sizes: Default::default(),
         })?;
         dev.alloc.replace(Some(allocator));
+        dev.profile = anima_tensor::profile::Report::open("vulkan", || {
+            Ok(props.device_name_as_c_str()?.to_string_lossy().into_owned())
+        })?
+        .map(Box::new);
         Ok(Rc::new(dev))
+    }
+
+    pub fn timestamp_bits(&self) -> u32 {
+        // SAFETY: the instance, physical device and selected queue family are
+        // from the same enumeration and live for this device's full lifetime.
+        let families = unsafe {
+            self._instance
+                .vk
+                .get_physical_device_queue_family_properties(self.physical)
+        };
+        families[self.family as usize].timestamp_valid_bits
     }
 
     pub fn available(&self) -> Option<u64> {
@@ -292,6 +311,7 @@ impl Device {
     }
 
     pub fn allocate(self: &Rc<Self>, size: u64, location: MemoryLocation) -> Result<Storage> {
+        let _timer = self.profile.as_ref().map(|p| p.host("buffer.allocate"));
         let info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(
@@ -355,6 +375,7 @@ pub(crate) struct Storage {
 
 impl Drop for Storage {
     fn drop(&mut self) {
+        let _timer = self.dev.profile.as_ref().map(|p| p.host("buffer.free"));
         // SAFETY: the queue keeps a strong reference to all recorded storage
         // until completion, and buffer destruction precedes memory reclamation.
         unsafe { self.dev.vk.destroy_buffer(self.buffer, None) }
@@ -428,6 +449,9 @@ impl Pool {
         let size = size.next_multiple_of(4);
         let cached = self.free.borrow_mut().get_mut(&size).and_then(Vec::pop);
         let data = if let Some(cached) = cached {
+            if let Some(profile) = &dev.profile {
+                profile.count("buffer.pool_hits", 1);
+            }
             self.cached.set(self.cached.get() - size);
             cached
         } else {

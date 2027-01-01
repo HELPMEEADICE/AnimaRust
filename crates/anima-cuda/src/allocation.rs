@@ -16,6 +16,10 @@ impl Cuda {
     /// The allocation is uninitialized. Write every element before reading.
     /// All uses, including frees, must remain ordered on self.stream.
     pub(super) unsafe fn stream_alloc<T: DeviceRepr>(&self, len: usize) -> Result<CudaSlice<T>> {
+        let _timer = self
+            .profile
+            .as_ref()
+            .map(|p| p.report.host("buffer.allocate"));
         let ctx = self.stream.context();
         // SAFETY: this CUDA context is private to a thread-confined engine
         // (!Send, !Sync). No stream except self.stream receives these slices.

@@ -1,5 +1,6 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : require
+#include "round.glsl"
 layout(local_size_x=128) in;
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
 layout(binding=1,std430) readonly buffer X { vec4 x[]; };
@@ -59,7 +60,9 @@ void main() {
         for(uint d=0;d<4;++d) {
             uint i=j*4+d;
             if(ada!=0) {
-                precise float modulated=v[d]*(1.0+w[i+width])+w[i];
+                float scale=1.0+w[i+width];
+                if(ada>=2)scale=half_round(scale);
+                precise float modulated=(ada==3?half_round(v[d]):v[d])*scale+w[i];
                 dst[base+i]=modulated;
             } else dst[base+i]=v[d]*w[i];
         }

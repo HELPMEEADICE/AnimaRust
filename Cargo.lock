@@ -55,6 +55,8 @@ dependencies = [
  "anyhow",
  "clap",
  "ctrlc",
+ "half",
+ "libm",
  "serde_json",
 ]
 
@@ -110,6 +112,7 @@ version = "0.1.0-dev"
 dependencies = [
  "anyhow",
  "half",
+ "serde_json",
 ]
 
 [[package]]

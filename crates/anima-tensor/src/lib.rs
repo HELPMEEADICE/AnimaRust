@@ -1,9 +1,47 @@
 use anyhow::Result;
 use half::f16;
 
-/// Row-major f32 buffers, except Gemm's second operand (row-major half).
+pub mod profile;
+
+/// Runtime choices are per device and never global. Unrecognized backends
+/// keep the original computation path.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Capabilities {
+    pub half_attention: bool,
+    pub packed_gemm: bool,
+    pub compensated: bool,
+    pub native_bf16: bool,
+    pub gemm: &'static str,
+    pub attention: &'static str,
+    pub mixed_attention: &'static str,
+}
+
+/// Row-major f32 unless an operand or result is explicitly marked packed.
 #[derive(Clone, Copy, Debug)]
 pub enum Op {
+    /// Round to IEEE binary16, widen to f32 without changing the rounded value.
+    RoundF16,
+    /// Round input, compute exact GELU, return packed FP16.
+    HalfGelu,
+    /// X and W packed FP16, FP32 accumulation and output.
+    HalfGemm { m: usize, n: usize, k: usize },
+    /// Equal-head noncausal tiled SDPA with low precision multiplicands.
+    HalfAttention {
+        q: usize,
+        k: usize,
+        heads: usize,
+        dim: usize,
+    },
+    /// Same tile as Im2Col, stored as packed FP16 for HalfGemm.
+    HalfIm2Col {
+        h: usize,
+        w: usize,
+        c: usize,
+        factor: usize,
+        offset: usize,
+    },
+    /// X and W are both FP32, with FP32 output (Forge text encoder).
+    TextGemm { m: usize, n: usize, k: usize },
     /// X[m,k] @ W[n,k].T
     Gemm { m: usize, n: usize, k: usize },
     /// X, GGML blocks as raw pairs of bytes (Q8_0 or K-quants).
@@ -41,6 +79,8 @@ pub enum Op {
     Rms { width: usize, eps: f32 },
     /// Layer norm X, eps=1e-6, then *(1+Y[width..]) + Y[..width]
     Ada { width: usize },
+    /// Mixed DiT rounds (1+scale) to half. Final norm also has a half input/output.
+    HalfAda { width: usize, final_layer: bool },
     /// X[seq,heads,dim] rotate_half (split halves), Y[seq,dim] = cat(cos,sin)
     Rope { heads: usize, dim: usize },
     /// DiT self-attention, RMSNorm (eps 1e-6) followed by split-half rotation.
@@ -74,6 +114,14 @@ pub enum Op {
 
 pub trait Backend {
     type Buf: Clone;
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+    fn device_name(&self) -> String {
+        "unknown".into()
+    }
+    /// Attribute subsequent work to this model stage when profiling is enabled.
+    fn profile_label(&self, _stage: &'static str) {}
     /// Free device memory when available, otherwise the local heap size.
     fn available_bytes(&self) -> Option<u64> {
         None
@@ -177,7 +225,7 @@ impl Op {
             })
         };
         let (sizes, count) = match *self {
-            Gemm { m, n, k } => {
+            TextGemm { m, n, k } | HalfGemm { m, n, k } | Gemm { m, n, k } => {
                 ensure!(len == product(&[m, n])?, "matrix output shape mismatch");
                 ([product(&[m, k])?, product(&[n, k])?, 0], 2)
             }
@@ -222,7 +270,11 @@ impl Op {
                 ensure!(width > 0 && len.is_multiple_of(width), "invalid gate");
                 ([len, len, product(&[3, width])?], 3)
             }
-            Silu | Gelu => ([len, 0, 0], 1),
+            HalfGelu => {
+                ensure!(len.is_multiple_of(2), "packed GELU needs complete pairs");
+                ([len, 0, 0], 1)
+            }
+            Silu | Gelu | RoundF16 => ([len, 0, 0], 1),
             Swiglu => ([len, len, 0], 2),
             Rms { width, eps } => {
                 ensure!(
@@ -231,7 +283,7 @@ impl Op {
                 );
                 ([len, width, 0], 2)
             }
-            Ada { width } => {
+            Ada { width } | HalfAda { width, .. } => {
                 ensure!(width > 0 && len.is_multiple_of(width), "invalid layer norm");
                 ([len, product(&[2, width])?, 0], 2)
             }
@@ -248,6 +300,14 @@ impl Op {
                     "invalid rotary embedding"
                 );
                 ([len, len / heads, 0], 2)
+            }
+            HalfAttention { q, k, heads, dim } => {
+                ensure!(
+                    matches!(dim, 64 | 128) && len == product(&[q, heads, dim])?,
+                    "invalid mixed attention shape"
+                );
+                let v = product(&[k, heads, dim])?;
+                ([len, v, v], 3)
             }
             Attention {
                 q,
@@ -267,13 +327,24 @@ impl Op {
                 let v = product(&[k, kv, dim])?;
                 ([len, v, v], 3)
             }
-            Im2Col {
+            HalfIm2Col {
+                h,
+                w,
+                c,
+                factor,
+                offset,
+            }
+            | Im2Col {
                 h,
                 w,
                 c,
                 factor,
                 offset,
             } => {
+                ensure!(
+                    !matches!(self, HalfIm2Col { .. }) || c.is_multiple_of(2),
+                    "packed im2col needs complete channel pairs"
+                );
                 let pix = product(&[h, w, factor, factor])?;
                 let patch = product(&[9, c])?;
                 ensure!(
@@ -305,8 +376,11 @@ impl Op {
             ensure!(
                 size >= sizes[i]
                     && half
-                        == (matches!(self, Gemm { .. } | Int8 { .. } | Fp8 { .. } | Ggml { .. })
-                            && i == 1),
+                        == (matches!(self, HalfGemm { .. })
+                            || matches!(
+                                self,
+                                Gemm { .. } | Int8 { .. } | Fp8 { .. } | Ggml { .. }
+                            ) && i == 1),
                 "operand {i} size/type mismatch for {self:?}, expected at least {} elements, got {size}",
                 sizes[i]
             );
@@ -338,6 +412,50 @@ mod tests {
             op.validate(&[(512, false), (128, true), (256, false)], 512)
                 .is_err()
         );
+    }
+    #[test]
+    fn mixed_bounds() {
+        let gemm = Op::HalfGemm { m: 2, n: 3, k: 4 };
+        assert!(gemm.validate(&[(8, true), (12, true)], 6).is_ok());
+        assert!(gemm.validate(&[(8, false), (12, true)], 6).is_err());
+        let a = Op::HalfAttention {
+            q: 3,
+            k: 5,
+            heads: 2,
+            dim: 128,
+        };
+        assert!(
+            a.validate(&[(768, false), (1280, false), (1280, false)], 768)
+                .is_ok()
+        );
+        assert!(
+            a.validate(&[(768, false), (1279, false), (1280, false)], 768)
+                .is_err()
+        );
+        assert!(
+            Op::HalfAttention {
+                q: 1,
+                k: usize::MAX,
+                heads: 2,
+                dim: 128
+            }
+            .validate(&[], 256)
+            .is_err()
+        );
+        assert!(Op::HalfGelu.validate(&[(5, false)], 5).is_err());
+        for (c, offset) in [(3, 0), (4, 1), (usize::MAX, 0)] {
+            assert!(
+                Op::HalfIm2Col {
+                    h: 1,
+                    w: 1,
+                    c,
+                    factor: 1,
+                    offset
+                }
+                .validate(&[(4, false)], 36)
+                .is_err()
+            );
+        }
     }
     #[test]
     fn rejects_bad_buffers() {

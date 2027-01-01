@@ -1,4 +1,5 @@
 #version 450
+#include "round.glsl"
 layout(local_size_x=128) in;
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
 layout(binding=1,std430) readonly buffer X { float x[]; };
@@ -34,6 +35,9 @@ void main() {
     float s=inversesqrt(reduce_sum(v)/width+eps);
     for (uint i=lane;i<width;i+=128) {
         float norm=(x[base+i]-m)*s;
-        dst[base+i]=(ada!=0)?norm*(1.0+w[i+width])+w[i]:norm*w[i];
+        if(ada>=2) {
+            precise float value=(ada==3?half_round(norm):norm)*half_round(1.0+w[i+width])+w[i];
+            dst[base+i]=value;
+        } else dst[base+i]=(ada!=0)?norm*(1.0+w[i+width])+w[i]:norm*w[i];
     }
 }

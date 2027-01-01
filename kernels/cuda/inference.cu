@@ -1,3 +1,14 @@
+// No toolkit headers at runtime. Explicit RN rounding, including ties.
+__device__ __forceinline__ unsigned short half_bits(float a) {
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0,%1;" : "=h"(h) : "f"(a));
+    return h;
+}
+__device__ __forceinline__ float half_round(float a) {
+    float b;
+    asm("cvt.f32.f16 %0,%1;" : "=f"(b) : "h"(half_bits(a)));
+    return b;
+}
 // NVRTC, no CUDA include path required. All activations are row major.
 // Match the device scalar operations of the DPM++ 2M normal grid. The
 // last update is a direct denoise and never takes the logarithm of zero.
@@ -62,7 +73,10 @@ extern "C" __global__ void row_norm(const float *x,const float *w,float *out,
     float s=rsqrtf(warp_sum(v)/width+eps);
     for(int i=lane;i<width;i+=32){
         float u=(x[i]-m)*s;
-        out[i]=ada?u*(1.f+w[i+width])+w[i]:u*w[i];
+        if(ada==3)u=half_round(u);
+        float scale=ada?1.f+w[i+width]:0.f;
+        if(ada>=2)scale=half_round(scale);
+        out[i]=ada?__fmul_rn(u,scale)+w[i]:u*w[i];
     }
 }
 // A warp holds a complete query and an online softmax accumulator. No S x S buffer.

@@ -23,13 +23,23 @@ fn main() {
     let math_path = source_dir.join("math.glsl");
     println!("cargo:rerun-if-changed={}", math_path.display());
     let math = fs::read_to_string(math_path).unwrap();
+    let round_path = source_dir.join("round.glsl");
+    println!("cargo:rerun-if-changed={}", round_path.display());
+    let round = fs::read_to_string(round_path).unwrap();
     for name in [
         "point",
+        "packed_point",
+        "packed_gemm",
+        "packed_cooperative",
+        "packed_vae96",
+        "mixed128",
+        "mixed64",
         "text_rope",
         "dpm",
         "norm",
         "norm_vector",
         "rms_rope",
+        "text_gemm",
         "gemm",
         "gemv",
         "cooperative",
@@ -47,8 +57,15 @@ fn main() {
     ] {
         let dim = name
             .strip_prefix("attn")
+            .or_else(|| name.strip_prefix("mixed"))
             .or_else(|| name.strip_prefix("sdpa"));
-        let path = source_dir.join(if name == "patch68" {
+        let path = source_dir.join(if name.starts_with("mixed") {
+            "mixed.comp".to_owned()
+        } else if name == "packed_vae96" {
+            "cooperative.comp".to_owned()
+        } else if let Some(original) = name.strip_prefix("packed_") {
+            format!("{original}.comp")
+        } else if name == "patch68" {
             "cooperative.comp".to_owned()
         } else if name.starts_with("sdpa") {
             "sdpa.comp".to_owned()
@@ -61,9 +78,19 @@ fn main() {
         let source = ShaderSource::from(
             fs::read_to_string(&path)
                 .unwrap()
+                .replace(
+                    "PACKED_VARIANT",
+                    if name.starts_with("packed_") {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                )
                 .replace("HEAD_DIM", dim.unwrap_or(""))
+                .replace("VAE_96", if name == "packed_vae96" { "1" } else { "0" })
                 .replace("PATCH_INPUT", if name == "patch68" { "1" } else { "0" })
                 .replace(r#"#include "math.glsl""#, &math)
+                .replace(r#"#include "round.glsl""#, &round)
                 .replace(r#"#include "weights.glsl""#, &weights),
         );
         let input = ShaderInput::new(&source, ShaderStage::Compute, &options, None, None).unwrap();

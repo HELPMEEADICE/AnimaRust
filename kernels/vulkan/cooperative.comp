@@ -4,12 +4,22 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #pragma use_vulkan_memory_model
-// Four subgroups compute four 32x32 quadrants. A and B are both staged
-// row-major, so B uses a column-major load to perform the transpose.
+// Each subgroup computes a 32x32 tile. A and B are staged row-major,
+// so B uses a column-major load to perform the transpose.
+#if VAE_96
+// VAE 3x3, C=96 or C=192. Six subgroups cover the entire 64x96
+// output tile without padding or edge stores in the channel dimension.
+layout(local_size_x=192) in;
+#else
 layout(local_size_x=128) in;
+#endif
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+#if PACKED_VARIANT
+layout(binding=1,std430) readonly buffer X { uvec4 packedX[]; };
+#else
 layout(binding=1,std430) readonly buffer X { vec4 x[]; };
-// The host reserves complete 64x64 FP16 tiles, including any padding.
+#endif
+// The host reserves complete FP32 output tiles, including any row padding.
 // Keep quantization and conditional edge stores out of matrix code.
 #if PATCH_INPUT
 layout(binding=2,std430) readonly buffer W { uvec2 weights[]; };
@@ -21,16 +31,34 @@ layout(push_constant) uniform Params { uint m, n, k, format_id, kslice; };
 // count array elements. One pad vector per 32-wide row reduces bank
 // conflicts when a subgroup reads its 16x16 fragments.
 shared uvec4 lhs[64*5];
+#if VAE_96
+shared uvec4 rhs[96*5];
+#else
 shared uvec4 rhs[64*5];
+#endif
 #define A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
 #define B coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
 #define C coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
 void main() {
     uint r0=gl_WorkGroupID.y*64, c0=gl_WorkGroupID.x*64;
+#if VAE_96
+    uint subr=(gl_SubgroupID/3)*32, subc=(gl_SubgroupID%3)*32;
+#else
     uint subr=(gl_SubgroupID/2)*32, subc=(gl_SubgroupID%2)*32;
+#endif
     C c00=C(0.0), c01=C(0.0), c10=C(0.0), c11=C(0.0);
     uint first=kslice*gl_WorkGroupID.z;
     for(uint t=first;t<min(k,first+kslice);t+=32) {
+#if VAE_96
+        // N=96, one workgroup in X. K is a multiple of 32. Each
+        // naturally aligned uvec4 covers eight consecutive FP16 values.
+        for(uint i=gl_LocalInvocationIndex;i<96*4;i+=192) {
+            uint j=i/4, chunk=i%4, index=j*5+chunk;
+            uint col=t+chunk*8;
+            rhs[index]=weights[(j*k+col)/8];
+            if(j<64) lhs[index]=packedX[(min(r0+j,m-1)*k+col)/8];
+        }
+#else
         for(uint i=gl_LocalInvocationIndex;i<64*4;i+=128) {
             uint j=i/4, chunk=i%4, index=j*5+chunk;
             uint col=t+chunk*8;
@@ -45,12 +73,19 @@ void main() {
             vec4 lo=has_lo?x[a-1]:vec4(0.0), hi=col<k?x[a]:vec4(0.0);
             rhs[index]=uvec4(has_lo?weights[b-1]:uvec2(0),col<k?weights[b]:uvec2(0));
 #else
+#if !PACKED_VARIANT
             vec4 lo=x[a], hi=x[a+1];
+#endif
             rhs[index]=weights[((c0+j)*k+col)/8];
 #endif
+#if PACKED_VARIANT
+            lhs[index]=packedX[a/2];
+#else
             lhs[index]=uvec4(packHalf2x16(lo.xy),packHalf2x16(lo.zw),
                              packHalf2x16(hi.xy),packHalf2x16(hi.zw));
+#endif
         }
+#endif
         barrier();
         for(uint block=0;block<4;block+=2) {
             A a0, a1;

@@ -6,9 +6,15 @@ use anyhow::{Context, Result, bail, ensure};
 use ash::vk;
 use std::{collections::HashMap, io::Cursor, rc::Rc};
 
-const SETS: u32 = 256;
+pub(crate) const SETS: u32 = 256;
 const SLOTS: u32 = 4;
 pub(crate) const PUSH_WORDS: usize = 8;
+
+pub(crate) enum CopyKind {
+    Upload,
+    Download,
+    Concat,
+}
 
 pub(crate) struct Queue {
     device: Rc<Device>,
@@ -26,6 +32,7 @@ pub(crate) struct Queue {
     staged: u64,
     outputs: u64,
     failed: bool,
+    queries: Option<super::profile::Queries>,
 }
 
 impl Queue {
@@ -46,6 +53,7 @@ impl Queue {
             staged: 0,
             outputs: 0,
             failed: false,
+            queries: None,
         };
         let dev = &queue.device.vk;
         let family = queue.device.family;
@@ -101,6 +109,7 @@ impl Queue {
             queue.cache =
                 dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?;
         }
+        queue.queries = super::profile::Queries::new(&queue.device)?;
         Ok(queue)
     }
 
@@ -109,6 +118,11 @@ impl Queue {
             return Ok(p);
         }
         let code = ash::util::read_spv(&mut Cursor::new(spirv))?;
+        let _timer = self
+            .device
+            .profile
+            .as_ref()
+            .map(|p| p.host("pipeline.create"));
         let dev = &self.device.vk;
         // SAFETY: only the build-time SPIR-V with a matching pipeline layout
         // and "main" entry is supplied, and temporary modules outlive creation.
@@ -160,6 +174,9 @@ impl Queue {
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
+                if let Some(queries) = &self.queries {
+                    queries.begin(self.cmd);
+                }
             }
             let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
             let writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
@@ -187,7 +204,7 @@ impl Queue {
         dst: &Rc<Storage>,
         offset: u64,
         size: u64,
-        host: bool,
+        kind: CopyKind,
     ) -> Result<()> {
         ensure!(
             size > 0
@@ -197,6 +214,8 @@ impl Queue {
             "invalid Vulkan copy"
         );
         self.begin()?;
+        let host = !matches!(kind, CopyKind::Concat);
+        let _timer = self.device.profile.as_ref().map(|p| p.host("copy.record"));
         if host {
             self.staged += size;
         }
@@ -222,6 +241,16 @@ impl Queue {
                 );
             }
         }
+        if let (Some(p), Some(q)) = (&self.device.profile, &mut self.queries) {
+            let name = match kind {
+                CopyKind::Upload => "upload",
+                CopyKind::Download => "download",
+                CopyKind::Concat => "concat",
+            };
+            p.count("barriers", 1 + u64::from(host));
+            p.count("copies", 1);
+            q.end(self.cmd, p.sample(name, None, size));
+        }
         Ok(())
     }
 
@@ -232,6 +261,7 @@ impl Queue {
         buffers: &[&Rc<Storage>],
         push: &[u32; PUSH_WORDS],
         grid: [u32; 3],
+        op: Option<anima_tensor::Op>,
     ) -> Result<()> {
         let limits = self.device.limits.max_compute_work_group_count;
         ensure!(
@@ -242,6 +272,11 @@ impl Queue {
         let pipeline = self.pipeline(name, code)?;
         self.begin()?;
         self.outputs += buffers[0].size;
+        let _timer = self
+            .device
+            .profile
+            .as_ref()
+            .map(|p| p.host("dispatch.record"));
         let dev = &self.device.vk;
         // SAFETY: one unique descriptor set per dispatch. All buffers have
         // checked ranges and stay resident through fence completion. Unused
@@ -283,6 +318,11 @@ impl Queue {
             );
             dev.cmd_dispatch(self.cmd, grid[0], grid[1], grid[2]);
         }
+        if let (Some(p), Some(q)) = (&self.device.profile, &mut self.queries) {
+            p.count("dispatches", 1);
+            p.count("barriers", 1);
+            q.end(self.cmd, p.sample(name, op, 0));
+        }
         Ok(())
     }
 
@@ -299,12 +339,19 @@ impl Queue {
         // On failure the queue is poisoned and Drop waits before releasing it.
         unsafe {
             dev.end_command_buffer(self.cmd)?;
+            let submit = self.device.profile.as_ref().map(|p| p.host("queue.submit"));
             dev.queue_submit(
                 self.handle,
                 &[vk::SubmitInfo::default().command_buffers(&[self.cmd])],
                 self.fence,
             )?;
+            drop(submit);
+            let wait = self.device.profile.as_ref().map(|p| p.host("fence.wait"));
             dev.wait_for_fences(&[self.fence], true, u64::MAX)?;
+            drop(wait);
+            if let Some(q) = &mut self.queries {
+                q.collect()?;
+            }
             dev.reset_fences(&[self.fence])?;
             dev.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())?;
             dev.reset_descriptor_pool(self.sets, vk::DescriptorPoolResetFlags::empty())?;

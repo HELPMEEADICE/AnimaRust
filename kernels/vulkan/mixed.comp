@@ -1,0 +1,105 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#pragma use_vulkan_memory_model
+#include "round.glsl"
+// One 32-lane subgroup streams D keys at a time. No padded position
+// beyond the logical key count enters the maximum or denominator.
+#define D HEAD_DIM
+#define A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define B coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define C coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+layout(local_size_x=32) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer Q { vec4 q[]; };
+layout(binding=2,std430) readonly buffer K { vec4 k[]; };
+layout(binding=3,std430) readonly buffer V { vec4 v[]; };
+layout(push_constant) uniform Params { uint rows, keys, heads; };
+shared uvec2 lhs[16*D/4], rhs[16*D/4];
+shared float score[16*D], accum[16*D];
+uvec2 pack4(vec4 a){return uvec2(packHalf2x16(a.xy),packHalf2x16(a.zw));}
+void main(){
+    uint g=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    uint first=g/heads*16, off=(g%heads)*D, stride=heads*D;
+    if(first>=rows)return;
+    uint lane=gl_SubgroupInvocationID,r=lane/2,y=lane%2;
+    const float neg=-3.402823e38;
+    float peak=neg;
+    precise float total=0.0;
+    for(uint i=lane;i<16*D;i+=32)accum[i]=0;
+    for(uint start=0;start<keys;start+=D){
+        for(uint i=lane;i<16*D/4;i+=32){
+            uint row=min(first+i/(D/4),rows-1);
+            lhs[i]=pack4(q[(row*stride+off+i*4%D)/4]);
+        }
+        for(uint j=0;j<D;j+=16){
+            for(uint i=lane;i<16*D/4;i+=32){
+                uint row=start+j+i/(D/4);
+                rhs[i]=row<keys?pack4(k[(row*stride+off+i*4%D)/4]):uvec2(0);
+            }
+            barrier();
+            C z=C(0.0);
+            for(uint s=0;s<D;s+=16) {
+                A a; B b;
+                coopMatLoad(a,lhs,s/4,D/4,gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b,rhs,s/4,D/4,gl_CooperativeMatrixLayoutColumnMajor);
+                z=coopMatMulAdd(a,b,z);
+            }
+            coopMatStore(z,score,j,D,gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+        }
+        float m=peak;
+        for(uint j=y*4;j<D;j+=8) for(uint t=0;t<4;t++){
+            uint i=r*D+j+t;
+            precise float s=score[i]*(D==64?0.125:0.08838834764831845)*1.4426950408889634;
+            score[i]=start+j+t<keys?s:neg;
+            m=max(m,score[i]);
+        }
+        m=max(m,subgroupShuffleXor(m,1));
+        float rescale=exp2(peak-m);
+        peak=m;
+        total*=rescale;
+        for(uint j=0;j<D;j+=32){
+            precise vec2 sum=vec2(0);
+            for(uint t=0;t<32;t+=8){
+                uint i=r*D+j+t+4*y;
+                vec4 p;
+                for(uint u=0;u<4;u++) {
+                    p[u]=exp2(score[i+u]-m);
+                    accum[i+u]*=rescale;
+                }
+                lhs[i/4]=pack4(p);
+                sum+=p.xz;
+                sum+=p.yw;
+            }
+            precise float part=sum.x+sum.y;
+            total+=part+subgroupShuffleXor(part,1);
+        }
+        barrier();
+        // Output columns are consecutive, V rows have stride heads*D.
+        for(uint j=0;j<D;j+=16){
+            for(uint i=lane;i<D*4;i+=32) {
+                uint row=start+i/4;
+                rhs[i]=row<keys?pack4(v[(row*stride+off+j)/4+i%4]):uvec2(0);
+            }
+            barrier();
+            C z;
+            coopMatLoad(z,accum,j,D,gl_CooperativeMatrixLayoutRowMajor);
+            for(uint s=0;s<D;s+=16){
+                A a; B b;
+                coopMatLoad(a,lhs,s/4,D/4,gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b,rhs,s*4,4,gl_CooperativeMatrixLayoutRowMajor);
+                z=coopMatMulAdd(a,b,z);
+            }
+            coopMatStore(z,accum,j,D,gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+        }
+    }
+    if(first+r<rows)for(uint j=y*2;j<D;j+=4){
+        uint i=r*D+j,pos=(first+r)*stride+off+j;
+        vec2 a=vec2(accum[i],accum[i+1])*(1.0/total);
+        dst[pos]=half_round(a.x); dst[pos+1]=half_round(a.y);
+    }
+}

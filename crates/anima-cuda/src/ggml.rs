@@ -19,6 +19,7 @@ impl Cuda {
         unsafe {
             if m == 1 {
                 let f = self.module.load_function("ggml_gemv")?;
+                let _event = self.measure("ggml_gemv", Some(op), 0)?;
                 s.launch_builder(&f)
                     .arg(x)
                     .arg(w)
@@ -36,12 +37,14 @@ impl Cuda {
             let mut tmp = self.stream_alloc::<f16>(n * k)?;
             let len = (n * k) as u32;
             let f = self.module.load_function("ggml_unpack")?;
+            let unpack = self.measure("ggml_unpack", Some(op), 0)?;
             s.launch_builder(&f)
                 .arg(w)
                 .arg(&mut tmp)
                 .arg(&len)
                 .arg(&ty)
                 .launch(LaunchConfig::for_num_elems(len))?;
+            drop(unpack);
             self.gemm(x, &tmp, y, m as i32, n as i32, k as i32)?;
         }
         Ok(())

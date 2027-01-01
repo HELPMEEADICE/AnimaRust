@@ -1,6 +1,7 @@
 //! Vulkan compute backend. All model operations execute as SPIR-V kernels.
 mod memory;
 mod ops;
+mod profile;
 mod queue;
 use anyhow::{Context, Result, ensure};
 use gpu_allocator::MemoryLocation;
@@ -85,9 +86,13 @@ impl Vulkan {
             .context("Vulkan upload memory is not mapped")?;
         mapped[..data.len()].copy_from_slice(data);
         mapped[data.len()..size as usize].fill(0);
-        self.queue
-            .borrow_mut()
-            .copy(&Rc::new(transfer), &buf.0.data, 0, size, true)?;
+        self.queue.borrow_mut().copy(
+            &Rc::new(transfer),
+            &buf.0.data,
+            0,
+            size,
+            queue::CopyKind::Upload,
+        )?;
         Ok(buf)
     }
 
@@ -100,7 +105,7 @@ impl Vulkan {
         let size = len as u64 * 4;
         let transfer = Rc::new(self.device.allocate(size, MemoryLocation::GpuToCpu)?);
         let mut queue = self.queue.borrow_mut();
-        queue.copy(&buf.0.data, &transfer, 0, size, true)?;
+        queue.copy(&buf.0.data, &transfer, 0, size, queue::CopyKind::Download)?;
         queue.flush()?;
         let data = transfer
             .alloc

@@ -71,6 +71,7 @@ impl Cuda {
                 let pitch = (keys * count) as i64;
                 {
                     let (tmp, _tmp) = work.device_ptr_mut(s);
+                    let _event = self.measure("cublas.sgemm_qk", Some(op), 0)?;
                     cublas::result::sgemm_strided_batched(
                         *self.blas.handle(),
                         t,
@@ -92,6 +93,7 @@ impl Cuda {
                         batches,
                     )?;
                 }
+                let event = self.measure(function, Some(op), 0)?;
                 s.launch_builder(&softmax)
                     .arg(&mut work)
                     .arg(&(keys as i32))
@@ -100,7 +102,9 @@ impl Cuda {
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
+                drop(event);
                 let (tmp, _tmp) = work.device_ptr(s);
+                let _event = self.measure("cublas.sgemm_pv", Some(op), 0)?;
                 cublas::result::sgemm_strided_batched(
                     *self.blas.handle(),
                     n,

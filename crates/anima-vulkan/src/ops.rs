@@ -56,6 +56,39 @@ fn text_intervals_match_reference_scan() {
 impl Backend for Vulkan {
     type Buf = Buf;
 
+    fn profile_label(&self, stage: &'static str) {
+        if let Some(p) = &self.device.profile {
+            p.label(stage);
+        }
+    }
+
+    fn capabilities(&self) -> anima_tensor::Capabilities {
+        let coop = self.cooperative_matrix();
+        let compensated = self.compensated_attention(128);
+        anima_tensor::Capabilities {
+            half_attention: self.device.shuffle
+                && self.device.limits.max_compute_shared_memory_size >= 24576,
+            packed_gemm: true,
+            compensated,
+            native_bf16: false,
+            gemm: if coop {
+                "FP16 cooperative 16x16x16 / generic FP32 accumulation"
+            } else {
+                "portable packed FP16 / FP32 accumulation"
+            },
+            attention: if compensated {
+                "compensated cooperative"
+            } else if coop {
+                "FP32 tiled / online"
+            } else {
+                "FP32 online"
+            },
+            mixed_attention: "FP16 cooperative 16x16x16, online FP32 softmax",
+        }
+    }
+    fn device_name(&self) -> String {
+        self.device.name.clone()
+    }
     fn upload(&self, data: &[f32]) -> Result<Buf> {
         self.stage(bytemuck::cast_slice(data), data.len(), Kind::Float)
     }
@@ -80,6 +113,7 @@ impl Backend for Vulkan {
             &[&out.0.data, &src.0.data],
             &[n as u32, 0, 0, 0, 0, 0, 0, 0],
             grid(n.div_ceil(128)),
+            None,
         )?;
         Ok(Some(
             self.read(&out, n * 3)?
@@ -110,6 +144,7 @@ impl Backend for Vulkan {
             &[&table.0.data, &src.0.data],
             &[count as u32, 128, 0, 0, 2, 0, 0, 0],
             grid(phases.len().div_ceil(128)),
+            None,
         )?;
         Ok(table)
     }
@@ -131,6 +166,7 @@ impl Backend for Vulkan {
             &[&table.0.data],
             &[2048, 2048, t.to_bits(), 0, 3, 0, 0, 0],
             [8, 1, 1],
+            None,
         )?;
         Ok(table)
     }
@@ -171,6 +207,7 @@ impl Backend for Vulkan {
                     0,
                 ],
                 grid((count / 2).div_ceil(128)),
+                None,
             )?;
             return Ok(table);
         }
@@ -210,7 +247,13 @@ impl Backend for Vulkan {
         let mut queue = self.queue.borrow_mut();
         for &(buf, len) in chunks {
             let bytes = len as u64 * 4;
-            queue.copy(&buf.0.data, &out.0.data, offset, bytes, false)?;
+            queue.copy(
+                &buf.0.data,
+                &out.0.data,
+                offset,
+                bytes,
+                crate::queue::CopyKind::Concat,
+            )?;
             offset += bytes;
         }
         Ok(out)
@@ -258,11 +301,19 @@ impl Backend for Vulkan {
         // Short prompts often have an incomplete M tile. Reserve physical
         // rows for unconditional cooperative stores, with bounded overhead.
         let matrix_capacity = match op {
-            Gemm { m, n, k }
+            Gemm { m, n, k } | HalfGemm { m, n, k }
                 if self.cooperative_matrix()
                     && m > 1
-                    && n.is_multiple_of(64)
-                    && (k.is_multiple_of(32) || k == 68)
+                    && (n.is_multiple_of(64)
+                        || matches!(
+                            op,
+                            HalfGemm {
+                                n: 96,
+                                k: 864 | 1728,
+                                ..
+                            }
+                        ))
+                    && (k.is_multiple_of(32) || k == 68 && matches!(op, Gemm { .. }))
                     && (m.is_multiple_of(64) || n <= 8192) =>
             {
                 m.next_multiple_of(64).checked_mul(n).filter(|&capacity| {
@@ -274,7 +325,11 @@ impl Backend for Vulkan {
         let out = self.pool.get_padded(
             &self.device,
             len,
-            Kind::Float,
+            if matches!(op, HalfIm2Col { .. } | HalfGelu) {
+                Kind::Half
+            } else {
+                Kind::Float
+            },
             matrix_capacity.unwrap_or(len),
         )?;
         let mut buffers = vec![&out.0.data];
@@ -287,10 +342,65 @@ impl Backend for Vulkan {
                     &buffers,
                     &$push,
                     $grid,
+                    Some(op),
                 )?
             };
         }
         match op {
+            TextGemm { m, n, k } => {
+                launch!(
+                    "text_gemm",
+                    [m as u32, n as u32, k as u32, 0, 0, 0, 0, 0],
+                    [n.div_ceil(64) as u32, m.div_ceil(16) as u32, 1]
+                );
+            }
+            HalfGelu | HalfIm2Col { .. } => {
+                let mut params = [len as u32 / 2, 4, 0, 0, 0, 0, 0, 0];
+                if let HalfIm2Col {
+                    h,
+                    w,
+                    c,
+                    factor,
+                    offset,
+                } = op
+                {
+                    params = [
+                        len as u32 / 2,
+                        6,
+                        h as u32,
+                        w as u32,
+                        c as u32,
+                        factor as u32,
+                        offset as u32,
+                        0,
+                    ];
+                }
+                launch!("packed_point", params, grid((len / 2).div_ceil(256)));
+            }
+            HalfGemm { m, n, k } => {
+                let params = [m as u32, n as u32, k as u32, 0, k as u32, 0, 0, 0];
+                let tiles = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, 1];
+                if matrix_capacity.is_some() && n == 96 {
+                    launch!("packed_vae96", params, [1, tiles[1], 1]);
+                } else if matrix_capacity.is_some() {
+                    launch!("packed_cooperative", params, tiles);
+                } else {
+                    launch!("packed_gemm", params, tiles);
+                }
+            }
+            HalfAttention { q, k, heads, dim } => {
+                ensure!(
+                    self.capabilities().half_attention,
+                    "mixed attention requires FP16 cooperative matrices and 24 KiB shared memory"
+                );
+                let params = [q as u32, k as u32, heads as u32, 0, 0, 0, 0, 0];
+                let groups = grid(q.div_ceil(16) * heads);
+                if dim == 128 {
+                    launch!("mixed128", params, groups);
+                } else {
+                    launch!("mixed64", params, groups);
+                }
+            }
             Gemm { m: 1, n, k }
                 if self.device.shuffle
                     && matches!((n, k), (2048 | 6144 | 256, 2048) | (4096 | 6144, 256)) =>
@@ -330,6 +440,7 @@ impl Backend for Vulkan {
                         &[&rotated.0.data, &args[0].0.data],
                         &[groups as u32, 0, 0, 0, 0, 0, 0, 0],
                         grid(groups),
+                        Some(op),
                     )?;
                     buffers[1] = &rotated.0.data;
                 }
@@ -379,6 +490,7 @@ impl Backend for Vulkan {
                         &[&partial.0.data, &args[0].0.data, &args[1].0.data],
                         &params,
                         [tiles[0], tiles[1], parts as u32],
+                        Some(op),
                     )?;
                     queue.dispatch(
                         "point",
@@ -386,6 +498,7 @@ impl Backend for Vulkan {
                         &[&out.0.data, &partial.0.data],
                         &[len as u32, 8, stride as u32, parts as u32, 0, 0, 0, 0],
                         grid(len.div_ceil(256)),
+                        Some(op),
                     )?;
                 } else if matrix_capacity.is_some() && k == 68 {
                     launch!("patch68", params, tiles);
@@ -395,9 +508,11 @@ impl Backend for Vulkan {
                     launch!("gemm", params, tiles);
                 }
             }
-            Rms { width, .. } | Ada { width } => {
+            Rms { width, .. } | Ada { width } | HalfAda { width, .. } => {
                 let (ada, eps) = if let Rms { eps, .. } = op {
                     (0, eps)
+                } else if let HalfAda { final_layer, .. } = op {
+                    (2 + u32::from(final_layer), 1e-6)
                 } else {
                     (1, 1e-6)
                 };
@@ -493,13 +608,20 @@ impl Backend for Vulkan {
                         start,
                         width,
                     } => (7, stride, start, width, 0, 0, 0.),
-                    Gemm { .. }
+                    RoundF16 => (9, 0, 0, 0, 0, 0, 0.),
+                    TextGemm { .. }
+                    | HalfAttention { .. }
+                    | HalfGelu
+                    | HalfGemm { .. }
+                    | HalfIm2Col { .. }
+                    | Gemm { .. }
                     | Int8 { .. }
                     | Fp8 { .. }
                     | Ggml { .. }
                     | Rms { .. }
                     | RmsRope { .. }
                     | Ada { .. }
+                    | HalfAda { .. }
                     | Attention { .. } => {
                         unreachable!()
                     }

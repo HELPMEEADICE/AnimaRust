@@ -9,5 +9,7 @@ pub const SOURCE: &str = concat!(
     "\n",
     include_str!("../../../kernels/cuda/text.cu"),
     "\n",
-    include_str!("../../../kernels/cuda/sdpa.cu")
+    include_str!("../../../kernels/cuda/sdpa.cu"),
+    "\n",
+    include_str!("../../../kernels/cuda/mixed.cu")
 );

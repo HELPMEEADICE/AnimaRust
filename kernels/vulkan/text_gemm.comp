@@ -1,0 +1,23 @@
+#version 450
+// Small-M text projections. Both operands retain all FP32 mantissa bits.
+layout(local_size_x=16,local_size_y=16) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer X { float x[]; };
+layout(binding=2,std430) readonly buffer W { float w[]; };
+layout(push_constant) uniform Params { uint m,n,k; };
+shared float lhs[16][17], rhs[64][17];
+void main(){
+    uint tx=gl_LocalInvocationID.x, ty=gl_LocalInvocationID.y;
+    uint r=gl_WorkGroupID.y*16+ty,c=gl_WorkGroupID.x*64;
+    vec4 sum=vec4(0);
+    for(uint p=0;p<k;p+=16) {
+        lhs[ty][tx]=(r<m&&p+tx<k)?x[r*k+p+tx]:0;
+        for(uint j=ty;j<64;j+=16)
+            rhs[j][tx]=(c+j<n&&p+tx<k)?w[(c+j)*k+p+tx]:0;
+        barrier();
+        for(uint z=0;z<16;z++)
+            sum=fma(vec4(lhs[ty][z]),vec4(rhs[tx][z],rhs[tx+16][z],rhs[tx+32][z],rhs[tx+48][z]),sum);
+        barrier();
+    }
+    if(r<m)for(uint j=0;j<4;j++)if(c+tx+j*16<n)dst[r*n+c+tx+j*16]=sum[j];
+}

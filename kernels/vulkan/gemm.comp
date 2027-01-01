@@ -3,7 +3,13 @@
 // FP16 pairs are packed in uints for hardware without 16-bit SSBO storage.
 layout(local_size_x=16,local_size_y=16) in;
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+#if PACKED_VARIANT
+layout(binding=1,std430) readonly buffer X { uint packedX[]; };
+float readX(uint i){return unpackHalf2x16(packedX[i/2])[i%2];}
+#else
 layout(binding=1,std430) readonly buffer X { float x[]; };
+float readX(uint i){return x[i];}
+#endif
 #include "weights.glsl"
 // Round operands at the shared-memory boundary. Some compilers elide
 // unpackHalf2x16(packHalf2x16(...)) within a single expression.
@@ -16,7 +22,7 @@ void main() {
     for(uint t=0;t<k;t+=16) {
         uint col=t+tx;
         for(uint j=ty;j<64;j+=16) {
-            float activation=(r0+j<m && col<k) ? x[(r0+j)*k+col] : 0.0;
+            float activation=(r0+j<m && col<k) ? readX((r0+j)*k+col) : 0.0;
             float weight=(c0+j<n && col<k) ? get_weight(c0+j,col) : 0.0;
             ab[j][tx]=packHalf2x16(vec2(activation,weight));
         }
