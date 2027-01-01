@@ -14,12 +14,18 @@ void main() {
     if(row>=rows) return;
     uint lane=gl_SubgroupInvocationID;
     uint src=row*128+lane, t=row/heads*128+lane;
-    uint p=row*128+32*(lane/8)+lane%8;
-    float a0=x[p], a1=x[p+8], a2=x[p+16], a3=x[p+24];
-    precise float sum=fma(a0,a0,a2*a2)+fma(a1,a1,a3*a3);
-    for(uint i=4;i>0;i>>=1) sum+=subgroupShuffleXor(sum,i);
-    sum+=subgroupShuffleXor(sum,16);
-    sum+=subgroupShuffleXor(sum,8);
+    precise float sum=0.0;
+    if(useHalf!=0){
+        for(uint i=0;i<128;i+=32) sum=fma(x[src+i],x[src+i],sum);
+        for(uint i=16;i>0;i>>=1) sum+=subgroupShuffleXor(sum,i);
+    }else{
+        uint p=row*128+32*(lane/8)+lane%8;
+        float a0=x[p], a1=x[p+8], a2=x[p+16], a3=x[p+24];
+        sum=fma(a0,a0,a2*a2)+fma(a1,a1,a3*a3);
+        for(uint i=4;i>0;i>>=1) sum+=subgroupShuffleXor(sum,i);
+        sum+=subgroupShuffleXor(sum,16);
+        sum+=subgroupShuffleXor(sum,8);
+    }
     float inv=inversesqrt(sum*(1.0/128.0)+1e-6);
     for(uint i=0;i<2;++i) {
         precise float a=(x[src+i*32]*inv)*weight[lane+i*32];

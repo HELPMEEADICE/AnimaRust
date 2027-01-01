@@ -118,13 +118,22 @@ extern "C" __global__ void image_rotate(const float* input,const float* scale,
     if(row>=rows)return;
     int lane=threadIdx.x%32;
     input+=128*row; out+=128*row; table+=128*(row/heads);
-    int j=(lane/8)*32+lane%8;
-    float sum=fmaf(input[j],input[j],input[j+16]*input[j+16])+
-              fmaf(input[j+8],input[j+8],input[j+24]*input[j+24]);
-    #pragma unroll
-    for(int d=4;d;d/=2)sum+=__shfl_xor_sync(0xffffffff,sum,d);
-    sum+=__shfl_xor_sync(0xffffffff,sum,16);
-    sum+=__shfl_xor_sync(0xffffffff,sum,8);
+    // H projection: the mixed kernel visits four stripes per lane.
+    // The precise projection retains its original quarter reductions.
+    float sum=0.f;
+    if(mixed){
+        #pragma unroll
+        for(int i=lane;i<128;i+=32)sum=fmaf(input[i],input[i],sum);
+        sum=warp_sum(sum);
+    }else{
+        int j=(lane/8)*32+lane%8;
+        sum=fmaf(input[j],input[j],input[j+16]*input[j+16])+
+                  fmaf(input[j+8],input[j+8],input[j+24]*input[j+24]);
+        #pragma unroll
+        for(int d=4;d;d/=2)sum+=__shfl_xor_sync(0xffffffff,sum,d);
+        sum+=__shfl_xor_sync(0xffffffff,sum,16);
+        sum+=__shfl_xor_sync(0xffffffff,sum,8);
+    }
     float inv=rsqrtf(sum*(1.f/128.f)+1.e-6f);
     #pragma unroll
     for(int i=lane;i<64;i+=32){
