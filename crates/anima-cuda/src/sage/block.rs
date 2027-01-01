@@ -496,7 +496,7 @@ impl Block {
             let data = self.capture.download(&self.stream, "sage.trace", &packed)?;
             for (i, key) in ["q", "k", "v"].iter().enumerate() {
                 let mut values = Vec::with_capacity(self.grid.words());
-                for row in data.chunks_exact(6144) {
+                for row in data.as_chunks::<6144>().0 {
                     values.extend_from_slice(&row[i * 2048..(i + 1) * 2048]);
                 }
                 let name = format!("self_attn.{key}_proj");
@@ -985,7 +985,7 @@ mod tests {
             assert!(grid.patchify(&samples[1..]).is_err());
             assert!(grid.unpatchify(&samples[1..]).is_err());
             let mut packed = vec![0; samples.len()];
-            for (i, p) in patches.chunks_exact(68).enumerate() {
+            for (i, p) in patches.as_chunks::<68>().0.iter().enumerate() {
                 assert_eq!(&p[64..], &[0; 4]);
                 let first =
                     i / m * grid.latent() + (i % m / (w / 16)) * (w / 4) + (i % (w / 16)) * 2;
