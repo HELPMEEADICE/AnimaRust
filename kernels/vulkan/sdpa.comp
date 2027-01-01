@@ -3,7 +3,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#if HEAD_DIM==128
+#if HEAD_DIM==128 || TEXT_ADAPTER_VARIANT
 #extension GL_KHR_shader_subgroup_shuffle : require
 #endif
 #pragma use_vulkan_memory_model
@@ -38,6 +38,7 @@ shared float tile[128], prob[16*D], outputTile[16*D], inv[16];
 // The last visible key can have probability one next to earlier keys
 // below 1e-10. Store a separate power of two for each four-key product.
 shared float rowScale[16],rowScale2[16];
+shared float keyScale[D];
 C boostedMulAdd(A a,B b,C acc,C factor) {
     // Return to the common FP32 scale after each masked MMA. Never form
     // a ratio between fragment scales. Each boost is at most 2^56.
@@ -46,7 +47,7 @@ C boostedMulAdd(A a,B b,C acc,C factor) {
     for(uint i=0;i<acc.length();++i) acc[i]/=factor[i];
     return acc;
 }
-#elif D==128
+#elif D==128 || TEXT_ADAPTER_VARIANT
 shared float rowScale[16];
 #endif
 uvec2 pack(vec4 v) {return uvec2(packHalf2x16(v.xy),packHalf2x16(v.zw));}
@@ -82,6 +83,9 @@ void main() {
 #define rowKeys keys
 #endif
     float peak=1.0;
+#if TEXT_GQA_VARIANT
+    float peakV=1.0;
+#endif
     uint extent=0;
     for(uint i=lane;i<16*D/4;i+=32) {
         uint p=min(group+i/(D/4),seq-1)*stride+head+(i*4)%D;
@@ -92,6 +96,9 @@ void main() {
         vec4 vv=vec4(value[p],value[p+1],value[p+2],value[p+3]);
         float kv=max(peak4(key[p/4]),peak4(vv));
         peak=max(peak,kv);
+#if TEXT_GQA_VARIANT
+        peakV=max(peakV,peak4(vv));
+#endif
 #if !TEXT_GQA_VARIANT
         if(D==128 && keys==512 && kv!=0.0) extent=i/(D/4)+1;
 #endif
@@ -112,14 +119,49 @@ void main() {
     // A power of two shifts the exponent without changing the mantissa.
     // The largest scaled operand lies in [16384,32768).
     float scale=exp2(14.0-floor(log2(peak)));
+#if TEXT_GQA_VARIANT
+    float valueScale=exp2(14.0-floor(log2(subgroupMax(peakV))));
+#endif
     float runningMax=-3.402823e38;
     precise float runningSum=0.0;
     for(uint start=0;start<limit;start+=D) {
         for(uint phase=0;phase<2;++phase) {
+#if TEXT_GQA_VARIANT
+            if(phase==1) {
+                // Borrow exponent range from the matching row of V when
+                // any probability would lose bits after row scaling.
+                // Leave 28 exponent steps between the scaled maximum and
+                // smallest normal FP16 component. Limit the transfer to
+                // eight bits and at most one bit above any row maximum.
+                uvec4 need=uvec4(0),room=uvec4(8);
+                for(uint i=0;i<16;++i) {
+                    uint at=i*D+lane*4;
+                    vec4 p=vec4(prob[at],prob[at+1],prob[at+2],prob[at+3]);
+                    uvec4 exp=floatBitsToUint(p)>>23;
+                    uint hi=floatBitsToUint(peak4(p))>>23;
+                    for(uint d=0;d<4;++d) {
+                        if(exp[d]==0u) continue;
+                        uint gap=hi-exp[d];
+                        room[d]=min(room[d],gap+1u);
+                        if(gap>28u) need[d]=max(need[d],gap-28u);
+                    }
+                }
+                for(uint d=0;d<4;++d) {
+                    uint shift=min(room[d],need[d]);
+                    keyScale[lane*4+d]=uintBitsToFloat((127u+shift)<<23);
+                }
+                barrier();
+            }
+#endif
             // Softmax values never exceed one. Use their full exponent
             // range independently from Q/K/V to keep tiny probabilities.
             float lhsScale=phase==0?scale:32768.0;
-            float unscale=1.0/(lhsScale*scale);
+#if TEXT_GQA_VARIANT
+            float rhsScale=phase==0?scale:valueScale;
+#else
+#define rhsScale scale
+#endif
+            float unscale=1.0/(lhsScale*rhsScale);
             for(uint j=0;j<(phase==0?width:D);j+=8*G) {
                 C part[G], acc[G];
                 for(uint t=0;t<G;++t) {
@@ -130,18 +172,28 @@ void main() {
                     vec4 a;
                     if(phase==0) a=query[(qr+kk+s)/4];
                     else for(uint d=0;d<4;++d) a[d]=prob[r*D+kk+s+d];
+#if TEXT_GQA_VARIANT
+                    if(phase==1) {
+                        for(uint d=0;d<4;++d) a[d]*=keyScale[kk+s+d];
+                    }
+#endif
                     float boost=1.0;
-#if D==128
+#if D==128 || TEXT_ADAPTER_VARIANT
                     // A row can contain probabilities much smaller than
                     // FP16 subnormals. Scale by a power of two before
                     // splitting. Only Qwen keeps both four-key scales.
                     if(phase==1) {
                         float mx=max(max(a.x,a.y),max(a.z,a.w));
-#if !TEXT_GQA_VARIANT
+#if TEXT_GQA_VARIANT
+                        // Balancing a key can push its probability above one.
+                        // A negative exponent must scale it down before packing.
+                        int shift=min(56,127-int(floatBitsToUint(mx)>>23));
+                        boost=uintBitsToFloat(uint(127+shift)<<23);
+#else
                         mx=max(mx,subgroupShuffleXor(mx,1));
-#endif
                         uint shift=min(56u,127u-(floatBitsToUint(mx)>>23));
                         boost=uintBitsToFloat((127u+shift)<<23);
+#endif
                         if(s==0) rowScale[r]=boost;
 #if TEXT_GQA_VARIANT
                         else rowScale2[r]=boost;
@@ -158,13 +210,16 @@ void main() {
                             for(uint d=0;d<4;++d) {
                                 uint i=start+kk+s+d;
                                 if(i<visible) b[d]=value[i*kvStride+kvHead+col];
+#if TEXT_GQA_VARIANT
+                                b[d]/=keyScale[kk+s+d];
+#endif
                             }
                         }
                         // NVIDIA TF32 reduces groups of four, while FP16
                         // reduces eight. Mask complementary K halves to
                         // reproduce both roundings without reordering inputs.
                         uvec2 high,low;
-                        split4(b,scale,high,low);
+                        split4(b,rhsScale,high,low);
                         bhi[t*16+lane%16]=s==0?high:uvec2(0);
                         blo[t*16+lane%16]=s==0?low:uvec2(0);
                         bhi2[t*16+lane%16]=s==0?uvec2(0):high;
@@ -175,7 +230,7 @@ void main() {
                     B bh,bl,bh2,bl2;
                     coopMatLoad(ah,ahi,0,2,gl_CooperativeMatrixLayoutRowMajor);
                     coopMatLoad(al,alo,0,2,gl_CooperativeMatrixLayoutRowMajor);
-#if D==128
+#if D==128 || TEXT_ADAPTER_VARIANT
                     C factors;
 #if TEXT_GQA_VARIANT
                     C factors2;
@@ -207,7 +262,7 @@ void main() {
                             part[t]=boostedMulAdd(ah,bh,part[t],factors);
                             part[t]=boostedMulAdd(ah,bh2,part[t],factors2);
                         } else {
-#elif D==128
+#elif D==128 || TEXT_ADAPTER_VARIANT
                         if(phase==1) {
                             for(uint i=0;i<part[t].length();++i) part[t][i]*=factors[i];
                         }
@@ -224,7 +279,7 @@ void main() {
                         part[t]=coopMatMulAdd(ah,bh2,part[t]);
 #if TEXT_GQA_VARIANT
                         }
-#elif D==128
+#elif D==128 || TEXT_ADAPTER_VARIANT
                         if(phase==1) {
                             for(uint i=0;i<part[t].length();++i) part[t][i]/=factors[i];
                         }

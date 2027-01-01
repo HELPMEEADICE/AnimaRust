@@ -40,6 +40,22 @@ impl Instance {
             self.vk.get_physical_device_properties2(gpu, &mut props);
             ext.get_physical_device_cooperative_matrix_properties(gpu)?
         };
+        if std::env::var_os("ANIMA_VULKAN_MATRIX_INFO").is_some_and(|x| x == "1") {
+            for shape in &shapes {
+                eprintln!(
+                    "Vulkan cooperative matrix {:?} {}x{}x{} {:?} x {:?} + {:?} -> {:?} saturating={}",
+                    shape.scope,
+                    shape.m_size,
+                    shape.n_size,
+                    shape.k_size,
+                    shape.a_type,
+                    shape.b_type,
+                    shape.c_type,
+                    shape.result_type,
+                    shape.saturating_accumulation
+                );
+            }
+        }
         let enabled = matrix.cooperative_matrix == vk::TRUE
             && half.shader_float16 == vk::TRUE
             && model.vulkan_memory_model == vk::TRUE
@@ -257,7 +273,7 @@ impl Device {
             stream_attention: shuffle
                 && props.vendor_id == 0x10de
                 && std::env::var_os("ANIMA_VULKAN_STREAM").is_none_or(|v| v != "0"),
-            // Qwen uses 16x8x8 compensated products and 19,648 shared
+            // Qwen uses 16x8x8 compensated products and 20,160 shared
             // bytes, including two independent PV scales per row.
             text_sdpa: available
                 && std::env::var_os("ANIMA_VULKAN_TEXT_SDPA").is_none_or(|v| v != "0"),

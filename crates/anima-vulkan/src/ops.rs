@@ -931,11 +931,18 @@ impl Backend for Vulkan {
                     }
                     (true, 64)
                         if self.compensated_attention(64)
+                            && matches!(op, TextAttention { .. })
                             && !causal
                             && heads == kv
-                            && (self.device.aligned
-                                || matches!(op, TextAttention { .. })
-                                || (q <= 64 && k <= 64)) =>
+                            && (q > 64 || k > 64) =>
+                    {
+                        launch!("sdpa_text64", params, grid(q.div_ceil(16) * heads))
+                    }
+                    (true, 64)
+                        if self.compensated_attention(64)
+                            && !causal
+                            && heads == kv
+                            && (self.device.aligned || (q <= 64 && k <= 64)) =>
                     {
                         launch!("sdpa64", params, grid(q.div_ceil(16) * heads))
                     }

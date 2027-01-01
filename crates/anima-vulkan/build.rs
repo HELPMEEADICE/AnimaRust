@@ -56,6 +56,7 @@ fn main() {
         "sdpa64",
         "sdpa128",
         "sdpa_text128",
+        "sdpa_text64",
         "attention_tile",
         "attn64",
         "attn128",
@@ -101,6 +102,10 @@ fn main() {
                 .replace(
                     "TEXT_GQA_VARIANT",
                     if name == "sdpa_text128" { "1" } else { "0" },
+                )
+                .replace(
+                    "TEXT_ADAPTER_VARIANT",
+                    if name == "sdpa_text64" { "1" } else { "0" },
                 )
                 .replace("VAE_96", if name == "packed_vae96" { "1" } else { "0" })
                 .replace("PATCH_INPUT", if name == "patch68" { "1" } else { "0" })
