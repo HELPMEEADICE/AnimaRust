@@ -2,6 +2,8 @@
 
 ## 混合精度实测
 
+[Forge 默认 BF16 与 CUDA Auto 的四轮对照](sage-performance.md)使用 3 个独立进程、3 次预热和每组 10 或 20 次正式热运行。标准版 512² 的 DPM++ 2M 复测中位数分别为 864.071 和 789.145 ms。两端相同种子及首图像素通过，计时接口和显存分配仍有差异。A49 另做了[缓冲区复用对照](performance-optimization.md)，不把不同版本的时间合并。
+
 当前参考配置、冷启动、预热、正式热运行和原始分布见[独立进程基准](precision-benchmark.md)。另有[单独解码](vae-benchmark.md)与[设备计时](performance-optimization.md)。下文旧结果按当时版本和精度解释。
 
 ## 完整应用同参数实测

@@ -2,6 +2,12 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A48 基准与 A49 原位写回
+
+写入本节时 HEAD 为 `47ad6f6`，回退点 `checkpoint/pre-sage-inplace`。A48 [四轮基准](docs/sage-performance.md)在 `artifacts/mp/large/sage-bench-04` 至 `07`，首图的十二对 RGB 一致，热图未逐张保存。DPM++ 2M 复测 20 张，Forge / CUDA 的中位耗时为 864.071 / 789.145 ms，整卡峰值为 6920 / 7933 MiB。计时边界、缓存和显存管理仍有差别。A49 固定输入 97 项、62 个算子形状和三条自由采样轨迹通过。[原位写回](docs/performance-optimization.md)的交错计时分别节省 25.43 和 30.66 ms。格式、Clippy、工作区测试和 116 个 Python 开发工具测试通过。
+
+正在按顺序验证 Vulkan 融合及引擎切换，再打包复验双精度参考。仍须分开处理不同型号和不同精度的验收。
+
 ## 2027-01-01 A47 / A48，默认 Auto 的真实 BF16/Sage
 
 代码检查点 `babe475`，此前 `3cef395` 修复解码归约，`7ffe51a` 增加重叠条带校验。原始基线、A39–45 失败和新的固定输入逐位成功结果均保留。`docs/sage-vae.md` 汇总 88 项实时和 29 项独立归一化回放。A46 三组 165 个自由采样节点和 16 对解码后 PNG 完全一致。A47 默认 Auto 扩展到九组 512²，567 项全部逐字节一致，包括 180 步 latent。见 [逐层结果](docs/numerical-validation.md)。实际入口 `Engine::prepare_precision`，显式 `--attention fp16` 锁定旧对照，`--attention sage` 强制满足条件。自动切换后清理文本权重与条件缓存。实测 17 次同引擎恢复及与显式模式逐字节对照通过。
