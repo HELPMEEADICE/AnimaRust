@@ -2,6 +2,10 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A62
+
+冻结代码 `df51122`，检查点 `checkpoint/a62-release`，在 `artifacts/mp/packages-a62` 生成 Windows 三包、源码包和 SHA256SUMS。8 次隔离出图、61 条解压包自由采样、3603 个节点均达标，836 步 latent 全等。硬件 35 项通过，Linux 仅交叉检查。详见 [A62](docs/release-a62.md)。A62 后提交 `6cbd97f` 允许 28/40 层与三个采样器的逐请求复验。新形状、内核和计时均在 A62 之后独立测试。保留全部 A62 原始记录。下轮仍须重打包复验，不能据此创建稳定标签。
+
 ## 2027-01-01 A58–A61
 
 更新前 HEAD `3fe041b`。配对计时 `15412e0` 与报告 `6f38019` 已提交。Vulkan 只在实测设备 10de:2702 默认融合混合 2048³ 投影写回 `5b3723a`。反序配对各 20 张从 1496.399 到 1453.951 ms，四条 A58 默认轨迹的 232 项与 A57 显式组合完全相同。`869eec0` 核验 28/40 层的完整 LoRA 参考。动态合并回退内存修复 `fcacbcd`。A61 秩 8 合并修正 `3fe041b`，原失败为两个后端 step11/12，修正后两组各 55 项达标，详见 [文本 LoRA](docs/text-lora.md)。A61 的真实合并、失败保留、卸载和回退测试通过 `artifacts/mp/test-sage-merge-a61.log`。主工作区 fmt、Clippy、test 和 Python 133 项通过。独立文本工具另行构建并运行。

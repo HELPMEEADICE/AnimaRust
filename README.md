@@ -10,7 +10,7 @@ Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的
 
 最新代码在 SM89 上支持 28/40 层的稠密 DiT 离线 LoRA。标准版 512²、12 步 DPM++ 2M 的[配对基准](docs/paired-performance.md)验证了全部 16 对 RGB，10 张热图从请求到主机 RGB 的中位耗时为 CUDA 752.400 ms、Forge 864.825 ms。CUDA 的 VAE 更慢，整卡占用也更高。此结果限于该硬件、输入和计时口径。Vulkan 独立混合精度路径的实测见[投影优化](docs/performance-optimization.md)。
 
-[A50 Windows 开发包实测](docs/release-a50.md)覆盖 CUDA、Vulkan 和双端构建，包含 [SageAttention2 整网](docs/sage-validation.md)。解压后跑了六组独立检查，双端程序另通过 9 组默认 BF16、20 组显式 FP16 和 20 组 Precise 自由采样。保留 [A33 历史快照](docs/release-a33.md)。
+[A62 Windows 开发包实测](docs/release-a62.md)覆盖 CUDA、Vulkan 和双端构建，包含 [SageAttention2 整网](docs/sage-validation.md)。8 项隔离出图与 61 组解压包自由采样全部通过，836 步 latent 与各自参考逐字节一致。历史快照见 [A50](docs/release-a50.md) 和 [A33](docs/release-a33.md)。
 
 ## 选择精度
 
