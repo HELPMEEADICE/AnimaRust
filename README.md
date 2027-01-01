@@ -14,6 +14,8 @@ Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的
 
 另在 512×384、Shift 3、串行 CFG 4 的两组加权长提示测试中，CUDA 与 Vulkan 的 48 个去噪 latent 与独立 Forge FP16 参考逐字节一致。详见 [Auto 长文本回归](docs/mixed-matrix.md)。
 
+稳定 Rust 的 [SM89 SageAttention2 算子探针](docs/performance-optimization.md)已对齐两组真实 BF16 输入的量化和输出。它仅用于固定输入研发，当前 CLI 不调用该探针。
+
 | 选项 | 行为 |
 |---|---|
 | `--precision auto` | 默认。设备支持时用 FP16 分块注意力、半精度打包的 MLP 和卷积输入 |

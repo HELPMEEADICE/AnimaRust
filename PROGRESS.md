@@ -2,6 +2,10 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A33 与 Sage 首块优化
+
+提交 `02bf7ac`。复验使用 `cargo run --release -p anima-cuda --example check_sage -- artifacts/mp-forge/sage-sm89-01/diag/sage --compare`。原始数据 `artifacts/mp/sage13{,b}.log`、`sage-bench-02/report.json` 和[性能文档](docs/performance-optimization.md)。首块两条量化加注意力路径分别为 123.90 与 79.87 µs。只覆盖固定 HND、SM89、batch 2，不能代表整网。cuBLASLt 缓存两种顺序实测均未证实端到端收益，保留 `ANIMA_CUDA_LT_PLAN=1` 实验，默认关闭。A33 程序 `artifacts/mp/v33.exe`，基准另见 `artifacts/mp-sweep-a33`。工作区 fmt/clippy/test 和 58 个开发工具测试通过。
+
 ## 2027-01-01 A32 复验与 SM89 SageAttention
 
 提交 `b9115b8`，检查点 `checkpoint/pre-sage-opt`。A32 复验实际 28 项 GPU 测试、20 组 Precise（224 步零差异）和 [20 组 Auto](docs/benchmark/mp-matrix-v32-all.csv)（1148 项全过，1108 项全等，240 步零差异）。先前两轮 Precise 的 CSV 与历史基线同字节。A32 三后端归档仍待重新打包。有效测试二进制 `artifacts/mp/v32.exe`。
