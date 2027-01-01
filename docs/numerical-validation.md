@@ -157,3 +157,8 @@ foreach ($id in $extra.Keys) {
 `tools/sage_matrix.py` 从实际 safetensors 目录检查 BF16 存储、无缝数据区间、每层 20 个矩阵或向量及其尺寸、7 个共享权重和组件参数数目。28 层与 40 层的 DiT 分别有 1,956,405,248 与 2,786,883,584 个参数。40 层模型中另存的三个位置缓冲合计 299 个元素，不计入 Forge 参数。文本适配器计入文本分支。没有连续覆盖所有块、缺失任一采样步或多出根节点均报错。
 
 单次矩阵用 `--dit-blocks 28` 或 `--dit-blocks 40` 锁定深度，省略时以第一份通过核查的权重为准。每组应有 15 + 深度 + 步数个根节点，12 步分别为 55 和 67 项。旧 28 层程序可不含深度字段，40 层必须记录 `precision.dit_blocks=40`。CPU 选项 `--verify-only` 仅核查参考与模型，不能证明实卡采样通过。已重验 9 份标准参考，见 `artifacts/mp/large/sage-matrix-a51-verify28`。
+## A55 大分辨率显式 FP16
+
+标准版、高显存、合批 CFG 4、Shift 1、CPU 种子 1234、12 步 DPM++ 2M / Normal。用 `tools/forge_precision.py --profile fp16` 为每个尺寸独立采集，再用 `tools/mixed_matrix.py` 驱动 v55 的 CUDA 和 Vulkan。只传种子，未注入初始噪声或中间值。阈值仍为 `tools/fp16-flow.json`。原始参考在 `artifacts/mp/large/highres-forge`，完整 trace 和报告在 `artifacts/mp/large/highres-a55`。
+
+[四个尺寸的逐组结果](benchmark/fp16-resolutions-a55.csv)覆盖 768×768、1024×1024、832×1216 和 1216×832。八组共 440/440 项达标，424 项逐字节一致，包含 96/96 步 latent。各组最早的非零误差均出现在 VAE，只有 VAE、RGB 两个节点存在差别。RGB PSNR 62.265–64.989 dB，SSIM 最低 0.999831。逐层导出及磁盘写入影响运行耗时，不能用这些耗时做热推理比较。此组无 BF16 Sage 证据。
