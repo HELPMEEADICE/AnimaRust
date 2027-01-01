@@ -69,8 +69,10 @@ impl CpuRng {
             let phase = (self.word() & 0xff_ffff) as f32 / 16_777_216.;
             let radius = (-2.0 * normal_math::log_unit(1.0 - *x)).sqrt();
             let (sin, cos) = normal_math::sin_cos_unit(phase);
-            *x = radius * cos;
-            *y = radius * sin;
+            // ATen normal_fill_16_AVX2 finishes with fmadd(n, std, mean).
+            // For std=1 and mean=+0 the add still turns a -0 product into +0.
+            *x = radius * cos + 0.0;
+            *y = radius * sin + 0.0;
         }
     }
 
@@ -170,6 +172,25 @@ mod tests {
         close(
             &noise(1234, 17)[..4],
             &[-0.11171857, -0.09228753, -0.7049197, -1.6023622],
+        );
+    }
+
+    #[test]
+    fn torch_avx2_zero_radius() {
+        // torch.randn(2048, generator=torch.Generator().manual_seed(102011))
+        // has a zero radial uniform with both sin and cos positive. Compare
+        // the signs explicitly because floating-point equality ignores them.
+        let draw = noise(102_011, 2048);
+        let zeros: Vec<_> = draw
+            .iter()
+            .filter(|&&x| x == 0.0)
+            .map(|x| x.to_bits())
+            .collect();
+        assert_eq!(zeros, [0, 0]);
+        assert_eq!(
+            draw.iter()
+                .fold(0u64, |s, v| s.wrapping_mul(31) ^ u64::from(v.to_bits())),
+            0xc487b458e27051e2
         );
     }
 
