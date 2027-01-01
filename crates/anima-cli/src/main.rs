@@ -55,6 +55,9 @@ struct Options {
     dit_precision: Option<Precision>,
     #[arg(long)]
     text_precision: Option<Precision>,
+    /// Widen dense Qwen and adapter weights directly to FP32 (Auto text only).
+    #[arg(long)]
+    source_text_weights: bool,
     #[arg(long)]
     vae_precision: Option<Precision>,
     /// DiT SDPA kernel selection (auto, fp16 or reference).
@@ -168,6 +171,7 @@ fn run<B: Backend>(
         mode: opt.precision.unwrap_or_default(),
         dit: opt.dit_precision,
         text: opt.text_precision,
+        source_text_weights: opt.source_text_weights,
         vae: opt.vae_precision,
         attention: opt.attention,
         serial_cfg: opt.serial_cfg,

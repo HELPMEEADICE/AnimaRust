@@ -45,6 +45,9 @@ pub struct PrecisionPolicy {
     pub mode: Precision,
     pub dit: Option<Precision>,
     pub text: Option<Precision>,
+    /// Expand dense Qwen and adapter weights directly to FP32, preserving
+    /// original BF16 bits as in the unforced Forge profile.
+    pub source_text_weights: bool,
     pub vae: Option<Precision>,
     pub attention: Attention,
     pub serial_cfg: bool,
@@ -56,6 +59,7 @@ pub struct Plan {
     pub mixed_dit: bool,
     pub mixed_vae: bool,
     pub float_text: bool,
+    pub source_text_weights: bool,
     pub half_attention: bool,
     pub allow_cfg_batch: bool,
     pub packed: bool,
@@ -68,6 +72,10 @@ impl PrecisionPolicy {
         let dit = self.dit.unwrap_or(self.mode);
         let text = self.text.unwrap_or(self.mode);
         let vae = self.vae.unwrap_or(self.mode);
+        ensure!(
+            !self.source_text_weights || text == Precision::Auto,
+            "source text weights require the Auto FP32 text path"
+        );
         let mixed_dit = dit != Precision::Precise;
         let mixed_vae = vae != Precision::Precise;
         ensure!(
@@ -93,6 +101,7 @@ impl PrecisionPolicy {
             half_attention,
             allow_cfg_batch: half_attention && !self.serial_cfg,
             float_text: text == Precision::Auto,
+            source_text_weights: self.source_text_weights,
             packed: caps.packed_gemm,
             quantized,
             caps,
@@ -107,6 +116,8 @@ impl Plan {
             "mode":format!("{:?}",self.mode).to_ascii_lowercase(),
             "dit":if self.mixed_dit {"fp16"} else {"fp16-products-fp32-activations"},
             "text":if self.float_text {"fp32-dense"} else {"fp16-products-fp32-activations"},
+            "source_text_weights":self.source_text_weights,
+            "dense_text_weights":if self.source_text_weights {"source to FP32"} else if self.float_text {"FP16 to FP32"} else {"reference"},
             "vae":if self.mixed_vae {"fp16-conv-fp32-acc"} else {"fp16-products-fp32-activations"},
             "attention":if self.half_attention {c.mixed_attention} else {c.attention},
             "dense_text_kernel":self.float_text.then_some(c.dense_text),
@@ -130,6 +141,23 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_weights_require_dense_text() {
+        let mut p = PrecisionPolicy {
+            source_text_weights: true,
+            ..Default::default()
+        };
+        assert!(
+            p.resolve(Default::default(), false)
+                .unwrap()
+                .source_text_weights
+        );
+        p.text = Some(Precision::Fast);
+        assert!(p.resolve(Default::default(), false).is_err());
+        p.text = None;
+        p.mode = Precision::Precise;
+        assert!(p.resolve(Default::default(), false).is_err());
+    }
     #[test]
     fn resolution() {
         let c = Capabilities {

@@ -240,6 +240,29 @@ impl<B: Backend> Engine<B> {
         self.conditions.push((text.to_owned(), cond.clone()));
         Ok(cond)
     }
+    /// Encode positive and negative prompts into separate row-major FP32
+    /// conditioning tensors with 1024 channels and at least 512 rows. The
+    /// optional trace uses the same token and layer names as generation.
+    pub fn encode_prompts(
+        &mut self,
+        prompt: &str,
+        negative: &str,
+        trace: Option<&Path>,
+    ) -> Result<[Vec<f32>; 2]> {
+        let previous = std::mem::replace(&mut self.net.trace.0, trace.map(Path::to_owned));
+        let batch = std::mem::replace(&mut self.net.cfg_batch, 1);
+        let result = (|| {
+            let p = self.condition(prompt, "")?;
+            let n = self.condition(negative, "neg_")?;
+            Ok([self.net.read(&p)?, self.net.read(&n)?])
+        })();
+        self.net.trace.0 = previous;
+        self.net.cfg_batch = batch;
+        if self.memory == Memory::Normal {
+            self.net.clear_cache();
+        }
+        result
+    }
     /// Apply the pixel convention of the selected VAE profile.
     pub fn quantize_rgb(&self, y: &[f32]) -> Vec<u8> {
         y.iter()

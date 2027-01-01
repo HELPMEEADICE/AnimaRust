@@ -144,6 +144,12 @@ impl<B: Backend> Network<B> {
                     l.name
                 );
                 if merge {
+                    ensure!(
+                        !self.plan.source_text_weights
+                            || !(l.name.starts_with("model.")
+                                || l.name.starts_with("llm_adapter.")),
+                        "source text weights do not support merged text adapters"
+                    );
                     groups.entry(l.name.clone()).or_default().push(l);
                     continue;
                 }
@@ -267,7 +273,7 @@ impl<B: Backend> Network<B> {
     pub fn vector(&self, name: &str, len: usize) -> Result<B::Buf> {
         self.cached(name, || {
             let mixed = if name.starts_with("model.") || name.starts_with("llm_adapter.") {
-                self.plan.float_text
+                self.plan.float_text && !self.plan.source_text_weights
             } else if name.starts_with("decoder.") || name.starts_with("conv2.") {
                 self.plan.mixed_vae
             } else {
@@ -449,6 +455,9 @@ impl<B: Backend> Network<B> {
             // Forge widens its stored low-precision parameters to match the FP32
             // token stream. Never round the activation before the dot product.
             let w = self.cached(&name, || {
+                if self.plan.source_text_weights {
+                    return self.gpu.upload(&src.f32(&name)?);
+                }
                 let mut stored = self.scratch.borrow_mut();
                 src.fill_f16(&name, &mut stored)?;
                 let floats = stored.to_f32_vec();
