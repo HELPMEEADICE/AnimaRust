@@ -643,14 +643,16 @@ impl<B: Backend> Network<B> {
                 heads: q.cols / dim,
                 dim,
             }
-        } else if !dit && self.plan.float_text && name.starts_with("model.") {
+        } else if self.plan.float_text
+            && (name.starts_with("model.") || name.starts_with("llm_adapter."))
+        {
             Op::TextAttention {
                 q: q.rows,
                 k: k.rows,
                 heads: q.cols / dim,
                 kv: k.cols / dim,
                 dim,
-                causal: true,
+                causal: name.starts_with("model."),
             }
         } else {
             Op::Attention {

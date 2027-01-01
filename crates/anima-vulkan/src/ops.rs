@@ -457,8 +457,9 @@ impl Backend for Vulkan {
             inputs.push((buf.0.len, buf.0.kind == Kind::Half));
         }
         op.validate(&inputs, len)?;
-        // The normal cooperative kernel already accumulates these
-        // projection shapes in a single FP32 matrix fragment.
+        // The mixed output projection has its own split-K schedule. Keep it
+        // independent from precise QKV and from quantized weights.
+        let mixed_dense = matches!(op, MixedGemm { .. });
         let op = match op {
             MixedGemm { m, n, k } => Gemm { m, n, k },
             other => other,
@@ -784,11 +785,12 @@ impl Backend for Vulkan {
                     (2..=16, 1024, 4096) if self.device.sdpa64 => 256,
                     (17..=35 | 64, 1024, 4096) if self.device.sdpa64 => 2048,
                     (51..=63, 1024, 4096) if self.device.sdpa64 => 832,
-                    (384 | 768, 2048 | 64, 2048) if self.device.aligned => 704,
+                    (384 | 768, 64, 2048) if mixed_dense || self.device.aligned => 704,
+                    (384 | 768, 2048, 2048) if self.device.aligned => 704,
                     (384, 8192, 2048) if self.device.aligned => 1024,
                     (384, 2048, 8192) if self.device.aligned => 832,
                     (256 | 512, 2048, 8192) if self.device.aligned => 1664,
-                    (256 | 512, 64, 2048) if self.device.aligned => 448,
+                    (256 | 512, 64, 2048) if mixed_dense || self.device.aligned => 448,
                     (768 | 1024 | 1536 | 2048 | 4096, 2048, 8192) if self.device.aligned => 2752,
                     _ => k,
                 };
@@ -931,7 +933,9 @@ impl Backend for Vulkan {
                         if self.compensated_attention(64)
                             && !causal
                             && heads == kv
-                            && (self.device.aligned || (q <= 64 && k <= 64)) =>
+                            && (self.device.aligned
+                                || matches!(op, TextAttention { .. })
+                                || (q <= 64 && k <= 64)) =>
                     {
                         launch!("sdpa64", params, grid(q.div_ceil(16) * heads))
                     }
