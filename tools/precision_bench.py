@@ -1,0 +1,497 @@
+"""Serial Forge and native cold/hot benchmark. Run with the Forge interpreter -I -B."""
+import argparse
+from contextlib import redirect_stdout
+import csv
+from functools import partial
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import shutil
+import statistics
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from forge_bench import FILES, NEGATIVE, PROMPT, isolate
+from benchmark_report import SOLVERS
+
+GPU_FIELDS = ("timestamp,name,uuid,driver_version,memory.used,memory.total,temperature.gpu,"
+              "clocks.sm,clocks.mem,utilization.gpu,utilization.memory,power.draw")
+ENGINES = ("forge", "cuda", "vulkan")
+MIB = 2**20
+
+
+def write(path, data):
+    with path.open("x", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False, allow_nan=False, indent=2)
+        file.write("\n")
+
+
+def table(path, rows):
+    with path.open("x", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def sha256(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def statistics_row(values):
+    ordered = sorted(values)
+    if not ordered or not all(math.isfinite(v) and v >= 0 for v in ordered):
+        raise ValueError("Invalid benchmark sample")
+
+    def percentile(fraction):
+        i = (len(ordered) - 1) * fraction
+        low = math.floor(i)
+        return ordered[low] + (ordered[math.ceil(i)] - ordered[low]) * (i - low)
+
+    return dict(n=len(values), mean=statistics.fmean(values), median=statistics.median(values),
+                p90=percentile(.90), p95=percentile(.95), stddev=statistics.pstdev(values),
+                min=ordered[0], max=ordered[-1])
+
+
+def runs(c):
+    # Rotate the start order. The first image in every process is always cold.
+    for index in range(c["cold"]):
+        engines = c["engines"]
+        offset = index % len(engines)
+        count = 1 if index + 1 < c["cold"] else 1 + c["warmup"] + c["hot"]
+        for backend in engines[offset:] + engines[:offset]:
+            yield backend, index + 1, count
+
+
+def gpu_sample():
+    command = ["nvidia-smi", "-i", "0", "--query-gpu=" + GPU_FIELDS, "--format=csv,noheader,nounits"]
+    result = subprocess.check_output(command, text=True, stderr=subprocess.STDOUT, timeout=10)
+    values = next(csv.reader([result.strip()], skipinitialspace=True))
+    return dict(zip(GPU_FIELDS.split(","), values, strict=True))
+
+
+def monitor(directory, command, *, env, cwd=None, check=True):
+    """Keep management API polling off the measured thread. No CUDA context here."""
+    import psutil
+
+    samples, host, warnings = [], [], []
+    done = threading.Event()
+
+    def poll_gpu():
+        while not done.is_set():
+            try:
+                samples.append(gpu_sample())
+            except (subprocess.SubprocessError, ValueError, OSError, StopIteration) as exc:
+                warnings.append(str(exc))
+                return
+            done.wait(0.25)
+
+    env = {k: v for k, v in env.items() if not k.startswith("ANIMA_")}
+    if cwd is None:
+        # Same fresh process-local CUDA cache convention as Forge's isolate().
+        cache = directory / "cuda-cache"
+        cache.mkdir()
+        env["CUDA_CACHE_PATH"] = str(cache)
+    write(directory / "launch.json", dict(argv=command, cwd=str(cwd or Path.cwd()),
+                                          env={k: env[k] for k in ("CUDA_CACHE_PATH", "CUDA_VISIBLE_DEVICES",
+                                               "CUDA_MODULE_LOADING", "NVIDIA_TF32_OVERRIDE") if k in env}))
+    thread = threading.Thread(target=poll_gpu)
+    psutil.cpu_percent()
+    thread.start()
+    try:
+        with (directory / "stdout.log").open("xb") as stdout, (directory / "stderr.log").open("xb") as stderr:
+            start_ns, start = time.time_ns(), time.perf_counter()
+            with subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr) as proc:
+                try:
+                    child = psutil.Process(proc.pid)
+                    while proc.poll() is None:
+                        memory = child.memory_info()
+                        cpu = child.cpu_times()
+                        host.append(dict(elapsed_s=time.perf_counter() - start, rss=memory.rss,
+                                         peak_rss=getattr(memory, "peak_wset", memory.rss),
+                                         system_used=psutil.virtual_memory().used,
+                                         system_cpu_percent=psutil.cpu_percent(),
+                                         user_s=cpu.user, kernel_s=cpu.system))
+                        try:
+                            proc.wait(timeout=.10)
+                        except subprocess.TimeoutExpired:
+                            pass
+                except psutil.NoSuchProcess:
+                    proc.wait()
+                except BaseException:
+                    if proc.poll() is None:
+                        proc.terminate()
+                    raise
+            elapsed = time.perf_counter() - start
+    finally:
+        done.set()
+        thread.join()
+        if samples:
+            table(directory / "gpu.csv", samples)
+        if host:
+            table(directory / "host.csv", host)
+    peak_gpu = [float(s["memory.used"]) for s in samples if s["memory.used"].isdecimal()]
+    write(directory / "process.json", dict(
+        started_ns=start_ns, process_s=elapsed, returncode=proc.returncode, warnings=warnings,
+        peak_gpu_device_mib=max(peak_gpu, default=None),
+        peak_process_rss_mib=max((s["peak_rss"] / MIB for s in host), default=None),
+        peak_system_used_mib=max((s["system_used"] / MIB for s in host), default=None),
+    ))
+    if check and proc.returncode:
+        raise RuntimeError(f"Worker exited {proc.returncode}, see {directory}/stderr.log and stdout.log")
+
+
+def native_command(c, backend, count, directory):
+    model, encoder, vae = c["files"]
+    command = [c["exe"], "benchmark", "--backend", backend, "--device", "0",
+               "--model", model, "--text-encoder", encoder, "--vae", vae,
+               "--output", str(directory / "first.png"), "--batch-size", str(count),
+               "--sampler", c["solver"], "--scheduler", c["scheduler"]]
+    for flag in ("prompt", "negative", "seed", "cfg", "shift", "width", "height",
+                 "steps", "precision", "memory"):
+        command.extend(("--" + flag, str(c[flag])))
+    for flag in ("dit_precision", "text_precision", "vae_precision", "attention"):
+        if c[flag]:
+            command.extend(("--" + flag.replace("_", "-"), c[flag]))
+    for path, strength in c["lora"]:
+        command.extend(("--lora", f"{path}:{strength}"))
+    if c["rng"] == "NV":
+        command.append("--nv-rng")
+    if c["noise"]:
+        command.extend(("--noise", c["noise"]))
+    return command
+
+
+def run(c, out, backend, launch, count):
+    reuse = backend == "forge" and c["forge_results"]
+    folder = (Path(reuse) if reuse else out) / f"{backend}-{launch}"
+    if not reuse:
+        folder.mkdir()
+        print(f"{folder.name} ({count} images)", flush=True)
+    if backend == "forge":
+        if not reuse:
+            with (folder / "report.log").open("x", encoding="utf-8") as log, redirect_stdout(log):
+                isolate(Path(c["forge"]), folder, count, False, c["solver"],
+                        worker_script=HERE / "precision_bench_forge.py",
+                        extra_args=["--config", str(out / "config.json")], runner=partial(monitor, folder))
+        report = json.loads((folder / "results.json").read_text("utf-8"))
+        if (report["models"] != c["files"] or report["rng"] != c["rng"]
+                or report["profile"] != c["forge_precision"]):
+            raise ValueError(f"Forge metadata mismatch in {folder}")
+        jobs = report["images"]
+        first = dict(started_unix_ns=report["started_unix_ns"], lora_s=report["lora_s"],
+                     model_open_s=report["load_seconds"], initialize_s=report["initialize_seconds"])
+        precision = {k: report[k] for k in ("profile", "precision", "attention", "flags")}
+    else:
+        monitor(folder, native_command(c, backend, count, folder), env=os.environ)
+        jobs = [json.loads(line) for line in (folder / "stdout.log").read_text("utf-8").splitlines()]
+        first = jobs[0]
+        precision = first["precision"]
+        if (not isinstance(precision, dict) or precision.get("mode") != c["precision"]
+                or any(j["precision"] != precision for j in jobs)):
+            raise ValueError(f"Missing or changing native precision in {folder}")
+        write(folder / "results.json", jobs)
+    if len(jobs) != count:
+        raise ValueError(f"Missing images in {folder}")
+    proc = json.loads((folder / "process.json").read_text("utf-8"))
+    if proc["returncode"] != 0:
+        raise ValueError(f"Unsuccessful worker in {folder}")
+    png = folder / ("first-0001.png" if backend != "forge" and count > 1 else "first.png")
+    with (folder / "gpu.csv").open(encoding="utf-8") as file:
+        gpu = next(csv.DictReader(file))
+    if gpu["uuid"] != c["gpu"]["uuid"] or gpu["driver_version"] != c["gpu"]["driver_version"]:
+        raise ValueError("GPU or driver changed during benchmarking")
+    results, steps = [], []
+    for i, job in enumerate(jobs):
+        if (job["backend"] != backend or job["seed"] != c["seed"] + i
+                or gpu["name"].lower() not in job["device_name"].lower()
+                or len(job["steps_s"]) != c["steps"] or not job["denoise_s"] > 0
+                or any(not math.isfinite(t) or t < 0 for t in job["steps_s"])
+                or (job["png_s"] is None) != (i > 0)):
+            raise ValueError(f"Unexpected record in {folder}: {job}")
+        key = dict(engine=backend, launch=launch, index=i, seed=job["seed"],
+                   phase="cold" if not i else "warmup" if i <= c["warmup"] else "hot")
+        results.append(dict(
+            **key, **{k: job[k] for k in ("inference_s", "text_s", "denoise_s", "vae_s",
+                                          "it_s", "png_s", "peak_mib")},
+            step_mean_s=job["denoise_s"] / c["steps"],
+            inference_png_s=None if i else job["inference_s"] + job["png_s"],
+            startup_s=None if i else (first["started_unix_ns"] - proc["started_ns"]) * 1e-9,
+            first_png_wall_s=None if i else (png.stat().st_mtime_ns - proc["started_ns"]) * 1e-9,
+            initialize_s=first.get("initialize_s") if not i else None,
+            gpu_init_s=first.get("gpu_init_s") if not i else None,
+            model_open_s=first["model_open_s"] if not i else None,
+            lora_s=first.get("lora_s") if not i and c["lora"] else None,
+        ))
+        steps.extend(dict(**key, step=n, seconds=t) for n, t in enumerate(job["steps_s"], 1))
+    return results, steps, dict(engine=backend, launch=launch, png=str(png),
+                                device=jobs[0]["device_name"], precision=precision, **proc)
+
+
+def verify_previous(c):
+    """Only read a completed, matching Forge run. Never write to its directory."""
+    root = Path(c["forge_results"])
+    previous = json.loads((root / "report.json").read_text("utf-8"))
+    old = previous["config"]
+    if "forge" not in old["engines"] or old.get("forge_results"):
+        raise ValueError("Use the original Forge results directory")
+    for key in ("forge", "files", "lora", "prompt", "negative", "rng", "noise", "seed",
+                "width", "height", "cfg", "shift", "steps", "solver", "scheduler",
+                "batch_size", "serial_cfg", "forge_precision", "cold", "warmup", "hot", "smoke"):
+        if old[key] != c[key]:
+            raise ValueError(f"Different Forge input: {key}")
+    for key in ("name", "driver_version", "uuid"):
+        if old["gpu"][key] != c["gpu"][key]:
+            raise ValueError(f"Different GPU or driver: {key}")
+    for path in [*c["files"], *(pair[0] for pair in c["lora"]), c["noise"]]:
+        if path and old["sha256"][path] != c["sha256"][path]:
+            raise ValueError(f"Different file content: {path}")
+    for engine, launch, count in runs(old):
+        if engine != "forge":
+            continue
+        rows, _, proc = run(c, root, engine, launch, count)
+        raw = [r for r in previous["images"] if r["engine"] == engine and r["launch"] == launch]
+        if raw != rows:
+            raise ValueError(f"Changed Forge timing records in launch {launch}")
+        pixel_checks(c, [proc])
+        if proc not in previous["processes"]:
+            raise ValueError(f"Changed Forge process metadata or PNG in launch {launch}")
+
+
+def verify_inputs(c, out):
+    """Hash native RNG replays after measurement, never feed them to Forge."""
+    element_count = c["width"] * c["height"] // 4
+    count = 1 + c["warmup"] + c["hot"]
+    draws = (c["steps"] if c["solver"] == "euler-a" else 1) - int(bool(c["noise"]))
+    command = [c["inputs"], c["scheduler"], str(c["steps"]), str(c["shift"]), c["rng"],
+               str(c["seed"]), str(count), str(element_count), str(draws)]
+    raw = {}
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as child:
+        def read(size):
+            data = child.stdout.read(size)
+            if len(data) != size:
+                raise RuntimeError("Truncated benchmark_inputs output")
+            return data
+
+        grid = read(4 * (c["steps"] + 1))
+        for seed in range(c["seed"], c["seed"] + count):
+            hashes = [c["sha256"][c["noise"]]] if c["noise"] else []
+            hashes.extend(hashlib.sha256(read(element_count * 4)).hexdigest() for _ in range(draws))
+            raw[seed] = hashes
+        if child.stdout.read(1) or child.wait():
+            raise RuntimeError("Invalid benchmark_inputs output")
+    errors = []
+    root = Path(c["forge_results"] or out)
+    for i in range(1, c["cold"] + 1):
+        report = json.loads((root / f"forge-{i}/results.json").read_text("utf-8"))
+        if struct.pack(f"<{c['steps'] + 1}f", *report["sigmas"]) != grid:
+            errors.append(f"Different sigma grid for launch {i}")
+        for job in report["images"]:
+            if job["noise_sha256"] != raw[job["seed"]]:
+                errors.append(f"Different draws for launch {i} seed {job['seed']}")
+    return dict(argv=command, sigmas_sha256=hashlib.sha256(grid).hexdigest(),
+                noise_sha256=raw, errors=errors)
+
+
+def summary(rows):
+    stats = []
+    for engine, phase in dict.fromkeys((r["engine"], r["phase"]) for r in rows):
+        group = [r for r in rows if r["engine"] == engine and r["phase"] == phase]
+        for metric in rows[0]:
+            if not metric.endswith(("_s", "_mib")):
+                continue
+            values = [r[metric] for r in group if r[metric] is not None]
+            if values:
+                if len(values) != len(group):
+                    raise ValueError(f"Missing {metric} in {engine} {phase} results")
+                stats.append(dict(engine=engine, phase=phase, metric=metric, **statistics_row(values)))
+    return stats
+
+
+def pixel_checks(c, processes):
+    """First-image RGB diagnostics only. Full layer acceptance is separate."""
+    import numpy as np
+    from PIL import Image
+    from compare import metrics, check
+
+    limits = json.loads((HERE / "fp16-flow.json").read_text("utf-8"))
+    images, checks = {}, []
+    for p in processes:
+        with Image.open(p["png"]) as image:
+            if image.format != "PNG" or image.size != (c["width"], c["height"]):
+                raise ValueError(f"Unexpected image {p['png']}")
+            rgb = np.asarray(image.convert("RGB"))
+            low, high = image.convert("L").getextrema()
+            if low == high:
+                raise ValueError(f"Constant image {p['png']}")
+        p["first_rgb_sha256"] = hashlib.sha256(rgb.tobytes()).hexdigest()
+        if p["engine"] == "forge":
+            recorded = json.loads((Path(p["png"]).parent / "results.json").read_text("utf-8"))
+            if recorded["images"][0]["rgb_sha256"] != p["first_rgb_sha256"]:
+                raise ValueError("Saved PNG differs from the Forge RGB samples")
+        images[p["engine"], p["launch"]] = rgb
+    for (engine, launch), image in images.items():
+        if engine == "forge" or ("forge", launch) not in images:
+            continue
+        result = metrics(images["forge", launch], image, image=True)
+        checks.append(dict(engine=engine, launch=launch, metrics=result, errors=check("rgb", result, limits)))
+    return checks
+
+
+def configure(args):
+    forge = args.forge.resolve()
+    out = args.out.resolve()
+    if out.is_relative_to(forge.parent) or out.exists():
+        raise ValueError("Use a new directory outside the Forge installation")
+    if args.engines is None:
+        args.engines = list(ENGINES[1:] if args.forge_results else ENGINES)
+    if args.forge_results:
+        if "forge" in args.engines or out.is_relative_to(args.forge_results.resolve()):
+            raise ValueError("Use a separate native output directory with --forge-results")
+        args.engines = ["forge", *args.engines]
+    if len(set(args.engines)) != len(args.engines):
+        raise ValueError("Duplicate engine")
+    if args.smoke:
+        args.cold, args.warmup, args.hot = 1, 0, 1
+    elif args.cold < 3 or args.warmup < 3 or args.hot < 10:
+        raise ValueError("Need >=3 cold starts, >=3 warmups and >=10 hot samples")
+    if (min(args.width, args.height) <= 0 or args.width % 16 or args.height % 16
+            or not 1 <= args.steps <= 1000 or not 0 <= args.seed <= 2**32 - args.hot - args.warmup - 1
+            or not (math.isfinite(args.shift) and args.shift > 0 and math.isfinite(args.cfg)
+                    and args.cfg >= 1)):
+        raise ValueError("Unsupported size, steps, seed, shift or CFG")
+    if "<lora:" in args.prompt.lower():
+        raise ValueError("Use --lora PATH:WEIGHT for both runtimes")
+    c = vars(args).copy()
+    c.update(forge=str(forge), out=str(out), scheduler=SOLVERS[args.solver], batch_size=1,
+             forge_results=str(args.forge_results.resolve()) if args.forge_results else None,
+             exe=str(args.exe.resolve()), lora=[], noise=None, files=[])
+    for option, default in zip(("model", "text_encoder", "vae"), FILES):
+        path = c.pop(option) or forge / "models" / default
+        c["files"].append(str(path.resolve(strict=True)))
+    paths = list(c["files"])
+    if set(args.engines) != {"forge"}:
+        paths.append(c["exe"])
+    if args.inputs:
+        c["inputs"] = str(args.inputs.resolve(strict=True))
+        paths.append(c["inputs"])
+    for arg in args.lora:
+        path, value = arg.rsplit(":", 1)
+        path, weight = str(Path(path).resolve(strict=True)), float(value)
+        if not math.isfinite(weight):
+            raise ValueError("Non-finite LoRA strength")
+        c["lora"].append([path, weight])
+        paths.append(path)
+    if args.noise:
+        if args.noise.stat().st_size != args.width * args.height:
+            raise ValueError("Wrong float32 NCHW noise byte count")
+        c["noise"] = str(args.noise.resolve())
+        paths.append(c["noise"])
+    c.update(system=platform.platform(), python=sys.version, sha256={p: sha256(Path(p)) for p in paths})
+    return c
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--forge", type=Path, required=True)
+    parser.add_argument("--exe", type=Path, default=Path("target/release/anima-cli.exe"))
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--engines", choices=ENGINES, nargs="+")
+    parser.add_argument("--forge-results", type=Path, help="Reuse a read-only matching Forge benchmark")
+    parser.add_argument("--inputs", type=Path, help="Release benchmark_inputs example for exact RNG and grid checks")
+    parser.add_argument("--precision", choices=["auto", "precise", "fast"], default="auto")
+    for component in ("dit", "text", "vae"):
+        parser.add_argument(f"--{component}-precision", choices=["auto", "precise", "fast"])
+    parser.add_argument("--attention", choices=["auto", "reference", "fp16"])
+    parser.add_argument("--forge-precision", choices=["default", "fp16"], default="default")
+    parser.add_argument("--memory", choices=["auto", "high", "normal", "low", "cpu-offload"], default="auto")
+    parser.add_argument("--serial-cfg", action="store_true", help="Disable batching positive/negative in Forge")
+    parser.add_argument("--rng", choices=["CPU", "NV"], default="CPU")
+    parser.add_argument("--noise", type=Path, help="Reuse one fixed f32 initial noise on all runs")
+    parser.add_argument("--solver", choices=SOLVERS, default="dpmpp-2m")
+    parser.add_argument("--prompt", default=PROMPT)
+    parser.add_argument("--negative", default=NEGATIVE)
+    parser.add_argument("--lora", action="append", default=[], metavar="PATH:WEIGHT")
+    for flag in ("model", "text-encoder", "vae"):
+        parser.add_argument("--" + flag, type=Path)
+    for flag, default in dict(width=512, height=512, steps=12, seed=1234, cfg=4., shift=1.,
+                              cold=3, warmup=3, hot=10).items():
+        parser.add_argument("--" + flag, type=type(default), default=default)
+    parser.add_argument("--smoke", action="store_true", help="Diagnostic only, 1 cold and 1 subsequent image")
+    args = parser.parse_args()
+    c = configure(args)
+    if not shutil.which("nvidia-smi"):
+        raise RuntimeError("This paired NVIDIA benchmark requires nvidia-smi")
+    c["gpu"] = gpu_sample()
+    out = Path(c["out"])
+    if c["forge_results"]:
+        verify_previous(c)
+    out.mkdir(parents=True)
+    write(out / "config.json", c)
+    rows, steps, processes = [], [], []
+    for backend, launch, count in runs(c):
+        images, intervals, proc = run(c, out, backend, launch, count)
+        rows.extend(images)
+        steps.extend(intervals)
+        processes.append(proc)
+    table(out / "images.csv", rows)
+    table(out / "steps.csv", steps)
+    stats = summary(rows)
+    stats.extend(summary([
+        dict(engine=p["engine"], phase="single_process" if p["launch"] < c["cold"] else "series_process",
+             **{k: p[k] for k in ("process_s", "peak_gpu_device_mib", "peak_process_rss_mib",
+                                  "peak_system_used_mib") if k in p})
+        for p in processes
+    ]))
+    table(out / "summary.csv", stats)
+    checks = pixel_checks(c, processes)
+    inputs = verify_inputs(c, out) if c["inputs"] and "forge" in c["engines"] else None
+    limits = [
+        "Diagnostic timings only. Check effective component precision and full-layer regression separately.",
+        "Warm requests reuse each engine's own caches. Model files were hashed before timing. OS and driver caches may be warm.",
+        "Forge wall time includes process_images and final sync. Native inference_s covers Engine.generate.",
+        "Forge stages use CUDA event intervals including launch gaps. Native stages use wall time.",
+        "Forge steps start at the first DiT call, ending at the next step or sample return.",
+        "Native steps use completion callbacks. The first includes noise generation after text.",
+        "Process memory spans the entire process. GPU polling covers the whole device, allocator peaks are cumulative.",
+        "Forge initialization includes imports, WebUI and CUDA. Native device initialization is split out.",
+        "First PNG wall time uses the output file modification timestamp. It includes startup.",
+        "Percentiles use linear interpolation. Standard deviation uses population variance.",
+    ]
+    if c["forge_results"]:
+        limits.append("Forge was run earlier. Check both telemetry logs for clock, load and thermal differences.")
+    for engine in c["engines"]:
+        plans = [p["precision"] for p in processes if p["engine"] == engine]
+        if any(p != plans[0] for p in plans):
+            raise ValueError(f"Different precision plans across {engine} processes")
+        if engine != "forge":
+            for key in ("cfg", "differences"):
+                if plans[0].get(key):
+                    limits.append(f"{engine} {key}: {plans[0][key]}")
+    if inputs:
+        limits.append("Random draws and sigmas checked by replay of the sampler crate, outside the timed CLI.")
+    elif not c["noise"]:
+        limits.append("Independent RNG streams. Matching seeds alone do not prove identical initial noise.")
+    if c["solver"] == "euler-a" and not inputs:
+        limits.append("Ancestral increments are generated independently. Verify RNG equivalence separately.")
+    if args.smoke:
+        limits.append("Smoke run does not meet the sample count for a benchmark.")
+    write(out / "report.json", dict(config=c, processes=processes, images=rows, stats=stats,
+                                     first_rgb=checks, inputs=inputs, caveats=limits, strict_comparison=False))
+    print(json.dumps([s for s in stats if s["metric"] == "inference_s"], indent=2))
+    if inputs and inputs["errors"]:
+        raise SystemExit("Sigma or RNG mismatch. See report.json for all errors.")
+    if any(c["errors"] for c in checks):
+        raise SystemExit("First-image RGB outside locked limits. See report.json for all errors.")
+
+
+if __name__ == "__main__":
+    main()
