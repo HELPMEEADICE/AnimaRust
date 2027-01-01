@@ -2,7 +2,9 @@
 
 ## 每个引擎的精度策略
 
-`Engine::open` 使用默认 `PrecisionPolicy`。`open_with_precision` 根据组件选项、量化状态与后端能力解析 [Plan](../crates/anima-model/src/precision.rs)。一个引擎持有一套不可外部修改的执行计划，切换计划或设备需新建引擎。模型映射、LoRA 合并副本和提示缓存都不会跨引擎共享。`--attention auto` 在缺少 FP16 注意力支持时使用后端原有注意力，并在 JSON 中报告实际路径。显式 `--attention sage` 选择实验性 SM89 BF16 管线，条件不满足时返回错误。
+`Engine::open` 使用默认 `PrecisionPolicy`。`open_with_precision` 根据组件选项、量化状态与后端能力解析基础 [Plan](../crates/anima-model/src/precision.rs)。模型、设备和用户策略在引擎生命周期内固定。A47 起，符合条件的 CUDA SM89 引擎可按请求在 BF16 Sage 与常规 FP16 两个计划之间切换。模型映射、LoRA 合并副本、设备缓冲和条件缓存都不会跨引擎共享。
+
+完整请求可用 `engine.prepare_precision(&request)?.report()` 提前获取实际计划，`generate` 自身也会检查。`engine.precision()` 只返回最近一次解析的计划，刚打开自适应引擎时仍是基础计划。CLI 在设置 LoRA 和构造请求后执行准备，启动日志和每张图的 JSON 给出 `precision`，另列最终 `memory` 和 `cfg_batch`。准备时间 `precision_init_s` 计入 `load_s`，与 `model_open_s` 分列。比较不同版本的首图耗时应同时核对这些阶段。
 
 Auto 的 FP16 配置中，Qwen 和 adapter 的普通矩阵用 FP32 激活，存储权重按 Forge 的加载规则转为半精度后扩到 FP32。DiT 权重与投影输入采用 FP16，FP32 累加，投影结果在指定边界舍入。残差与采样状态保留 FP32。MLP 的首个投影与 GELU 舍入后直接打包，卷积按单帧因果核分块展开为半精度。跨算子的普通缓冲仍以 FP32 为主，详见[实测对照](forge-precision.md)。
 
@@ -40,7 +42,7 @@ Forge 入口为 `backend/diffusion_engine/anima.py`。注册到 `huggingface_gue
 
 ### 单帧 VAE
 
-`backend/nn/wan_vae.py` 与 `modules_forge/packages/huggingface_guess/latent.py` 给出解码路径。按通道还原 z × std + mean，执行 post-quant、初始卷积、残差与 384 维空间注意力、四组残差与三次 2 倍上采样，最后归一化、SiLU、RGB 卷积。单帧因果卷积只访问最后时间片。GPU 以 NHWC 布局进行分块 im2col，分块保留完整邻域。输出范围裁剪至 [−1,1] 后线性映射至 0..255，混合 VAE 直接截断，精确 VAE 按 nearest-even 舍入到 8 位。当前公开管线只做文生图与解码。
+`backend/nn/wan_vae.py` 与 `modules_forge/packages/huggingface_guess/latent.py` 给出解码路径。按通道还原 z × std + mean，执行 post-quant、初始卷积、残差与 384 维空间注意力、四组残差与三次 2 倍上采样，最后归一化、SiLU、RGB 卷积。单帧因果卷积只访问最后时间片。常规 GPU 路径以 NHWC 布局进行分块 im2col，分块保留完整邻域。Sage 对首个空间卷积和 RGB 输出头使用独立内核。输出范围裁剪至 [−1,1] 后线性映射至 0..255，混合 VAE 直接截断，精确 VAE 按 nearest-even 舍入到 8 位。
 
 ## 计算与存储
 
@@ -55,26 +57,33 @@ Precise 使用 FP16 乘数、FP32 累加和残差，注意力 softmax、归一�
 - Vulkan 存储、描述符与命令引用由 fence 管理。释放用户句柄不会提前释放未提交命令所需的内存。设备池可用 `Engine::trim` 清空。
 - Auto 离线合并先从原始 LoRA 因子计算 FP32 增量，每个适配器独立缩放、舍入到 FP16 并更新 FP16 临时副本。混合文本层再将合并权重扩展到 FP32。新适配器集构造成功后整体替换。合并从只读文件生成独立权重。失败不会累积更改。标签路径限定在指定 LoRA 根目录内。
 
-## 显式 SM89 BF16 管线
+## SM89 BF16 管线
 
-`--backend cuda --precision auto --attention sage --memory high` 对应 `PrecisionPolicy { attention: Attention::Sage, ..Default::default() }` 和 `Memory::High`。引擎及三个组件都要求 Auto。使用 `--memory auto` 时，最终解析结果也必须为 High。当前仅 CUDA 计算能力 8.9 启用该能力，常规 Auto 不会因检测到 SM89 自动切换。Precise、Fast、Vulkan 及其他 CUDA 架构保留各自路径。
+### 自动选择与显式要求
 
-[Engine](../crates/anima-model/src/lib.rs) 要求标准 28 块 BF16 主干、BF16 VAE、未量化组件，拒绝非空 LoRA 列表。图像固定为 512×512，正负条件各为 512×1024，包含有效的补零行。生成必须同时执行两个 CFG 分支，要求 CFG 不等于 1，不能设置 `--serial-cfg`。这些限制适用于完整管线。独立注意力探针另测的非整齐长度、单分支形状不能用来判断整图支持范围。
+[Engine](../crates/anima-model/src/lib.rs) 分两次选择。下面的检查适用于 `--precision auto --attention auto`，三个组件也均须为 Auto 或省略。自动选择与切换的实测范围见[数值验证](numerical-validation.md)。
+
+1. 打开模型时，后端须提供 CUDA SM89 BF16 能力，显存模式实际解析为 High，且未要求串行 CFG。引擎检查 28 块主干，DiT、文本编码器和 VAE 的映射张量都能读取稠密 BF16 原始值，无量化、无不支持的主干偏置。满足条件时保留两个候选计划，首次使用 BF16 时才建立专用管线。
+2. 每张图要求无 LoRA，尺寸 512×512，CFG 不等于 1，正负提示各至多 512 个 T5 词元（含结束符），补齐后均为 512×1024。DPM++ SDE 暂走常规路径。单独调用 `encode_prompts` 时按文本长度选路，`decode_latent` 按图像尺寸选路，两者都要检查适配器状态。它们不包含完整生成请求的所有限制。
+
+条件不满足时沿用基础计划，`precision.fallback` 给出原因，缺少快速 FP16 注意力时使用后端原有实现。初始化 Sage 失败会记录错误，本引擎之后保留基础计划。已进入前向计算后若出错，直接返回错误，不重试另一种精度。正常切换会清空文本条件和网络权重缓存，退出 Sage 时释放其独立管线。适配器先按基础计划构造，更新失败保留原状态。启用 LoRA 后走常规路径，移除后下次请求重新判定。
+
+显式 `--attention sage` 要求使用 Sage，设备、模型、显存或请求不支持时会报错。显式 `--attention fp16` 可在支持的设备上固定旧混合注意力，`--attention reference` 只选择参考注意力。完整历史精度使用 `--precision precise`。Fast、Precise、非 SM89 CUDA 和 Vulkan 均不会自动进入 Sage。Vulkan 的 SPIR-V 和设备资源独立于 CUDA，Vulkan-only 构建不需要 CUDA 工具链。
 
 ### 数据流和资源
 
-1. [SagePipeline](../crates/anima-tensor/src/lib.rs) 由 CUDA 后端为每个引擎创建。Qwen 和适配器继续使用共享文本网络，稠密权重从原始类型直接扩到 FP32。每张图都调用 `prepare`，先清除旧条件和步号，再将 FP32 条件按先负后正转成 BF16，上传到引擎自己的流。命中文本缓存时也会准备当前图片的条件。
-2. [BF16 主干](../crates/anima-cuda/src/sage/block.rs) 每步接收 FP32 latent 与时间，按 BF16 边界打包并构建双分支 patch。投影使用 [cuBLASLt](sage-lt.md) 的 BF16 输入输出和 FP32 计算类型。自注意力将 Q、K、V 权重按输出通道拼接后按块缓存，交叉注意力在每步重新投影。两路注意力均为 16 头、头宽 128，Q 长 1024，K 分别长 1024 和 512。层归一化用 FP32 归约，调制和门控残差写回 BF16。
+1. [SagePipeline](../crates/anima-tensor/src/lib.rs) 由 CUDA 后端为每个引擎创建。Qwen 和适配器继续使用共享文本网络，稠密权重从原始类型直接扩到 FP32。每张图都调用 `prepare`，先清除全部交叉 K/V、旧条件和步号，再将 FP32 条件按先负后正转成 BF16，上传到引擎自己的流。即使文本缓存命中或上次生成被取消，也从当前图片的条件重新开始。
+2. [BF16 主干](../crates/anima-cuda/src/sage/block.rs) 每步接收 FP32 latent 与时间，按 BF16 边界打包并构建双分支 patch。投影使用 [cuBLASLt](sage-lt.md) 的 BF16 输入输出和 FP32 计算类型。自注意力将 Q、K、V 权重按输出通道拼接后按块缓存。交叉注意力每步计算 Q，首步按块保存条件对应的 INT8 K、E4M3FN V 和两份 FP32 缩放表，后续步骤复用。验证探针或指定细查块可绕开缓存。两路注意力均为 16 头、头宽 128，Q 长 1024，K 分别长 1024 和 512。层归一化用 FP32 归约，调制和门控残差写回 BF16。
 3. [Sage 内核](../crates/anima-cuda/src/sage/mod.rs) 由 Rust 生成 PTX 8.7，交由 CUDA 驱动加载。按 HND 排列的 BF16 输入经 K 中心化和逐线程量化，QK 用 INT8 乘法和 INT32 累加。在线 softmax 用 FP32 分母，PV 使用 E4M3 乘数、FP16 分块累加和 FP32 运行和，最终写 BF16。每步完成后将两路预测转成 FP32，以正、负顺序交还模型层。采样器按分支计算 `x − σv`，再用 FP32 合并 CFG。
-4. [Wan 解码器](../crates/anima-cuda/src/sage/vae.rs) 将单帧因果卷积核最后一片打包并缓存在设备，偏置和 gamma 同属该解码器。3×3 卷积分块展开邻域，1×1 直接投影，最近邻上采样在读取邻域时完成。空间注意力使用 384 通道的 BF16 Q/K/V 和 FP32 在线统计，独立于 DiT 的 INT8/FP8 注意力。卷积、偏置、残差存在各自的 BF16 舍入边界。
+4. [Wan 解码器](../crates/anima-cuda/src/sage/vae.rs) 仅打包因果卷积核的最后一片。1×1 直接投影，首个 16 通道空间卷积用隐式 Tensor Core GEMM，普通 3×3 按 64 或 32 通道分组展开，最近邻上采样合入邻域读取。96→3 输出头使用共享内存和 FP32 标量 FMA。归一化采用半 warp 的 4×4 求和树。空间 SDPA 以 128 键分块，使用 BF16 乘数和 FP32 在线统计，独立于 DiT 的 INT8/FP8 注意力。各舍入位置和失败实验见 [A46 验证](sage-vae.md)。
 
-DiT 与 VAE 各持有一份 32 MiB cuBLASLt 工作区。当前 `resident_bytes` 计入这两份工作区、设备权重缓存、旋转表和当前条件。激活和解码结果随调用释放。`Engine::memory` 将这部分常驻量加到后端跟踪的当前值和历史峰值上，未覆盖 Sage 每次调用的所有临时分配。驱动占用和进程峰值需要另行采样。
+DiT 与 VAE 各复用一份 32 MiB cuBLASLt 工作区。稠密投影只在 beta=0 且完整覆盖输出时略过清零。每次仍查询首个启发式候选，布局与算法复用试验未保留。VAE 额外限制 split-K。[Lt 实验](sage-lt.md)记录了这些选择的依据。`resident_bytes` 计入工作区、设备权重、旋转表、当前条件和已生成的跨步 K/V。激活和解码结果随调用释放。`Engine::memory` 将这部分常驻量加到后端跟踪的当前值和历史峰值上，未覆盖所有 Sage 临时分配。驱动占用和进程峰值需要另行采样。
 
 ### 构建和证据范围
 
 [构建脚本](../crates/anima-cuda/build.rs) 在 `ANIMA_EMBED_PTX=1` 时使用构建机 NVRTC 生成通用 compute_75、compute_80 PTX，以及 compute_89 的 DiT 和 VAE 辅助内核。未嵌入时，开发构建在运行期间用 NVRTC 编译辅助内核。Sage 的 Q/K 量化、V 打包和注意力 PTX 由 Rust 直接生成。Vulkan-only 构建不需要这些模块。
 
-当前 [check_sage 示例](../crates/anima-cuda/examples/check_sage/main.rs) 的 `--sample` 和 `--vae` 通过 Engine 调用显式 Sage 管线。固定输入模式由库内的诊断入口处理。历史提交 `ebf553a` 的[自由采样验证](sage-validation.md)记录了三种 12 步采样的节点结果、早期失败和第 3 步 K 均值修复，VAE 与 RGB 尚有差异。该探针数据仅对应当时的实现。当前 CLI 和独立发行包需要各自的数值、性能及依赖复验。
+[check_sage 示例](../crates/anima-cuda/examples/check_sage/main.rs) 的 `--sample` 和 `--vae` 通过 Engine 调用显式 Sage 管线。历史提交 `ebf553a` 的[自由采样验证](sage-validation.md)保留第 3 步 K 均值修复和当时的 VAE、RGB 差异。A46 在标准版实测三种 12 步采样，CLI 各 55 个节点均与默认 Forge 参考逐字节一致。[固定输入与自由采样报告](sage-vae.md)单列 88 个实际解码器节点和 29 个归一化回放。该组结果仅覆盖所列 SM89 请求，独立发行包另行验收。
 
 ## 上游核对
 

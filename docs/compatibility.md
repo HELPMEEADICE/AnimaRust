@@ -2,9 +2,16 @@
 
 ## 区分参考精度
 
-下方既有回归覆盖历史精度。当前默认 Auto 的硬件和模型覆盖请单独查阅[混合矩阵](mixed-matrix.md)。本轮实测为 SM89，SM75、AMD、Intel 和 Linux GPU 尚无本轮通过记录。能加载量化文件不等于执行原生 FP8 或整数矩阵乘法。
+当前为开发版。A47 起，默认 Auto 在符合条件的 CUDA SM89 请求上优先选择与 Forge 缺省配置对应的 BF16 Sage 管线。其他请求沿用各后端的基础计划。以运行 JSON 的 `precision.sage`、`dit`、`attention`、`fallback`、显存模式和 `cfg_batch` 确认实际执行路径。相同的 `--precision auto` 可能对应不同参考，详见[精度映射](forge-precision.md)。
 
-状态为开发版。结果限于下表的权重、设备、推理精度与采样设置。每一格的链接指向该组合的逐层原生数值报告。
+| 范围 | 选路与限制 | 已有验证 |
+|---|---|---|
+| CUDA SM89 BF16 | 自动选择要求全部精度和注意力为 Auto，实际 High，标准 28 块、稠密 BF16 组件、无不支持的主干偏置。单图 512²，正负条件各至多 512 个 T5 词元，合批 CFG，CFG 不等于 1，无 LoRA | A46 显式 Sage 三组各 55/55 节点逐字节一致，见[解码和自由采样](sage-vae.md) |
+| 其他 CUDA 请求 | 40 块、量化、LoRA、长条件、非 512²、串行 CFG、CFG=1、DPM++ SDE、非 High 显存模式等不自动进入 Sage。指定 `--attention sage` 要求使用该管线，不会静默改选 | 常规 FP16 记录见[混合矩阵](mixed-matrix.md)。SM75 保留原生 CUDA 路径，本轮无实机通过记录 |
+| Vulkan | 继续使用独立 Vulkan 着色器。Vulkan-only 编译无需 CUDA Toolkit，显式 Sage 不可用 | [设备与数值边界](vulkan.md)。本轮 AMD、Intel 和 Linux GPU 尚无同条件通过记录 |
+| 复现旧精度 | 支持混合注意力时，`--precision auto --attention fp16` 固定旧 FP16 对照路径。高精度回归使用 `--precision precise`，Vulkan 也可使用原 `--vulkan-precise` | [历史求解器矩阵](solver-matrix.md)与[独立阈值验证](numerical-validation.md) |
+
+下方历史回归的结果限于表内的权重、设备、推理精度与采样设置。各链接指向该组合的逐层数值报告。
 
 ## 本轮结果
 
@@ -43,15 +50,16 @@ Turbo 使用内置文本编码器及 VAE，512×512，8 步，CFG 1，seed 1234�
 | 社区微调 | 40 层 silvermoonmix 在上表通过 | 未逐一验收其他微调 |
 | GGUF Q4_K_S，混合 Q4_K 与 Q5_K | NVIDIA 两端 512²，Intel UHD 770 Vulkan 256² | Intel 仅完成出图检查 |
 | 三合一 Turbo GGUF | 1189 张量核对和双端出图 | 未验证真实三合一 SafeTensors |
-| FP32、FP16、BF16、FP8 E4M3FN / E5M2 | 加载、类型转换与缩放矩阵测试 | E5M2 仅验证算子。未使用硬件 FP8 乘法 |
+| FP32、FP16、BF16、FP8 E4M3FN / E5M2 | 加载、类型转换与缩放矩阵测试 | E5M2 仅验证算子。模型权重原生 FP8 GEMM 仍未验收，Sage 的硬件 E4M3 乘法用于注意力 PV |
 | Q8_0 / Q6_K / Q5_K / Q4_K | CUDA 和 Vulkan 块解码及矩阵运算 | 仅列出实际使用的 GGUF 类型。没有要求用户重新量化 |
-| LoRA | up/down、A/B、负权重、大于 1、热切换、合并缓存 | LoKr、DoRA、LoCon 中间卷积权重会报错。含文本编码器的适配器已核对映射，完整图像差分未测 |
+| LoRA | up/down、A/B、负权重、大于 1、热切换、合并缓存 | LoKr、DoRA、LoCon 中间卷积权重会报错。文本侧的独立验证范围见 [Qwen LoRA](text-lora.md) |
 | Vulkan 协作矩阵 | 实验构建通过标准版 512²，40.610 dB / .992067 | 其他权重仍使用或混用通用 GPU 路径，见 [Vulkan](vulkan.md) |
 | 3.8B | 只识别权重目录 | 52 层专用连接器未按 28/40 层执行 |
 | 非 Euler 采样 | DPM++ SDE/Karras 的一组全模型通过，Euler A 与 DPM++ 2M 原始短步数样例已在两端通过 | [扩展对照](solver-matrix.md)，Vulkan 需精确模式 |
 | 设备及平台 | Windows x86_64 RTX 4080 SUPER，Intel UHD 770 部分测试 | RTX 2080 Ti 22GB、AMD、Linux 实机及其他显存容量未验证。Linux x86_64 和 ARM64 均通过 cargo check |
 
 运行 `./tools/matrix.ps1` 可在已有六份参考 manifest 的本机重跑两后端并为失败组合返回非零状态。转储会占用数 GiB 存储，使用独立的输出目录。
+
 ## 标准、40 块模型和多适配器的混合精度复验
 
 实测硬件和参考配置见[混合矩阵](mixed-matrix.md)。相同模型文件、种子 1234、12 步 DPM++ 2M / Normal、512² 合批 CFG。A16 的 2.9B 与社区模型均为 40 块，各端均通过全部 67 项，其中 65 项逐字节一致。A18 双 LoRA 离线合并均通过 55 项，其中 53 项逐字节一致。没有将这些结果外推到在线低秩、量化或其他硬件。
@@ -61,7 +69,11 @@ Turbo 使用内置文本编码器及 VAE，512×512，8 步，CFG 1，seed 1234�
 | Anima-2.9B-preview-v1 | `fp16-29b` | 63.11 | 63.16 |
 | Silvermoon Mix Anima Evolved v23 2.9B BF16 | `fp16-community` | 63.74 | 63.72 |
 | 标准 + jinchi 0.6 + BlueArchiveStyleB1 0.35 | `fp16-multi` | 63.50 | 63.55 |
-A31 标准版长提示实测覆盖 687 个 Qwen 词元和 781 个 T5 词元，Shift 3，显式 FP16，双端各两组自由采样通过。详见[长文本回归](mixed-matrix.md)。BF16/SageAttention2、其他头尺寸和其他设备尚需独立验证。
-## 实验性 CUDA Sage
 
-仅在 SM89 上验证标准 28 层 BF16 模型、Qwen3 0.6B、BF16 Wan VAE 和 512×512 单图。文本使用原权重升至 FP32，DiT 使用 cuBLASLt 与 SageAttention2，VAE 使用 BF16 卷积和单独的 SDPA。Sage 的 E4M3 MMA 只负责 PV，模型 FP8 权重原生 GEMM 仍待完成。显式 Sage 拒绝超出支持范围的配置。其他设备和 Vulkan 继续使用既有策略。详见 [CLI 结果](numerical-validation.md)。
+A31 标准版长提示实测覆盖 687 个 Qwen 词元和 781 个 T5 词元，Shift 3，显式 FP16，双端各两组自由采样通过。详见[长文本回归](mixed-matrix.md)。该 T5 长度超出 Sage 整图的支持范围，Auto 使用常规路径并保留完整条件。
+
+## CUDA SM89 的 Sage 验收边界
+
+RTX 4080 SUPER、标准版 BF16、Qwen3 0.6B 和 BF16 Wan VAE。文本稠密层从原权重扩到 FP32，DiT 使用 cuBLASLt 与 SageAttention 2，VAE 使用 BF16 卷积和独立 SDPA。A46 的三组 CLI 验证使用 CPU seed 1234、12 步、shift 1、CFG 4，分别是 DPM++ 2M / Normal、Euler / Uniform、Euler A / Simple。与默认 Forge 的 [165 项逐字节对照](sage-vae.md)限于这些配置。自动选择不代表其他尺寸、提示、权重或软件版本已获得同等级别的数值验证。
+
+同一引擎按请求重新检查条件。切换到常规路径会释放 Sage 管线并使旧权重和提示缓存失效。每次上传条件前清空前一张图的交叉注意力 K/V，包括取消或失败后的下一次生成。已进入前向计算后发生错误会直接返回。具体行为与诊断字段见[架构说明](architecture.md)。

@@ -14,9 +14,11 @@
 | GEMM FP16 / BF16 低精度归约许可 | 开 / 开 | 关 / 开 |
 | 数学 SDPA 允许低精度归约 | 开 | 开 |
 | 模型、文本、VAE 参数 | 全 BF16 | DiT 和 VAE 全 FP16，文本的两张词表保留 BF16 |
-| 当前原生入口 | 显式 `--precision auto --attention sage`，实验性 CUDA SM89 管线 | 常规 `--precision auto --attention auto` 的对照目标 |
+| 当前原生入口 | A47 起，符合条件的 CUDA SM89 请求由 Auto 选择 Sage。也可用 `--precision auto --attention sage` 显式要求 | 支持混合 FP16 注意力的设备用 `--precision auto --attention fp16` 固定旧路径 |
 
-**Forge 缺省与 AnimaRust 常规 Auto 对应两套不同的参考。** 显式 Sage 同时选择原始文本权重直接扩至 FP32、BF16 DiT、SageAttention 2 和 BF16 Wan VAE。完整管线要求 SM89、High 显存模式、标准 28 块 BF16 模型、BF16 VAE、未量化组件、无 LoRA、512×512、正负条件各 512 行且合批执行，CFG 不等于 1。详见[引擎限制与数据流](architecture.md)。下文引用的 [BF16 自由采样结果](sage-validation.md)属于历史开发探针，当前 CLI 的验收须单独记录。
+**按运行日志中的实际计划选择参考。** 仅凭 `precision.mode=auto` 无法区分两套计算。若 `precision.sage=true`、`dit=bf16`、`source_text_weights=true`，原始文本权重直接扩至 FP32，DiT 使用 BF16 和 SageAttention 2，Wan 解码器使用 BF16。该组合对照 Forge 缺省采集。重放历史 FP16 用例时固定 `--attention fp16`，保留原 CFG 执行方式，核对文本权重是否经过 FP16 舍入。Precise 继续使用单独的[高精度参考](numerical-validation.md)。
+
+自动选择要求引擎、三组件和注意力均为 Auto，CUDA SM89、High 显存模式、标准 28 块稠密 BF16 组件、无不支持的主干偏置，且请求无 LoRA、512×512、CFG 不等于 1、正负分支合批，每支含结束符的 T5 词元数至多 512。DPM++ SDE 暂不自动启用 Sage。其他请求按[引擎选择规则](architecture.md)执行，并记录 `precision.fallback`。Vulkan 和其他 CUDA 架构使用各自的原生路径。遇到不支持的组件、量化或注意力时，应单独核对实际精度差异。
 
 实测的标准版 SafeTensors 文件头中，DiT 有 1,956,405,248 个 BF16 参数，适配器有 134,663,680 个 BF16 参数。`backend/loader.py::process_anima` 把适配器交给文本侧。Qwen 独立文件有 596,049,920 个 BF16 参数，VAE 文件有 126,892,531 个 BF16 参数。显式 FP16 对照加载后文本有 542,232,064 个 FP16 参数和 188,481,536 个 BF16 参数，后者由 151936×1024 和 32128×1024 两张表组成。两套模式都观察到 FP32 的词嵌入输出及 FP32 的文本线性层输入。只查看参数总数或模型文件头会误判实际计算。
 
@@ -24,7 +26,7 @@
 
 下表专指标准版、单帧、无 LoRA、512²、短提示。为缩短表格，B 表示 BF16，H 表示 FP16，F 表示 FP32，D 表示缺省为 B、对照为 H，R 表示缺省为 B、对照为 F。I/O 取自实际 Tensor。累加列中“推断”由符号、源码或开关支持，未直接读取 GPU 寄存器。临时张量只列可观察或可由源码确定的部分。原生实现列用于解释差异，数值通过还须独立运行完整差分。
 
-| 节点 | 加载权重 | 输入→输出 | 累加、临时值 | 实测 Forge 实现 | AnimaRust 显式 Sage 与常规 FP16 对照 |
+| 节点 | 加载权重 | 输入→输出 | 累加、临时值 | 实测 Forge 实现 | AnimaRust 的 Sage 与常规 FP16 对照 |
 |---|---|---|---|---|---|
 | Qwen 词嵌入、T5 词嵌入 | B | 整数→F | 选行、转 F | `_comfy.py` 与 `llm_adapter.embed` | 按行读取，ID 要求完全相等 |
 | Qwen 28 层、adapter 6 层投影 | D | F→F | 权重转 F，F 累加 | `aten.linear`、`ampere_sgemm` | 稠密 `TextGemm` 用 F。Sage 从原 B 扩到 F，常规对照先转 H 再扩到 F |
@@ -38,16 +40,16 @@
 | 输入 patch、时间投影 | D | D→D | 正余弦 F，转 D 后做投影和时间 RMSNorm | `x_embedder`、`t_embedder`、`t_embedding_norm` | D 乘数，F 累加，时间向量在投影前舍入。Sage 在 GPU 生成两路时间向量 |
 | 调制、SiLU、gate | D | D→D | D 局部投影加共享投影，D 的 `1 + scale` | 合并 CFG 首块用 WMMA，串行为 GEMV | Sage 以两路 B 投影，局部加共享结果、缩放加一各舍入 B。H 对照需区分串行与合批 |
 | AdaLN、块残差 | — | R→R | 层归一化 F 统计，`addcmul` 后转 D 送入分支 | H 对照在第一个块前显式 `.float()`，B 缺省除法和输出回 B | Sage 的 LayerNorm、调制和门控残差各自写 B，H 对照保留 F 残差 |
-| DiT Q/K/V、MLP、输出投影 | D | D→D | Tensor Core F 累加，B 分段归约精度未锁定 | `cutlass_80_tensorop_*_s16816gemm`、`ampere_*_s1688gemm` | Sage 的 [cuBLASLt](sage-lt.md) 用 B 输入输出、F 计算类型，自注意力合并 QKV。H 对照部分中间存储为 F |
+| DiT Q/K/V、MLP、输出投影 | D | D→D | Tensor Core F 累加，B 分段归约精度未锁定 | `cutlass_80_tensorop_*_s16816gemm`、`ampere_*_s1688gemm` | Sage 的 [cuBLASLt](sage-lt.md) 用 B 输入输出、F 计算类型。自注意力合并 QKV，交叉 K/V 在同图后续步骤复用量化值和 F 缩放表。H 对照部分中间存储为 F |
 | DiT 自注意力 RMS + RoPE | D | D→D | 频率指数、幂和倒数 H，位置和三角表 F。对照在 RMS 和旋转之间舍入 H | `comfy_kitchen.rms_rope_split_half`，44/42/42 | Sage [归一化和旋转](../crates/anima-cuda/src/sage/norm.rs)用 F 统计，乘 gamma 后和旋转后各舍入 B。H 对照在相应位置舍入 H |
 | DiT 交叉 Q/K 归一化 | D | D→D | RMSNorm 统计 F，乘完权重后转 D | `aten.rms_norm` | F 统计后转 D，归约顺序与自注意力不同 |
 | DiT 注意力，缺省 | — | B→B | Q/K 逐线程 INT8，V 为 E4M3FN，缩放 F，PV 为 F+H | `sageattention_qattn_sm89.qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf` | [原生 SM89 PTX](../crates/anima-cuda/src/sage/attention.rs) 用 INT32 累加 QK、F 在线归约、E4M3 PV、H 分块累加和 F 运行和，写回 B |
 | DiT 注意力，FP16 对照 | — | H→H | 64×64×128 分块，softmax 内部寄存器精度未直接证实 | `cudnn_generated_fort_native_sdpa_sm80_flash_fprop_wmma_f16_knob_3_64x64x128_4x1x1_kernel0_0` | H 乘积、F 在线归约，归约及概率舍入仍需逐值核查 |
 | GELU、末层 | D | D→D | R 在进入末层前转 D，LayerNorm 输出 D | `aten.gelu`、`FinalLayer` | GEMM 与 GELU 边界按 D 舍入，最终解包按 h,w,c |
 | CFG、DPM++ 2M | — | D→F | 正负分别转 F 后计算 x₀，F 的差、比例、历史 | `k_model.py`、`sampling_function.py`、`k_diffusion/sampling.py` | 对照要区分先组合速度或先组合 x₀ 的舍入次序 |
-| Wan 反归一化与卷积 | D | F→D→D | Wan21 逐通道 F，cuDNN 隐式 GEMM F 累加 | 单帧因果核取最后切片，`aten.conv2d` 和 `xmma_fprop_implicit_gemm` | 分块 im2col 与 GPU GEMM。Sage 的卷积和偏置分别舍入 B，H 对照按 H 边界处理。与 cuDNN 归约顺序可不同 |
-| Wan 归一化、SiLU、上采样 | D | D→D | `linalg_vector_norm` 输出 D，归一化后乘 √C 和 gamma | `RMS_norm`、`nearest-exact`，无 GroupNorm | Sage 用 F 归约，分母、归一化商、乘 √C、乘 gamma 及 SiLU 分别舍入 B。H 对照采用 H 边界 |
-| Wan 注意力 | D | D→D | QKV 卷积输出 D，头宽 384 | `fmha_cutlassF_{bf16,f16}_aligned_32x128_gmem_sm80` | [Sage VAE](../crates/anima-cuda/src/sage/vae.cu) 使用 B 矩阵乘数和 F 在线 softmax、F 累加。常规 H 对照在这里使用 F 注意力 |
+| Wan 反归一化与卷积 | D | F→D→D | Wan21 逐通道 F，cuDNN 隐式 GEMM F 累加 | 单帧因果核取最后切片，`aten.conv2d` 和 `xmma_fprop_implicit_gemm` | Sage 的 1×1 直接投影，首个 3×3 隐式 GEMM，普通 3×3 分 64 或 32 通道展开，输出头用 F 标量 FMA。卷积和偏置分别舍入 B，H 对照按 H 边界处理 |
+| Wan 归一化、SiLU、上采样 | D | D→D | `linalg_vector_norm` 输出 D，归一化后乘 √C 和 gamma | `RMS_norm`、`nearest-exact`，无 GroupNorm | Sage 半 warp 按 4×4 顺序做 F 归约，√C 系数保留 F，分母、商、乘 √C、乘 gamma 及 SiLU 各舍入 B。H 对照采用 H 边界 |
+| Wan 注意力 | D | D→D | QKV 卷积输出 D，头宽 384 | `fmha_cutlassF_{bf16,f16}_aligned_32x128_gmem_sm80` | [Sage VAE](../crates/anima-cuda/src/sage/vae.cu) 分 128 键更新，每块分四组求分母，B 乘数、F 在线 softmax 与累加。常规 H 对照使用 F 注意力 |
 | Wan 输出、像素 | — | D→F→U8 | F 裁剪、缩放 | `processing.py` 的 `astype(np.uint8)` 截断 | Auto 按完整 Forge 比较，Precise 按历史参考的 ties-to-even |
 
 缺省配置的 matmul TF32 关闭与 cuDNN TF32 许可开启同时存在，观察到的主要卷积为 BF16 Tensor Core，不能由许可开关推导某个算子使用 TF32。对照配置的 cuDNN 注意力为封闭内核，未通过符号确定全部累加、softmax 行和及其内部舍入细节。分析器记录了实际发射的内核，未获得 Tensor Core 利用率、占用率等硬件计数器。
@@ -257,7 +259,9 @@ cargo build --release -p anima-cuda --example check_sage
 
 首步的固定输入通过后，历史探针在 DPM++ 2M / Normal 第 3 步的第 7 块首次出现分叉。实测 Q/K/V 全同，负条件自注意力的 4096 个合批 K 均值中只有一个不同。原值为 `0xbcaf`，参考为 `0xbcb0`，最终造成输出投影前 35 个 BF16 值不同。修复后的 [K 均值内核](../crates/anima-cuda/src/sage/qk.rs)对 1024 键使用单独的 `mean_k_1024` 归约树，并在 FP32 求和后乘已舍入的倒数。
 
-历史提交 `ebf553a` 的 DPM++ 2M、Euler、Euler A 三组自由采样均通过原有 55 个节点，各有 53 个节点逐字节一致。差异限于 VAE 和 RGB。DPM++ 2M 每步可直接比对 34 份双分支转储，共 408 份逐位一致。完整失败案例、误差指标、强制相同 latent 的独立 VAE 检查和复现命令见[历史验证报告](sage-validation.md)。此处未给出当前 CLI 或其他硬件的性能与数值结论。
+历史提交 `ebf553a` 的 DPM++ 2M、Euler、Euler A 三组自由采样均通过原有 55 个节点，各有 53 个节点逐字节一致。差异限于 VAE 和 RGB。DPM++ 2M 每步可直接比对 34 份双分支转储，共 408 份逐位一致。失败案例和复现命令见[历史验证报告](sage-validation.md)。
+
+A46（`3cef395`）的 CUDA CLI 显式启用 Sage，在相同标准版、512²、12 步、seed 1234、合批 CFG 4、shift 1、无 LoRA 的三组自由采样中，**165/165 个节点逐字节一致**。同一 DPM++ 2M 末步 latent 的独立解码对照也匹配全部 88 个实际节点和 29 个归一化回放。[A39 至 A46 对照](sage-vae.md)记录了卷积、空间 SDPA、输出头和归约顺序引起的差异。以上节点匹配不能证明不同输入下每个内部累加和舍入均相同。A47 的[自动选择验证](numerical-validation.md)使用 `tools/sage_matrix.py --attention auto`，复测时应保存每张图的最终精度计划。
 
 | Forge 附加采集选项 | 张量与校验方式 |
 |---|---|
