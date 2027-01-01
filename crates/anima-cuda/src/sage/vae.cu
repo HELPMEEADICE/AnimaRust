@@ -19,11 +19,15 @@ extern "C" __global__ void col_b(const uint4 *x, uint4 *out, int start,
     int width = side << up;
     int y = row / width, x0 = row % width;
     for (int j = threadIdx.x; j < 9 * groups; j += blockDim.x) {
-        int p = j / groups, dy = y + p / 3 - 1, dx = x0 + p % 3 - 1;
+        // cuDNN's 384-channel path visits all nine taps for each
+        // group of 64 channels. Match the packed weight order exactly.
+        int p = groups == 48 ? j / 8 % 9 : j / groups;
+        int group = groups == 48 ? (j / 72 * 8 + j % 8) : j % groups;
+        int dy = y + p / 3 - 1, dx = x0 + p % 3 - 1;
         uint4 a = make_uint4(0, 0, 0, 0);
         if (unsigned(dy) < unsigned(width) && unsigned(dx) < unsigned(width)) {
             int pixel = (dy >> up) * side + (dx >> up);
-            a = x[pixel * groups + j % groups];
+            a = x[pixel * groups + group];
         }
         out[blockIdx.x * (9 * groups) + j] = a;
     }
@@ -75,6 +79,47 @@ __device__ __forceinline__ void mma(float *acc, unsigned a0, unsigned a1,
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
         : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// First spatial convolution, HWC 64x64x16 to 64x64x384. Each warp
+// holds a 16x32 output tile. Visit the nine taps in logical order, with
+// no K remainder moved to the start and no im2col or bias scratch.
+extern "C" __global__ void first_conv_b(const B *x, const B *w,
+                                         const B *bias, B *out) {
+    int lane = threadIdx.x & 31;
+    int g = lane >> 2, k = (lane & 3) * 2;
+    int row = 16 * blockIdx.x + g;
+    int col = 128 * blockIdx.y + (threadIdx.x >> 5) * 32;
+    float acc[4][4] = {};
+    #pragma unroll
+    for (int tap = 0; tap < 9; ++tap) {
+        unsigned a[4] = {};
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            int r = row + half * 8;
+            int i = r / 64 + tap / 3 - 1, j = r % 64 + tap % 3 - 1;
+            if (unsigned(i) < 64 && unsigned(j) < 64) {
+                const B *src = x + (i * 64 + j) * 16 + k;
+                a[half] = load2(src);
+                a[half+2] = load2(src + 8);
+            }
+        }
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const B *b = w + ((col + n * 8 + g) * 9 + tap) * 16 + k;
+            mma(acc[n], a[0], a[1], a[2], a[3], load2(b), load2(b + 8));
+        }
+    }
+    #pragma unroll
+    for (int n = 0; n < 4; ++n) {
+        int c = col + n * 8 + k;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int channel = c + i % 2;
+            out[(row + i / 2 * 8) * 384 + channel] =
+                bits(rounded(acc[n][i]) + value(bias[channel]));
+        }
+    }
 }
 
 // One warp produces 16 queries x 128 output channels. Recompute QK for

@@ -250,7 +250,12 @@ impl Decoder {
                 for i in 0..c {
                     let from = ((o * c + i) * time + time - 1) * r * r;
                     for j in 0..r * r {
-                        packed[o * k + j * c + i] = u16::from_le_bytes(raw[from + j]);
+                        let offset = if c == 384 && r == 3 {
+                            (i / 64 * 9 + j) * 64 + i % 64
+                        } else {
+                            j * c + i
+                        };
+                        packed[o * k + offset] = u16::from_le_bytes(raw[from + j]);
                     }
                 }
             }
@@ -262,6 +267,28 @@ impl Decoder {
         let pixels = side * side * if up { 4 } else { 1 };
         let rows = TILE.min(pixels);
         let mut y = self.stream.alloc_zeros::<u16>(pixels * n)?;
+        if !up && (side, c, r, n) == (64, 16, 3, 384) {
+            let kernel = self.ops.load_function("first_conv_b")?;
+            {
+                let _event = self.capture.begin(&self.stream, "sage.vae.first_conv")?;
+                // SAFETY: 256x3 CTAs tile [4096,384] without overlap.
+                // Every warp covers 16x32 outputs and loads aligned BF16
+                // pairs from the checked [64,64,16] and [384,9,16] tensors.
+                // Boundary taps are zero, bias has 384 entries. All buffers
+                // belong to the same stream and cudarc orders their release.
+                unsafe {
+                    self.stream
+                        .launch_builder(&kernel)
+                        .arg(x)
+                        .arg(w.as_ref())
+                        .arg(bias.as_ref())
+                        .arg(&mut y)
+                        .launch(config(256, 3, 1, 128))?;
+                }
+            }
+            self.dump(prefix, side, &y, false)?;
+            return Ok(y);
+        }
         let mut col = if r == 3 {
             Some(self.stream.alloc_zeros::<u16>(rows * k)?)
         } else {
