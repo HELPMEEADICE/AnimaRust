@@ -111,3 +111,23 @@ foreach ($size in '512x512','768x768','1024x1024','832x1216','1216x832') {
 ### A19 连续出图复核
 
 `artifacts/mp-capture-v19` 独立采集三方各 16 张图，`artifacts/mp/bench-images-v19` 保留重读和比较记录。[32 对逐图 RGB](benchmark/mp-images-v19.csv) 全部通过。种子 1234 的冷启动各三张，1235 至 1247 预热与连续生成各一张。CUDA 最低 PSNR 61.72 dB、最低 SSIM 0.99978，Vulkan 最低 61.86 dB、0.99978。此处逐张核验保存的像素，没有对每个种子转储网络中间层。性能数据仅采用 `artifacts/mp-bench-v19`。
+
+### A20 独立采集与 A19 对照
+
+A20 在 `artifacts/mp-capture-v20` 重新运行 Forge 显式 FP16、CUDA Auto、Vulkan Auto，未复用历史 Forge 记录。每端三张种子 1234 的首图、三张种子 1235 至 1237 的预热图和十张种子 1238 至 1247 的连续生成图。每张都保存 PNG。原生端和[本次计时](performance-optimization.md)使用相同的 `artifacts/mp/v20.exe`，SHA256 为 `49ff7024458d446524e4cb17e0a253438a7074d0460b1804e21f33203d4297ad`。两批记录的显卡、驱动、模型摘要、正负提示、采样参数、随机流重放和时间网格相符。计时批次只保留九张首图，其 RGB 摘要分别与独立采集相同。
+
+[核验工具](../tools/check_bench_images.py)按引擎、进程编号、图像序号和种子匹配。复读 48 份 PNG，文件和解码后 RGB 的 SHA256 均与采集时记录相符。两个原生后端各有 16 对与同轮 Forge 的比较，全部通过 RGB 阈值。下表按各项分别取最差值。
+
+| 原生引擎 | 通过 | 最大通道差 | 最低 PSNR dB | 最低 SSIM |
+|---|---:|---:|---:|---:|
+| CUDA Auto | 16/16 | 8 | 61.716 | 0.999781 |
+| Vulkan Auto | 16/16 | 8 | 61.862 | 0.999779 |
+
+再按相同引擎和样本逐个对照 A19，两次采集的 48 个对应 PNG 均逐字节相同。`artifacts/mp/bench-images-v20/metrics.csv` 与 A19 原始 CSV、Windows 工作区的[逐张指标](benchmark/mp-images-v19.csv)均为 5,091 字节，SHA256 为 `782d366503657fb894d191ab641ed927478059a5955de453b67a1b94d5d36fde`。Git 源码归档将 CRLF 归一为 LF，内容仅换行不同。A20 保留独立的 `report.json` 和原始图像。上述一致性指同一引擎的版本间比较，跨引擎误差见表。
+
+本次全图采集不用于速度统计。全图 RGB 比较也不包含逐种子的中间层验收。不同尺寸和提示词需分别验证，见 [A20 解压程序检查](release-a20.md)。复验时沿用上面的 `$common`，分别指定新的采集和核验目录。
+
+```powershell
+& $py @common --save-images --out artifacts/new-mp-capture
+& $py -I -B tools/check_bench_images.py artifacts/new-mp-capture --out artifacts/new-mp-images
+```
