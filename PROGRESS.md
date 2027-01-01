@@ -2,6 +2,14 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 混合精度 A12
+
+写入本节前 HEAD 为 `518bbd6`。A6 到 A12 的主线为双端分块 KV、混合 SDPA 归约、Qwen 旋转、带偏置的精确 FP32 投影和混合 MLP 不分段累加。详见[内核与性能](docs/performance-optimization.md)、[Forge 实测](docs/forge-precision.md)和[全部独立轨迹](docs/mixed-matrix.md)。
+
+- `artifacts/mp/precise-a9-{standard,long}` 再次通过 20 组、224 步精确回归，CSV 与历史同哈希。A12 格式、工作区 clippy 和单测通过，另运行了双端混合算子测试。此前 A7 全硬件测试通过，A10 完成独立后端和 Linux 两种目标检查。Linux 运行、SM75 和非 NVIDIA GPU 尚未复验。
+- `artifacts/mp-matrix-v{5,8,9,12}` 保留所有阶段的真实图片和失败。A12 标准版 CUDA 无 LoRA 的四条轨迹逐步全等，Vulkan 两种 Euler 通过。Vulkan 两种 CFG 的 DPM++ 2M 与双端单 LoRA 仍在第 11、12 步超限。下一步分别对照 Vulkan 文本分段和 LoRA 增量舍入。本机默认 BF16/SageAttention 仍未覆盖。
+- A8 独立 3 次冷启动、3 次预热、10 张热图，Forge 显式 FP16、CUDA、Vulkan 的热推理中位数为 1.001、1.106、1.891 秒。该阶段仍有超限，不作为同精度结论。新测量均用新目录。
+
 ## 2027-01-01 混合精度接续
 
 本轮起点 `24236c4`，保留本地分支 `checkpoint/pre-mixed-24236c4`。写入本节时 HEAD 为 `c62b80e`。工作目录 `artifacts/mp`，A1 至 A5 均保留，v5.exe 对应本阶段双端实现。仍是 0.1.0-dev。下一轮复验须另建目录。

@@ -2,6 +2,12 @@
 
 ## 0.1.0-dev
 
+### 混合精度开发版
+
+- 新增默认 Auto、精确 Precise、可选 Fast、组件覆盖和每图精度报告。保留两个旧 Vulkan 开关，历史回归命令显式指定精确模式。
+- 新增两端分块半精度注意力、独立批次 CFG、打包 GELU 及卷积展开。修正混合模式的调制、旋转和像素舍入次序。
+- 新增 Forge 真机追踪、自由采样矩阵、固定 latent 解码、冷热进程基准和按 GPU 时钟统计的性能工具。已知超限及未对齐路径见[逐层矩阵](docs/mixed-matrix.md)。
+
 - 固定长度分块改用数组切片，修复 Rust 1.101 下 Windows 和 Linux CI 的 Clippy 报错。
 - 采用 AGPL-3.0-only，Windows 打包脚本随包附带 LICENSE。
 

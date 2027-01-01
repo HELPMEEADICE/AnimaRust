@@ -11,13 +11,13 @@ cargo build --release -p anima-cli --no-default-features --features vulkan
 
 生成时指定 `--backend vulkan --device 0`。设备列表优先列出独立 GPU，过滤 Vulkan CPU 实现。要求 Vulkan 1.1、计算队列、每工作组至少 256 个调用，且 X 维支持 256 个调用。单个缓冲区受设备的 `maxStorageBufferRange` 限制。设备不满足要求时会报错。
 
-未设置模式参数或 `ANIMA_VULKAN_SDPA` 时，CLI 对 Euler A 和 DPM++ 2M 优先选择精确模式，设备能力不足时自动选择快速模式。Euler 等其他采样器默认使用快速模式。日志中的 `compensated` 和 `standard` 分别表示当前 DiT 使用精确和快速注意力，基准 JSON 的 `vulkan_precise` 记录实际选择。
+CLI 默认 Auto，采样器不再切换精度。支持 32 通道子组、交换、FP16 协作矩阵和至少 24 KiB 共享内存时可用混合注意力。能力不足时使用原有的 GPU 注意力。请查看 JSON 中的 `precision.attention`，旧 `vulkan_precise` 仅表示精确内核。
 
-| 选择方式 | CLI | Rust |
+| 选择方式 | CLI | Rust 设备与策略 |
 |---|---|---|
-| 优先精确，按设备能力选择 | 使用 `--sampler euler-a` 或 `--sampler dpmpp-2m` 且未指定模式 | `Vulkan::prefer_precision(index)` |
-| 强制精确，缺少能力时报错 | `--vulkan-precise` | `Vulkan::with_precision(index, true)` |
-| 显式快速 | `--vulkan-fast` | `Vulkan::with_precision(index, false)` |
+| 自动 | `--precision auto` | `Vulkan::new(index)`，默认策略 |
+| 强制精确 | `--precision precise` 或 `--vulkan-precise` | `Vulkan::with_precision(index, true)`，Precise |
+| 旧快速 | `--vulkan-fast` | `Vulkan::with_precision(index, false)`，历史高精度激活 |
 
 精确模式需要 32 通道子组、子组算术和交换、FP16 协作矩阵的 16×16×16 和 16×8×8 两种形状、FP32 累加、至少 20 KiB 共享内存。自动选择只检查硬件特性，驱动错误或内核执行错误会返回调用者。精确模式用于缩小与特定参考实现的数值差异，无法保证任意模型、驱动及分辨率的逐位一致性。
 

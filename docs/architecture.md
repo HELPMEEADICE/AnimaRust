@@ -1,5 +1,15 @@
 # AnimaRust 架构
 
+## 每个引擎的精度策略
+
+`Engine::open` 使用默认 `PrecisionPolicy`。`open_with_precision` 根据组件选项、量化状态与后端能力解析 `Plan`。一个引擎持有一套不可外部修改的执行计划，切换计划或设备需新建引擎。模型映射、LoRA 合并副本和提示缓存都不会跨引擎共享。未强制 FP16 注意力时，缺少相应指令的设备使用后端的原有注意力，并在 JSON 中报告实际路径。
+
+Auto 的 FP16 配置中，Qwen 和 adapter 的普通矩阵用 FP32 激活，存储权重按 Forge 的加载规则转为半精度后扩到 FP32。DiT 权重与投影输入采用 FP16，FP32 累加，投影结果在指定边界舍入。残差与采样状态保留 FP32。MLP 的首个投影与 GELU 舍入后直接打包，卷积按单帧因果核分块展开为半精度。跨算子的普通缓冲仍以 FP32 为主，详见[实测对照](forge-precision.md)。
+
+CUDA 文本带偏置投影采用严格 FP32 的 cuBLASLt 与 1 MiB 工作空间。打包的 DiT 第二次 MLP 投影在 M≥1024、N=2048、K=8192 时使用零工作空间的 cuBLASLt，避免切分 K 改变舍入。其余常规半精度投影使用 GemmEx。
+
+混合注意力支持正负两个独立批次。High、像素数不超过 1024²、条件等长且不超过 1024 行时可合批。每个分支独立计算 softmax，只共享相同的时间调制。每次生成局部缓存交叉注意力的 K/V，按请求释放，下一张图重新建立。串行路径共享第一个自注意力结果。混合采样先由正负速度分别求去噪预测，再合并 CFG。Precise 维持历史运算顺序。
+
 所有 crate 从工作区继承 [AGPL-3.0-only](../LICENSE)。内置词表的许可见[第三方组件](../THIRD_PARTY.md)。
 
 ## 从权重到 PNG
@@ -28,11 +38,11 @@ Forge 入口为 `backend/diffusion_engine/anima.py`。注册到 `huggingface_gue
 
 ### 单帧 VAE
 
-`backend/nn/wan_vae.py` 与 `modules_forge/packages/huggingface_guess/latent.py` 给出解码路径。按通道还原 z × std + mean，执行 post-quant、初始卷积、残差与 384 维空间注意力、四组残差与三次 2 倍上采样，最后归一化、SiLU、RGB 卷积。单帧因果卷积只访问最后时间片。GPU 以 NHWC 布局进行分块 im2col，分块保留完整邻域。输出范围裁剪至 [−1,1] 后以 nearest-even 舍入到 8 位。当前公开管线只做文生图与解码。
+`backend/nn/wan_vae.py` 与 `modules_forge/packages/huggingface_guess/latent.py` 给出解码路径。按通道还原 z × std + mean，执行 post-quant、初始卷积、残差与 384 维空间注意力、四组残差与三次 2 倍上采样，最后归一化、SiLU、RGB 卷积。单帧因果卷积只访问最后时间片。GPU 以 NHWC 布局进行分块 im2col，分块保留完整邻域。输出范围裁剪至 [−1,1] 后线性映射至 0..255，混合 VAE 直接截断，精确 VAE 按 nearest-even 舍入到 8 位。当前公开管线只做文生图与解码。
 
 ## 计算与存储
 
-FP16 乘数，FP32 累加和残差，注意力 softmax、归一化和调制使用 FP32。BF16、FP32 文件进入 GEMM 时会转 FP16。CUDA SM80 起的 64/128 维非因果注意力使用[三项补偿乘积](sdpa.md)和分块在线归一化。Turing 和 VAE 长序列使用 cuBLAS 分片 QK/AV，分数暂存上限 64 MiB。短序列、因果、GQA 使用逐 warp 在线 softmax，可通过 `ANIMA_ONLINE_ATTENTION=1` 强制在线路径。Vulkan 使用独立计算着色器，详见 [设备说明](vulkan.md)。INT8 / FP8 / GGML 量化存储与 LoRA 的适用策略见 [权重说明](weights.md)。
+Precise 使用 FP16 乘数、FP32 累加和残差，注意力 softmax、归一化和调制使用 FP32。BF16、FP32 文件进入 GEMM 时会转 FP16。在 Precise 下，CUDA SM80 起的 64/128 维非因果同头数注意力使用[三项补偿乘积](sdpa.md)和分块在线归一化。Turing 和 VAE 长序列使用 cuBLAS 分片 QK/AV，分数暂存上限 64 MiB。短序列、因果、GQA 使用逐 warp 在线 softmax，可通过 `ANIMA_ONLINE_ATTENTION=1` 强制在线路径。Vulkan 使用独立计算着色器，详见 [设备说明](vulkan.md)。INT8 / FP8 / GGML 量化存储与 LoRA 的适用策略见 [权重说明](weights.md)。
 
 主机负责文件解析、词元化、时间与旋转系数、布局变换、采样积分、CFG、PNG 和可选的一次性 LoRA 合并。正式网络的线性投影、注意力、激活、卷积和归一化由所选 GPU 计算。CPU Offload 仅将部分权重保存在主存。GPU 分配或执行失败会返回错误。[CUDA Graph 实验](cuda.md)已验证静态投影重放。完整去噪尚涉及动态分配、分支和设备读回。
 

@@ -150,3 +150,11 @@ $style = Join-Path $forge 'models/Lora/Style/jinchi_style_anima_v1.safetensors'
 & $py -I -B tools/forge_precision.py --forge $forge --out artifacts/new-int8 --model "$forge/models/Stable-diffusion/Anima-2.9B-preview-v1_int8_convrot.safetensors" --dispatch --kernels
 & $py -I -B tools/check_forge_precision.py artifacts/new-lora artifacts/new-fp8 artifacts/new-gguf artifacts/new-int8
 ```
+
+## 混合矩阵投影的回归
+
+测量对象为 RTX 4080 SUPER 与本机 CUDA 12 库。驱动、库版本、工作空间或形状改变后需重新验证。以下均用同一输入分离算子。
+
+- 在 7,744 个归约与归一化候选中，按线程累加分母、跨 tile 保留各线程和、最后按子组归约再乘近似倒数的实现使首块注意力全等。见 `tools/probe_mixed_softmax.py` 与 `artifacts/mp/softmax-run{1,2}`，双端实测结果另见[轨迹矩阵](mixed-matrix.md)。
+- Qwen eager 的两个旋转乘积先各自舍入 FP32，再相加。修改后 CUDA 的正负文本嵌入均逐位一致，仍有 adapter 差异。严格 FP32 cuBLASLt 的 bias epilogue 配合 4 MiB 工作空间时，31 行 adapter 的两次 MLP 投影差了 117486/126976 和 802/31744 个值，9 行第二次差 7959/9216。限制到本机参考使用的 1 MiB 后，四个投影全等。见 `artifacts/mp/lt12-test.log`、`mlp-a11.log`。
+- DiT 首块的自注意力、交叉注意力和 8388608 个 GELU 输出全等后，第二次 MLP 投影仍有 65801/2097152 处不同。cuBLAS 将 K 拆成三段累加。对 13 个行数、5 组投影形状进行独立比较，见 `artifacts/mp/dit-gemm12.log`。对 K=8192、N=2048、M≥1024 的打包投影使用零工作空间 cuBLASLt，FP16 输入、FP32 累加和输出，再按模型边界舍入。A12 四组无 LoRA CUDA 自由采样的全部 latent 逐字节一致。未改 Precise 的矩阵分段。

@@ -62,3 +62,25 @@ cargo build --release --locked -p anima-sampler --example benchmark_inputs
 ```
 
 默认跑八组和双后端。按需选择 `--cases core`、`--cases quant`，或指定一个或多个捕获目录名，例如 `--cases fp16 fp16-euler`。可用 `--devices cuda` 或 `--devices vulkan` 单测。使用其他参考根目录时指定 `--references`。每次需新输出目录，运行中逐组保存 `summary.jsonl`、`metrics.jsonl`、`metrics.csv`，子目录包含真实命令、运行记录、完整指标、所有转储和图像。任一组失败返回非零。
+
+## 后续独立复测
+
+每次为五组显式 FP16 配置各跑两个后端，全部重算 550 个节点。较早的量化参考、失败和原始图片仍在各自目录。以下结果使用相同阈值。
+
+- [A8 逐层 CSV](benchmark/mp-matrix-v8.csv)对应 `artifacts/mp-matrix-v8`。采用每 64 列一个 tile、每条 lane 维护独立分母、最终合并并乘近似倒数的实现。双端无 LoRA 的首层自注意力输出均逐位相同。Euler 和 Euler A 的 4 条轨迹通过。DPM++ 2M 合批、串行和单 LoRA 仍在第 11、12 步超限。合批末步 CUDA 0.035266，Vulkan 0.030383。首层精确并不能保证整条轨迹误差收敛。
+- [A9 逐层 CSV](benchmark/mp-matrix-v9.csv)对应 `artifacts/mp-matrix-v9`。Qwen 的 eager 旋转分别舍入两个乘积。标准合批 CUDA 的正负文本嵌入均与 Forge 逐位一致。但 adapter 后的条件仍有误差，CUDA Euler A 的 VAE、RGB 再次超限，PSNR 30.16 dB。Vulkan Euler A 和双端 Euler 通过，三组 DPM++ 2M 均从第 11 步超限。
+- 对 A5 失败的 Euler A 单独使用 Forge 末步 latent，原生 Vulkan 的 VAE 相对 RMSE 0.008952，RGB PSNR 50.00 dB，SSIM 0.99826，详见 `artifacts/mp-vae-euler-a`。固定输入通过与完整样例失败须同时报告。
+
+## A12 的固定形状和完整轨迹
+
+[完整 550 节点 CSV](benchmark/mp-matrix-v12.csv) 对应 `artifacts/mp-matrix-v12`。12 步、512×512、标准模型，原生 CPU 随机源仅提供 seed。DPM++ 2M 使用 Normal。每项均解码、写盘、核验 PNG，每行每端 55 个节点。以下列出末步相对 RMSE 和 RGB PSNR，判定使用全部节点。
+
+| Forge 显式 FP16 | CUDA 末步 | CUDA dB | Vulkan 末步 | Vulkan dB |
+|---|---:|---:|---:|---:|
+| DPM++ 2M 合批 | 0 | 60.89 | 0.034457 | 33.12 |
+| DPM++ 2M 串行 | 0 | 60.84 | 0.033922 | 33.99 |
+| Euler | 0 | 51.77 | 0.006645 | 36.26 |
+| Euler A | 0 | 49.99 | 0.005547 | 34.78 |
+| DPM++ 2M 单 LoRA | 0.033302 | 34.35 | 0.031649 | 34.69 |
+
+CUDA 前四组各 53 项逐字节相同，包含全部 28 块和 12 步，剩余 VAE、RGB 均通过。Vulkan 两种 Euler 通过。其余四组第 11、12 步超限。单 LoRA 的差异从条件之后开始。A12 的测试不验证 BF16/SageAttention、量化、长提示、多尺寸或其他 GPU。

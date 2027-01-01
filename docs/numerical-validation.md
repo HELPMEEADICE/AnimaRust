@@ -1,5 +1,9 @@
 # 数值验证
 
+## 选择正确的参考
+
+下方历史流程使用 `--precision precise`。标准和长提示的 `tools/solver_matrix.py --exact-steps --vulkan-precise` 同时检查逐步一致性。Auto 采用[独立的真实 Forge 轨迹](forge-precision.md)和[完整自由采样矩阵](mixed-matrix.md)，另用[固定 latent](vae-benchmark.md)隔离 VAE。二者共用未改动的 `tools/fp16-flow.json`。注意先确认同一 CFG 形态和精度，再比较节点。
+
 验证分为独立的算子测试、固定初始噪声下的逐层对照、最终 PNG 对照。所有阈值按同一份权重、同一采样参数比较。切换权重或精度时重新建立对应的参考。
 
 ## 回归范围
@@ -20,7 +24,7 @@ $run = 'artifacts/validation-cuda'
 & $py -B tools/reference.py --forge $forge --output $ref
 $params = (Get-Content "$ref/manifest.json" -Raw | ConvertFrom-Json).args
 $flags = @(
-    'validate', '--reference', $ref, '--backend', 'cuda', '--model', $params.model,
+    'validate', '--precision', 'precise', '--reference', $ref, '--backend', 'cuda', '--model', $params.model,
     '--text-encoder', $params.text_encoder, '--vae', $params.vae,
     '--prompt', $params.prompt, '--negative', $params.negative,
     '--width', '512', '--height', '512', '--steps', '12', '--cfg', '4',

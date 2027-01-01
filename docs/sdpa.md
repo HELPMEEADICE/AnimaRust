@@ -1,5 +1,9 @@
 # CUDA 高效注意力的数值验证
 
+## 混合与精确实现
+
+Auto 的 DiT 使用 16 行查询、最多 64 个键的在线 softmax，FP16 Q/K、概率及 V，FP32 统计和累加。512 键时仅跳过确认为零的 K、V 尾块，同时修正负最大值、重标度和分母。实际批次的最大值相互独立。新算子的真机对照使用 `cargo test --release -p anima-cli --test mixed -- --ignored --test-threads 1`。下文补偿乘积结果适用于 Precise。
+
 在本机 RTX 4080 SUPER 上，[CUDA 内核](../kernels/cuda/sdpa.cu)对 40 组随机输入和 4 组真实模型输入的所有 FP32 输出都与 PyTorch 的 `EFFICIENT_ATTENTION` 逐位一致。测试直接调用 CUDA 内核，输入为同一组三个张量 Q、K、V，检查点在输出投影之前。上游网络的误差、Rust 调度选择和最终图像需另行[逐层验证](numerical-validation.md)。
 
 ## 适用范围
@@ -48,3 +52,13 @@ $forge = Join-Path $root 'sd-webui-forge-classic'
 ```
 
 脚本在当前 PyTorch CUDA 上下文中通过 NVRTC 编译仓库源文件，并按原生的 `[序列, 头, 头宽]` 布局调用内核。每次调用后同步 CUDA 流，拒绝未写满或含非有限数的输出。以 32 位整数视图比较位模式，同时记录最大绝对误差、平均绝对误差和 RMSE。检测到任一不一致时返回非零状态。脚本不评估吞吐量，也不会在设备不支持该路径时改用其他注意力实现。
+
+## 混合分母的固定输入回放
+
+以标准合批首层为例，先核对 Q/K/V、旧输出及 Forge 实际投影输入的 SHA256，再捕获未归一化分子、逐块指数与缩放。仅在这项独立诊断中重排分母。旧 CUDA 实现相差 238 / 2,097,152 个值。1,936 种顺序和 4 种除法组合中，序号 5 的两种近似倒数路径分别达到零差异。每条 lane 累加 16 项，用 FMA 缩放旧分母并合并新分块，最后跨 lane 按 XOR 1、2 合并。Vulkan 用两分量向量保存对应分组。稀疏 32 键前缀的第一个 64 键块需先补齐八个指数再更新后续分块。未经请求不在完整推理注入诊断数据。
+
+```powershell
+& $py -I -B tools/probe_mixed_softmax.py --inputs artifacts/mp/a5-cuda --expected artifacts/mp-forge/fp16/diag/dit.blocks.0.self_attn.output_proj.in.bin --out artifacts/new-softmax-report
+```
+
+完整结果保存在 `artifacts/mp/softmax-run2`。本实验只表明这些运算在该输入上复现了数值，无法从结果反推出闭源库所有内部实现细节。

@@ -8,6 +8,21 @@ Anima 系列的 Rust 原生文生图引擎。当前为 **0.1.0-dev**，提供命
 
 Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的加权提示。CUDA 与 Vulkan 精确模式通过 20 组对照。Vulkan 快速模式在一组长提示 DPM++ 2M 测试中未达到原阈值。需要复现时使用支持精确模式的显卡并指定 `--vulkan-precise`。
 
+## 选择精度
+
+**Auto 仍在验收中。** 本机 RTX 4080 SUPER 上，无精度参数的 Forge 使用 BF16 和 SageAttention。当前原生混合路径对应实测的 Forge 显式 FP16、PyTorch 注意力配置，保留 FP32 文本矩阵、DiT 残差、采样和 VAE 注意力。512²、12 步的标准版无 LoRA 测试中，CUDA 已通过 DPM++ 2M、Euler 和 Euler A。Vulkan 通过两种 Euler，DPM++ 2M 和单 LoRA 仍有超限节点。请查看[逐层结果](docs/mixed-matrix.md)、[Forge 精度映射](docs/forge-precision.md)和[性能实测](docs/performance-optimization.md)。
+
+| 选项 | 行为 |
+|---|---|
+| `--precision auto` | 默认。设备支持时用 FP16 分块注意力、半精度打包的 MLP 和卷积输入 |
+| `--precision precise` | 保留历史精确路径。Vulkan 缺少所需协作矩阵时报错 |
+| `--precision fast` | 也将文本矩阵乘数转到 FP16，输出可能变化。未启用原生 FP8 |
+| `--dit-precision`、`--text-precision`、`--vae-precision` | 各自可选 auto、precise、fast。整体 Precise 拒绝混合组件 |
+| `--attention` | DiT 支持 `auto`、`fp16`、`reference` 三种取值，显式 fp16 需要设备支持 |
+| `--serial-cfg` | 强制依次执行正负条件。批量受精度、显存、尺寸和条件长度限制 |
+
+旧选项 `--vulkan-precise` 与 `--vulkan-fast` 保留历史行为，后者和新 Fast 的计算策略不同。每图 JSON 提供 `precision` 和 `cfg_batch`，后者与生成图片数无关。库使用 `Engine::open_with_precision` 传入 `PrecisionPolicy`，精确 Vulkan 设备用 `Vulkan::with_precision(index, true)` 创建。
+
 ## 快速生成
 
 在 PowerShell 中将 `$models` 设为包含三个模型子目录的位置。示例使用本机 Forge 的原始文件。发布包解压后在程序所在目录执行。源码构建时，可将 `$cli` 改为 `./target/release/anima-cli.exe`。
@@ -28,7 +43,7 @@ $cli = './anima-cli.exe'
     --sampler euler --scheduler uniform --shift 1 --output lake.png
 ```
 
-换用 Vulkan 时设置 `--backend vulkan` 并按 `devices` 选择设备编号。CLI 对 Euler A 和 DPM++ 2M 会在设备支持时自动启用精确模式，其他采样器默认使用快速路径。`--vulkan-precise` 强制要求精确模式，硬件缺少所需的协作矩阵或子组能力时明确报错。`--vulkan-fast` 则优先吞吐量。两种模式都在 GPU 上执行。使用三组件整合 GGUF 时可省略 `--text-encoder` 和 `--vae`。独立 GGUF 仍需要外置组件。详见 [权重说明](docs/weights.md)。不附模型权重，使用期间保持模型文件只读。
+换用 Vulkan 时设置 `--backend vulkan` 并按 `devices` 选择设备编号。默认策略是 `--precision auto`，历史矩阵用 `--precision precise` 复验。使用三组件整合 GGUF 时可省略 `--text-encoder` 和 `--vae`。独立 GGUF 仍需要外置组件。详见 [权重说明](docs/weights.md)。不附模型权重，使用期间保持模型文件只读。
 
 ### 命令与参数
 
