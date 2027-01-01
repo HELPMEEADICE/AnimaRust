@@ -2,6 +2,8 @@
 
 ## 选择正确的参考
 
+大尺寸 SM89 稠密 BF16 的实验使用 [独立参考和显式 Sage](sage-validation.md)，须核对模型头、首尾两步的 112 次内核调用、CFG 批次、时间网格和 CPU 初始噪声。每条单图轨迹 55 个节点。还可以对 `diag/sage` 运行 `check_sage`，按捕获的自注意力与交叉注意力几何分别检查九个节点。四组显式 FP16 的历史结果继续使用其原始参考。
+
 下方历史流程使用 `--precision precise`。标准和长提示的 `tools/solver_matrix.py --exact-steps --vulkan-precise` 同时检查逐步一致性。Auto 采用[独立的真实 Forge 轨迹](forge-precision.md)和[完整自由采样矩阵](mixed-matrix.md)，另用[固定 latent](vae-benchmark.md)隔离 VAE。二者共用未改动的 `tools/fp16-flow.json`。注意先确认同一 CFG 形态和精度，再比较节点。
 
 验证分为独立的算子测试、固定初始噪声下的逐层对照、最终 PNG 对照。所有阈值按同一份权重、同一采样参数比较。切换权重或精度时重新建立对应的参考。

@@ -2,6 +2,12 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A63–A65
+
+更新时 HEAD `485ad0b`，检查点 `checkpoint/a63-sage-mean` 和 `checkpoint/a64-geometry`。A62 验收报告 `ec30be7`。K 均值修复 `716aeb9` 令 6 组长度 2304、3952、4096 的固定输入 54 项全等，另验历史 62 组 558 项全等。保留 `artifacts/mp/large/sage-large-a63/check-a62` 的 2215 个差异。A64 接入四种实际图像几何，保留 512² 接口和 Auto 选择边界。显式 Sage 实卡[数值结果](docs/sage-validation.md)共 220 项达标，214 项逐字节相同。四份 Forge 参考 `artifacts/mp/large/bf16-{宽}x{高}-01` 使用 `--dispatch --sage --block-inputs`。实卡 `ut-cache-a64.log`、`ut-cuda-a64.log` 通过。A65 静态 PTX 资源记录见 [优化文档](docs/performance-optimization.md)。工作区 fmt、Clippy、Rust 68 项和 Python 145 项通过。
+
+接续时区分 `artifacts/mp/large` 指向的 E 盘和 `artifacts/mp/nvme` 指向的 X 盘。K 盘只有约 0.88 GiB 可用，避免在其写入大文件，设置 `$env:CARGO_TARGET_DIR="X:/AnimaRust-build/20270101"`。新的整网、Lt 和固定 VAE 结果须分别记录。除 1024² 外，另外三组的 VAE 和 RGB 尚有误差。先查各层卷积输入和分条，保留原始记录。A62 开发包无这些新功能，后续需重新封包。
+
 ## 2027-01-01 A62
 
 冻结代码 `df51122`，检查点 `checkpoint/a62-release`，在 `artifacts/mp/packages-a62` 生成 Windows 三包、源码包和 SHA256SUMS。8 次隔离出图、61 条解压包自由采样、3603 个节点均达标，836 步 latent 全等。硬件 35 项通过，Linux 仅交叉检查。详见 [A62](docs/release-a62.md)。A62 后提交 `6cbd97f` 允许 28/40 层与三个采样器的逐请求复验。新形状、内核和计时均在 A62 之后独立测试。保留全部 A62 原始记录。下轮仍须重打包复验，不能据此创建稳定标签。
