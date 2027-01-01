@@ -19,7 +19,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from forge_bench import FILES, NEGATIVE, PROMPT, isolate, worker_command
+from forge_bench import FILES, NEGATIVE, PROMPT, SOLVERS as FORGE_SOLVERS, isolate, worker_command
 from benchmark_report import SOLVERS
 
 GPU_FIELDS = ("timestamp,name,uuid,driver_version,memory.used,memory.total,temperature.gpu,"
@@ -490,17 +490,25 @@ def pixel_checks(c, processes):
 def check_request_config(c):
     check_sage_config(c, automatic=True)
     if (set(c["engines"]) != {"forge", "cuda"} or c["attention"] not in (None, "auto")
-            or c["solver"] != "dpmpp-2m" or c["steps"] != 12 or c["cfg"] != 4 or c["shift"] != 1
+            or c["solver"] not in ("dpmpp-2m", "euler", "euler-a") or c["steps"] not in (12, 20, 28)
+            or c["cfg"] != 4 or c["shift"] != 1
             or c["noise"] or c["rng"] != "CPU" or not c["inputs"] or c["forge_results"]
             or not c["prompt"] or not c["negative"] or c["prompt"] == c["negative"]
             or c["smoke"] or c["save_images"]):
         raise ValueError("--paired-requests needs fresh Forge and CUDA Auto, distinct prompts, CPU RNG, "
-                         "--inputs, 12-step DPM++ 2M, CFG 4, shift 1, no injection, smoke or PNG capture")
+                         "--inputs, 12/20/28 steps with DPM++ 2M, Euler or Euler A, CFG 4, shift 1, "
+                         "no injection, smoke or PNG capture")
 
 
-def request_records(c, out, processes, errors):
+def request_records(c, out, processes, errors, grid_sha256):
     """Bind measured calls to the original worker commands, models and process order."""
+    # The matrix tool imports our CLI checks. Load its header validator only
+    # during the offline paired audit, after all timed workers have exited.
+    from sage_matrix import model_depth
+
     records, commands = {}, []
+    depths = set()
+    function = FORGE_SOLVERS[c["solver"]][2] or "sample_euler"
     previous_end = 0
     for (engine, launch, count), proc in zip(runs(c), processes, strict=True):
         folder = out / f"{engine}-{launch}"
@@ -522,22 +530,37 @@ def request_records(c, out, processes, errors):
             commands[-1]["webui_argv"] = raw.get("webui_argv")
             jobs = raw["images"]
             if (raw.get("persistent_cond_cache") is not True or not raw.get("webui_argv")
-                    or raw["precision"]["dit"] != {"torch.bfloat16": 1_956_405_248}
-                    or raw.get("function") != "sample_dpmpp_2m"):
-                errors.append(f"{folder.name}: expected standard Forge, DPM++ 2M and persistent conditions")
+                    or raw.get("function") != function):
+                errors.append(f"{folder.name}: expected Forge {function} and persistent conditions")
+            try:
+                if raw.get("models") != c["files"]:
+                    raise ValueError("unexpected model paths")
+                depths.add(model_depth(raw))
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                errors.append(f"{folder.name}: inconsistent BF16 model inventory: {exc}")
+            sigmas = raw.get("sigmas", [])
+            if (len(sigmas) != c["steps"] + 1 or
+                    hashlib.sha256(struct.pack(f"<{len(sigmas)}f", *sigmas)).hexdigest() != grid_sha256):
+                errors.append(f"{folder.name}: mismatched FP32 sigma grid")
         else:
             expected = native_command(c, engine, count, folder)
             jobs = raw
             plan = proc["precision"]
             if (plan.get("sage") is not True or type(plan.get("dit_blocks")) is not int
-                    or plan["dit_blocks"] != 28):
-                errors.append(f"{folder.name}: expected the 28-block SM89 Sage route")
+                    or any(job.get("precision") != plan for job in jobs)):
+                errors.append(f"{folder.name}: expected consistent SM89 Sage plans with a DiT depth")
         if command["argv"] != expected:
             errors.append(f"{folder.name}: unexpected command")
         if {p.name for p in (folder / "rgb").glob("*")} != {f"{i}.rgb" for i in range(count)}:
             errors.append(f"{folder.name}: unexpected raw RGB files")
         records[engine, launch] = folder, jobs, proc["first_rgb_sha256"]
-    return records, commands
+    # Compare against the checkpoint rather than accepting any supported pair
+    # of depths. CUDA can precede Forge in the rotated launch order.
+    depth = next(iter(depths)) if len(depths) == 1 else None
+    if depth not in (28, 40) or any(p["precision"].get("dit_blocks") != depth
+                                    for p in processes if p["engine"] == "cuda"):
+        errors.append("CUDA DiT depth does not match a single 28- or 40-block BF16 checkpoint")
+    return records, commands, depth
 
 
 def request_report(c, out, processes, checks, inputs):
@@ -548,7 +571,14 @@ def request_report(c, out, processes, checks, inputs):
     limits = HERE / "fp16-flow.json"
     thresholds = json.loads(limits.read_bytes())
     errors, pairs = [], []
-    if not inputs or inputs["errors"] or len(inputs["noise_sha256"]) != c["hot"] + c["warmup"] + 1:
+    inputs = inputs or {}
+    # In memory the replay keys are integers. A saved JSON report uses strings.
+    raw_draws = inputs.get("noise_sha256", {})
+    replay = {str(k): v for k, v in raw_draws.items()}
+    seeds = {str(c["seed"] + i) for i in range(c["hot"] + c["warmup"] + 1)}
+    draws = c["steps"] if c["solver"] == "euler-a" else 1
+    if (inputs.get("errors") != [] or len(raw_draws) != len(seeds) or set(replay) != seeds
+            or c["scheduler"] != SOLVERS[c["solver"]]):
         errors.append("Missing or mismatched sampler grid or RNG replay")
     if len(checks) != c["cold"] or any(item["errors"] for item in checks):
         errors.append("First PNG checks did not all pass")
@@ -557,7 +587,7 @@ def request_report(c, out, processes, checks, inputs):
     for name, digest in c["sha256"].items():
         if sha256(Path(name)) != digest:
             errors.append(f"Changed benchmark input: {name}")
-    records, commands = request_records(c, out, processes, errors)
+    records, commands, depth = request_records(c, out, processes, errors, inputs.get("sigmas_sha256"))
     for launch in range(1, c["cold"] + 1):
         count = 1 if launch < c["cold"] else 1 + c["warmup"] + c["hot"]
         for i in range(count):
@@ -581,6 +611,13 @@ def request_report(c, out, processes, checks, inputs):
                     prefix = c["prompt"] + "\nNegative prompt: " + c["negative"] + "\n"
                     if not job["infotext"].startswith(prefix):
                         problems.append("Forge prompt changed")
+                    noise = replay.get(str(seed))
+                    row["rng_exact"] = (isinstance(noise, list) and len(noise) == draws
+                                        and all(isinstance(h, str) and len(h) == 64
+                                                and all(ch in "0123456789abcdef" for ch in h) for h in noise)
+                                        and job.get("noise_sha256") == noise)
+                    if not row["rng_exact"]:
+                        problems.append(f"Expected {draws} matching RNG draw(s)")
                 try:
                     data = (folder / "rgb" / f"{i}.rgb").read_bytes()
                     rgb[engine] = np.frombuffer(data, dtype=np.uint8).reshape(c["height"], c["width"], 3)
@@ -606,6 +643,8 @@ def request_report(c, out, processes, checks, inputs):
             pairs.append(row)
     result = dict(scope="Prepared request API call through returned host RGB, wall seconds",
                   strict_comparison=False, eligible=not errors, errors=errors, pairs=pairs,
+                  dit_blocks=depth, model_sha256={k: c["sha256"][k] for k in c["files"]},
+                  solver=c["solver"], scheduler=c["scheduler"], steps=c["steps"], draws_per_image=draws,
                   commands=commands, driver_argv=c["driver_argv"], limits_sha256=sha256(limits),
                   caveats=[
                       "process_images and Engine.generate include different internal management and instrumentation.",
@@ -725,7 +764,7 @@ def main():
                         help="Capture all PNGs for check_bench_images.py in a separate non-timing run")
     parser.add_argument("--paired-requests", action="store_true", default=argparse.SUPPRESS,
                         help="Compare warm prepared requests through host RGB return. Requires --inputs, "
-                             "standard 28-block SM89 Sage and a CLI with --benchmark-rgb-dir.")
+                             "28/40-block SM89 Sage, 12/20/28 steps and a CLI with --benchmark-rgb-dir.")
     args = parser.parse_args()
     c = configure(args)
     if not shutil.which("nvidia-smi"):

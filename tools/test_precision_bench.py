@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -39,8 +40,10 @@ class TimingTests(unittest.TestCase):
                  width=512, height=512, serial_cfg=False, cfg=4, lora=[], attention="auto",
                  steps=12, solver="dpmpp-2m", shift=1, noise=None, rng="CPU", inputs="inputs",
                  forge_results=None, prompt="p", negative="n", smoke=False, save_images=False)
-        bench.check_request_config(c)
-        for key, value in dict(engines=["forge"], solver="euler", steps=20, width=768, cfg=3, shift=2,
+        for solver in ("dpmpp-2m", "euler", "euler-a"):
+            for steps in (12, 20, 28):
+                bench.check_request_config(c | dict(solver=solver, steps=steps))
+        for key, value in dict(engines=["forge"], solver="other", steps=13, width=768, cfg=3, shift=2,
                                attention="fp16", forge_precision="fp16", rng="NV", inputs=None,
                                smoke=True, save_images=True, negative="p", noise="noise.bin",
                                forge_results="old", lora=["a:1"]).items():
@@ -284,17 +287,39 @@ class SageTests(unittest.TestCase):
                 self.run_pair(choice)
 
     def test_prepared_request_pairing_and_failure_retention(self):
-        self.plan["dit_blocks"] = 28
-        self.forge["precision"]["dit"] = {"torch.bfloat16": 1_956_405_248}
-        self.run_pair("auto", paired=True)
+        import sage_matrix as sage
 
-    def run_pair(self, choice, paired=False):
+        # Mock only the file inventory, exercising all shape and count checks.
+        shared, block = sage.dit_weights()
+        for depth, solver, steps in [(28, "dpmpp-2m", 12), (40, "euler", 20), (40, "euler-a", 28)]:
+            self.plan["dit_blocks"] = depth
+            self.forge["precision"] = {k: {"torch.bfloat16": v} for k, v in
+                                       zip(self.components, (sage.DIT_PARAMETERS[depth], 730_713_600, 126_892_531))}
+            weights = {**shared, "llm_adapter.weight": [134_663_680],
+                       **{f"blocks.{i}.{k}": v for i in range(depth) for k, v in block.items()}}
+            shapes = dict(dit=weights, text={"qwen": [596_049_920]}, vae={"vae": [126_892_531]})
+            with (self.subTest(depth=depth, solver=solver, steps=steps),
+                  patch.object(sage, "bf16_shapes", side_effect=lambda p: shapes[Path(p).name])):
+                self.run_pair("auto", paired=True, solver=solver, steps=steps)
+
+    def run_pair(self, choice, paired=False, solver="dpmpp-2m", steps=12):
         from PIL import Image
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             fake = root / "fake"
             fake.write_bytes(b"fixture")
+            files = [str(root / name) for name in self.components]
+            for name in files:
+                Path(name).write_bytes(name.encode())
+            function = {"euler": "sample_euler", "euler-a": "sample_euler_ancestral_RF",
+                        "dpmpp-2m": "sample_dpmpp_2m"}[solver]
+            scheduler = {"euler": "uniform", "euler-a": "simple", "dpmpp-2m": "normal"}[solver]
+            sigmas = [i / steps for i in range(steps, -1, -1)]
+            grid = hashlib.sha256(struct.pack(f"<{len(sigmas)}f", *sigmas)).hexdigest()
+            draws = steps if solver == "euler-a" else 1
+            noise = {i: [hashlib.sha256(f"{i}-{n}".encode()).hexdigest() for n in range(draws)]
+                     for i in range(1234, 1248)}
             gpu = dict(name="Test", uuid="id", driver_version="v1", compute_cap="8.9")
             image = Image.new("RGB", (512, 512))
             image.putpixel((3, 4), (255, 255, 255))
@@ -308,7 +333,7 @@ class SageTests(unittest.TestCase):
                 bench.table(folder / "gpu.csv", [gpu])
                 jobs = [dict(backend=engine, device_name="Test", seed=1234 + i,
                              png_s=.1 if i == 0 else None, text_s=.1, denoise_s=.5,
-                             vae_s=.2, it_s=24, inference_s=1, peak_mib=3, steps_s=[.04] * 12)
+                             vae_s=.2, it_s=24, inference_s=1, peak_mib=3, steps_s=[.04] * steps)
                         for i in range(count)]
                 if paired:
                     (folder / "rgb").mkdir()
@@ -320,7 +345,7 @@ class SageTests(unittest.TestCase):
             def isolate(forge, folder, count, *args, **kwargs):
                 jobs = records(folder, "forge", count)
                 for job in jobs:
-                    job.update(cfg_batches=[2] * 12, rgb_sha256=digest,
+                    job.update(cfg_batches=[2] * steps, rgb_sha256=digest, noise_sha256=noise[job["seed"]],
                                infotext=f"{bench.PROMPT}\nNegative prompt: {bench.NEGATIVE}\n")
                 if paired:
                     command = bench.worker_command(forge, folder, count, *args,
@@ -329,8 +354,8 @@ class SageTests(unittest.TestCase):
                     bench.write(folder / "launch.json", dict(argv=command))
                 bench.write(folder / "results.json", dict(
                     self.forge, images=jobs, started_unix_ns=10, initialize_seconds=1,
-                    function="sample_dpmpp_2m", persistent_cond_cache=True, webui_argv=["webui.py"],
-                    load_seconds=.5, lora_s=None, rng="CPU", models=[str(fake)] * 3))
+                    function=function, sigmas=sigmas, persistent_cond_cache=True, webui_argv=["webui.py"],
+                    load_seconds=.5, lora_s=None, rng="CPU", models=files))
 
             def monitor(folder, command, **kwargs):
                 self.assertEqual(command[1], "benchmark")
@@ -342,7 +367,8 @@ class SageTests(unittest.TestCase):
                 if choice:
                     self.assertEqual(command[command.index("--attention") + 1], choice)
                 memory = "high" if choice == "sage" else "auto"
-                for flag, value in dict(memory=memory, precision="auto", backend="cuda").items():
+                for flag, value in dict(memory=memory, precision="auto", backend="cuda",
+                                        sampler=solver, steps=str(steps), scheduler=scheduler).items():
                     self.assertEqual(command[command.index("--" + flag) + 1], value)
                 jobs = records(folder, "cuda", int(command[command.index("--batch-size") + 1]))
                 for job in jobs:
@@ -352,15 +378,17 @@ class SageTests(unittest.TestCase):
 
             out = root / "results"
             argv = ["bench", "--out", str(out), "--exe", str(fake),
-                    "--forge", str(root / "install" / "private"), "--model", str(fake),
-                    "--text-encoder", str(fake), "--vae", str(fake), "--inputs", str(fake)]
+                    "--forge", str(root / "install" / "private"), "--model", files[0],
+                    "--text-encoder", files[1], "--vae", files[2], "--inputs", str(fake)]
+            if solver != "dpmpp-2m" or steps != 12:
+                argv.extend(["--solver", solver, "--steps", str(steps)])
             if choice:
                 argv.extend(["--attention", choice])
             if paired:
                 argv.append("--paired-requests")
             elif choice != "sage":
                 argv.extend(["--engines", "forge", "cuda"])
-            inputs = dict(errors=[], noise_sha256={i: ["sha"] for i in range(1234, 1248)})
+            inputs = dict(errors=[], sigmas_sha256=grid, noise_sha256=noise)
             with (patch.object(sys, "argv", argv), patch.object(bench, "gpu_sample", return_value=gpu),
                   patch.object(bench, "monitor", monitor), patch.object(bench, "isolate", isolate),
                   patch.object(bench.shutil, "which", return_value="mock"),
@@ -387,14 +415,21 @@ class SageTests(unittest.TestCase):
                 self.assertEqual(result, json.loads((out / "paired-requests.json").read_bytes()))
                 self.assertTrue(result["eligible"])
                 self.assertFalse(result["strict_comparison"])
+                self.assertEqual(result["dit_blocks"], self.plan["dit_blocks"])
+                self.assertEqual(result["model_sha256"], {f: bench.sha256(Path(f)) for f in files})
+                self.assertEqual((result["solver"], result["scheduler"], result["steps"], result["draws_per_image"]),
+                                 (solver, scheduler, steps, draws))
                 self.assertEqual(len(result["commands"]), 6)
                 self.assertEqual(len(result["pairs"]), 16)
-                self.assertTrue(all(r["rgb_passed"] and r["rgb_exact"] for r in result["pairs"]))
+                self.assertTrue(all(r["rgb_passed"] and r["rgb_exact"] and r["rng_exact"] for r in result["pairs"]))
                 self.assertEqual(result["hot"]["cuda"]["n"], 10)
                 self.assertEqual(result["hot"]["forge"]["median"], .95)
                 self.assertAlmostEqual(result["cuda_over_forge_median"], .9 / .95)
                 self.assertTrue(all(r["inference_s"] == 1 for r in report["images"]))
-                self.reject_bad_pairs(out, report)
+                if solver == "dpmpp-2m":
+                    self.reject_bad_pairs(out, report)
+                elif solver == "euler-a":
+                    self.reject_mismatched_inputs(out, report)
             for engine in ("forge", "cuda"):
                 phases = Counter(r["phase"] for r in report["images"] if r["engine"] == engine)
                 self.assertEqual(phases, dict(cold=3, warmup=3, hot=10))
@@ -422,6 +457,34 @@ class SageTests(unittest.TestCase):
         self.assertTrue(any("command" in e for e in result["errors"]))
         self.assertTrue(any("RNG" in e for e in result["errors"]))
         self.assertFalse(result["pairs"][10]["rgb_passed"])
+
+    def reject_mismatched_inputs(self, out, report):
+        # Tampering with a single hot sample, or a new checkpoint with the
+        # same number of parameters, must not produce a timing comparison.
+        data = out / "forge-3/results.json"
+        raw = json.loads(data.read_bytes())
+        raw["images"][9]["noise_sha256"].pop()
+        raw["images"][10]["noise_sha256"].reverse()
+        raw["sigmas"][5] = .1
+        raw["function"] = "sample_euler"
+        raw["precision"]["dit"]["torch.bfloat16"] -= 1
+        data.write_text(json.dumps(raw), encoding="utf-8")
+        replay = report["inputs"]["noise_sha256"]
+        replay["1245"] = replay.pop("1246")
+        replay["9999"] = replay["1245"]
+        Path(report["config"]["files"][0]).write_bytes(b"another 40-block checkpoint")
+        for proc in report["processes"]:
+            if proc["engine"] == "cuda":
+                proc["precision"]["dit_blocks"] = 28
+        result = bench.request_report(report["config"], out, report["processes"],
+                                      report["first_rgb"], report["inputs"])
+        self.assertFalse(result["eligible"])
+        self.assertNotIn("hot", result)
+        self.assertEqual(len(result["pairs"]), 16)
+        self.assertEqual([p["index"] for p in result["pairs"] if not p["rng_exact"]], [9, 10, 11, 12])
+        for reason in ("Changed benchmark input", "depth", "inventory", "sigma grid",
+                       "sample_euler_ancestral_RF", "RNG replay"):
+            self.assertTrue(any(reason in e for e in result["errors"]), reason)
 
 
 if __name__ == "__main__":

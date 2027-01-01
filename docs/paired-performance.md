@@ -4,6 +4,10 @@ RTX 4080 SUPER，Anima 标准版 28 层，512×512，DPM++ 2M / Normal，12 步�
 
 CUDA 在这组请求中的热去噪耗时更短，热 VAE 中位耗时高 6.162 ms，连续进程的整卡显存采样峰值高 848 MiB。保留 `strict_comparison=false`。接口的起止条件已对齐，内部工作、缓存和计时观察仍有差异。结果限于本机这组标准版无 LoRA 请求，未覆盖其他形状、硬件、后端或模型。
 
+## 扩展请求检查
+
+`tools/precision_bench.py --paired-requests` 现接受 28 层和 40 层稠密 BF16 模型。用 `--solver dpmpp-2m`、`--solver euler` 或 `--solver euler-a` 选择采样器，用 `--steps` 指定 12、20 或 28 步。保持 512² 和原有冷热样本要求。工具核对真实模型头、两端的层数、FP32 时间网格、实际采样函数、逐图种子和随机数流。Euler A 每张图核对初始噪声及后续全部祖先增量。A57 的原始记录按新规则离线重验通过，扩展组合单独报告。
+
 ## 两个计时口径
 
 | 字段 | Forge | AnimaRust CUDA |
