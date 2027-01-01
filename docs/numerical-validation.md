@@ -165,3 +165,9 @@ foreach ($id in $extra.Keys) {
 ## A56–A57 动态合并回归
 
 四组 BF16 的独立合并与自由采样数据见[Forge 精度记录](forge-precision.md)。动态切换测试使用真实 CUDA 引擎和两份 LoRA，先后加载 A、A+B、第二项无效的组合、再回到 A，检查失败后仍能生成 B 组合原图。随后令 CFG=1 进入 FP16，用独立 FP16 引擎核对像素，再恢复 Sage 和卸载。显式 Sage 引擎先合并双项再合并单项，并在拒绝在线增量后复查图像。两份 LoRA 合并前后目标并集都为 280，具有相同矩阵数的切换也必须失效缓存。A/B/A 和卸载后复核设备常驻字节。实测 `sage_auto` 通过，日志 `artifacts/mp/test-sage-merge-a57.log`。
+### 离线 LoRA 参考核验
+
+[四组 A56 明细](benchmark/sage-lora-a56.csv)记录了首块全部投影、整图轨迹、合并时间和各参考的摘要。采集时使用 `--dispatch --block-inputs`。用 `tools/sage_matrix.py --attention auto --dit-blocks 28 --references <单项目录> <双项目录> --out <新目录>` 复验。2.9B 使用另一输出路径和 `--dit-blocks 40`，传入对应的 40 层参考。
+
+验证器对完整十类投影的适配器逐文件核对原始因子、层数、映射、哈希、顺序、强度与目标并集。检查 Dispatch 中 28 层单、双项分别 280 和 560 次 FP32 mm，40 层为 400 和 800 次，并核对最终 BF16 首块探针、每层权重类型与 CLI 的实际合并矩阵数。原有非 LoRA 参考仍独立验收。部分投影的适配器可由引擎加载，但不纳入这个完整投影测试集。
+A57 用上述增强检查重新生成四组，`artifacts/mp/large/sage-matrix-a57-lora-{28,40}` 的 244 个节点全部逐字节相同。

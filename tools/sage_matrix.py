@@ -3,15 +3,21 @@
 Use the Forge interpreter with -I -B. --verify-only reads captures on CPU
 without starting either executable. --benchmark-config optionally pins the
 three model hashes to a precision_bench config from the same installation.
+Offline LoRA captures require --dispatch --block-inputs and ordered file
+digests. The validated profile covers all ten dense projections per block.
 Each run covers one DiT depth. --dit-blocks can pin it in advance.
 """
 
 import argparse
+from collections import Counter
 import csv
 import json
 import math
 from pathlib import Path
+import struct
 import sys
+
+import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -21,13 +27,14 @@ import check_dit_trace
 from check_sage_shapes import exact, read, unique
 import forge_bench
 import mixed_matrix as matrix
+import probe_sage
 from precision_bench import SOLVERS, check_sage_forge, check_sage_native, sha256, write
 
 
 DIT_PARAMETERS = {28: 1_956_405_248, 40: 2_786_883_584}
 
 
-def bf16_shapes(path):
+def tensor_directory(path, widths):
     """Read only the safetensors directory. Reject duplicate keys and aliased payloads."""
     with Path(path).open("rb") as f:
         size = int.from_bytes(f.read(8), "little")
@@ -39,25 +46,28 @@ def bf16_shapes(path):
     if not isinstance(entries, dict):
         raise ValueError(f"Invalid safetensors directory: {path}")
     entries.pop("__metadata__", None)
-    shapes, spans = {}, []
+    spans = []
     for name, entry in entries.items():
         shape, offsets = entry["shape"], entry["data_offsets"]
-        if (entry["dtype"] != "BF16" or not isinstance(shape, list)
+        if (entry["dtype"] not in widths or not isinstance(shape, list)
                 or any(type(n) is not int or n <= 0 for n in shape)
                 or not isinstance(offsets, list) or len(offsets) != 2
                 or any(type(n) is not int for n in offsets)
-                or offsets[1] - offsets[0] != 2 * math.prod(shape)):
-            raise ValueError(f"Invalid dense BF16 tensor: {path} {name}")
+                or offsets[1] - offsets[0] != widths[entry["dtype"]] * math.prod(shape)):
+            raise ValueError(f"Invalid dense tensor: {path} {name}")
         spans.append(offsets)
-        shapes[name] = shape
     end = 0
     for start, stop in sorted(spans):
         if start != end:
             raise ValueError(f"Non-contiguous safetensors payload: {path}")
         end = stop
-    if not shapes or end + 8 + size != file_size:
+    if not entries or end + 8 + size != file_size:
         raise ValueError(f"Unexpected safetensors payload size: {path}")
-    return shapes
+    return entries
+
+
+def bf16_shapes(path):
+    return {name: entry["shape"] for name, entry in tensor_directory(path, {"BF16": 2}).items()}
 
 
 def dit_weights():
@@ -76,6 +86,132 @@ def dit_weights():
         for key in ("q", "k", "v", "output"):
             block[f"{stage}.{key}_proj"] = [2048, width if key in ("k", "v") else 2048]
     return ({k + ".weight": v for k, v in shared.items()}, {k + ".weight": v for k, v in block.items()})
+
+
+PROJECTIONS = {k.removesuffix(".weight"): shape for k, shape in dit_weights()[1].items()
+               if k.endswith("_proj.weight") or k.startswith("mlp.")}
+MERGE_DTYPE = "torch.float16 + torch.float32 -> torch.float16"
+LORA_SOURCES = {"backend/memory_management.py", "backend/patcher/base.py", "backend/patcher/lora.py",
+                "modules_forge/packages/comfy/weight_adapter/lora.py", "extensions-builtin/sd_forge_lora/networks.py"}
+
+
+def lora_specs(meta):
+    """Keep request order, including repeated inputs. A merged target is counted only once."""
+    args = meta["args"]
+    specs = args["lora"]
+    if not isinstance(specs, list):
+        raise ValueError("Expected an ordered LoRA list")
+    if not specs:
+        if (meta.get("lora_merges", {}) != {} or meta.get("lora_sha256", []) != []
+                or meta.get("lora_targets", []) != [] or meta.get("lora_weights", {}) != {}
+                or meta.get("online_lora", False) is not False):
+            raise ValueError("Unexpected LoRA metadata without adapters")
+        return []
+    if meta.get("online_lora") is not False or args.get("dispatch") is not True or "block_inputs" not in meta:
+        raise ValueError("Expected offline LoRA capture with --dispatch --block-inputs")
+    pairs = []
+    for spec in specs:
+        if not isinstance(spec, str):
+            raise ValueError("Invalid offline LoRA argument")
+        name, strength = spec.rsplit(":", 1)
+        path, weight = Path(name), float(strength)
+        if (not path.is_absolute() or not path.is_file() or path.suffix.lower() != ".safetensors"
+                or not math.isfinite(weight) or abs(weight) > float(np.finfo("f4").max)
+                or struct.unpack("<f", struct.pack("<f", weight))[0] == 0):
+            raise ValueError(f"Invalid offline LoRA: {spec}")
+        pairs.append([name, weight])
+    return pairs
+
+
+def check_lora_values(path, entries):
+    # Reject NaN/Inf in source precision without first narrowing BF16 to half.
+    formats = {"F16": ("<u2", 0x7c00), "BF16": ("<u2", 0x7f80), "F32": ("<u4", 0x7f800000)}
+    with Path(path).open("rb") as f:
+        size = int.from_bytes(f.read(8), "little")
+        f.seek(8 + size)
+        for key, entry in sorted(entries.items(), key=lambda item: item[1]["data_offsets"][0]):
+            dtype, exponent = formats[entry["dtype"]]
+            start, end = entry["data_offsets"]
+            for offset in range(start, end, 1 << 20):
+                length = min(end - offset, 1 << 20)
+                data = f.read(length)
+                if len(data) != length or ((np.frombuffer(data, dtype) & exponent) == exponent).any():
+                    raise ValueError(f"Invalid or non-finite LoRA factor: {key}")
+
+
+def lora_factors(path, depth):
+    """Independently derive ranks from complete 28/40-layer native LoRA pairs."""
+    entries = tensor_directory(path, {"F16": 2, "BF16": 2, "F32": 4})
+    check_lora_values(path, entries)
+    source = 40 if any(k.startswith(("lora_unet_blocks_39_", "diffusion_model.blocks.39.")) for k in entries) else 28
+    if source > depth:
+        raise ValueError("Cannot map a larger LoRA to a smaller DiT")
+    ranks, dtypes = {}, set()
+    for i in range(source):
+        for name, (n, k) in PROJECTIONS.items():
+            stem = f"lora_unet_blocks_{i}_{name.replace('.', '_')}"
+            if stem + ".lora_down.weight" not in entries:
+                stem = f"diffusion_model.blocks.{i}.{name}"
+            down = entries.pop(stem + ".lora_down.weight", None)
+            up = entries.pop(stem + ".lora_up.weight", None)
+            alpha = entries.pop(stem + ".alpha", None)
+            if (not up or not down or len(down["shape"]) != 2 or down["shape"][1] != k
+                    or up["shape"] != [n, down["shape"][0]]
+                    or alpha is not None and math.prod(alpha["shape"]) != 1):
+                raise ValueError(f"Missing or invalid LoRA projection: {stem}")
+            ranks[i, name] = down["shape"][0]
+            dtypes.update([down["dtype"], up["dtype"]])
+    if entries:
+        raise ValueError(f"Unexpected LoRA input: {next(iter(entries))}")
+    return ranks, dict(path=str(path), source_blocks=source, dtypes=sorted(dtypes), ranks=sorted(set(ranks.values())))
+
+
+def lora_checks(ref, meta, depth):
+    """Cross-check file shapes, actual FP32 deltas and per-target FP16 merge calls."""
+    pairs = lora_specs(meta)
+    if not pairs:
+        return None
+    targets = {f"diffusion_model.blocks.{i}.{name}.weight" for i in range(depth) for name in PROJECTIONS}
+    if not isinstance(meta.get("lora_targets"), list):
+        raise ValueError("Missing LoRA merge targets")
+    # Different matrices can be visited independently. The order of the
+    # factors contributing to any one matrix must match the request.
+    exact("unique LoRA merge targets", sorted(meta["lora_targets"]), sorted(targets))
+    exact("LoRA temporary and computation dtypes", meta["lora_merges"], {MERGE_DTYPE: len(targets)})
+    # Forge's Anima target -> source mapping. Every adapter contributes a
+    # separate matrix multiplication even when multiple adapters share a key.
+    expand = (0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 7, 8, 9, 9, 10, 11, 11, 12, 13,
+              14, 14, 15, 16, 16, 17, 18, 18, 19, 20, 20, 21, 22, 22, 23, 24, 24, 25, 26, 27)
+    adapters, calls = [], Counter()
+    for (path, strength), digest in zip(pairs, meta["lora_sha256"], strict=True):
+        ranks, details = lora_factors(path, depth)
+        adapters.append(dict(details, strength=strength, sha256=digest))
+        mapping = expand if details["source_blocks"] < depth else range(depth)
+        for idx in mapping:
+            for name, (n, k) in PROJECTIONS.items():
+                calls[n, k, ranks[idx, name]] += 1
+                calls[n, k, None] += 1
+    expected = []
+    for (n, k, rank), count in calls.items():
+        out = ["float32", n, k]
+        inputs = [["float32", n, rank], ["float32", rank, k]] if rank else [out]
+        expected.append(dict(path="lora", op="aten.mm.default" if rank else "aten.mul.Tensor",
+                             inputs=inputs, outputs=out, count=count))
+    observed = [x for x in read(ref / "diag/calls.json")[0] if x["path"] == "lora"]
+    def signature(row):
+        return json.dumps(row, sort_keys=True, allow_nan=False)
+
+    exact("LoRA FP32 dispatch", sorted(observed, key=signature), sorted(expected, key=signature))
+    files = meta["lora_weights"]
+    exact("LoRA first-block weights", sorted(files), sorted(f"dit.blocks.0.{name}" for name in PROJECTIONS))
+    for name, (n, k) in PROJECTIONS.items():
+        key = f"dit.blocks.0.{name}"
+        info = files[key]
+        exact("LoRA BF16 weight metadata", info, dict(dtype="bfloat16", shape=[n, k], source_stride=[k, 1],
+              bytes=n * k * 2, sha256=info["sha256"]))
+        probe_sage.load_tensor(ref / "diag", key + ".weight", info, ("bfloat16", [n, k]))
+    return dict(adapters=adapters, merged_matrices=len(targets), fp32_mm=len(targets) * len(pairs),
+                temporary=MERGE_DTYPE, final_dtype="bfloat16")
 
 
 def model_depth(meta):
@@ -142,11 +278,12 @@ def command(exe, folder, meta, attention="sage"):
         raise ValueError("Sage validation requires --attention auto or sage")
     check_sage_forge(meta)
     a = meta["args"]
-    if ((a["width"], a["height"]) != (512, 512) or a["serial"] is not False or a["lora"]
+    lora_specs(meta)
+    if ((a["width"], a["height"]) != (512, 512) or a["serial"] is not False
             or not math.isfinite(a["cfg"]) or a["cfg"] <= 1
             or type(a["steps"]) is not int or not 1 <= a["steps"] <= 1000
             or type(a["seed"]) is not int or not 0 <= a["seed"] < 2**32):
-        raise ValueError("Expected 512x512, CPU seed, batched CFG > 1 and no LoRA")
+        raise ValueError("Expected 512x512, CPU seed and batched CFG > 1")
     solver = a["sampler"]
     if solver not in SOLVERS or a["scheduler"] != SOLVERS[solver]:
         raise ValueError("Unsupported sampler/scheduler pair")
@@ -159,6 +296,8 @@ def command(exe, folder, meta, attention="sage"):
     argv, batch = matrix.launch(exe, "cuda", folder, meta)
     if batch != 2:
         raise ValueError("Sage requires two CFG branches")
+    exact("CLI LoRA order", [argv[i+1] for i, arg in enumerate(argv) if arg == "--lora"], a["lora"])
+    exact("CLI offline merge flag", argv.count("--merge-lora"), int(bool(a["lora"])))
     return [*argv, "--attention", attention, "--device", "0"]
 
 
@@ -177,6 +316,8 @@ def source_checks(ref, meta, depth=None):
     sources = meta["sources"]
     required = {"backend/attention.py", "backend/nn/anima.py", "backend/nn/llm/llama.py",
                 "backend/nn/wan_vae.py", "modules_forge/packages/k_diffusion/sampling.py"}
+    if meta["args"]["lora"]:
+        required.update(LORA_SOURCES)
     if not required.issubset(sources):
         raise ValueError("Missing Forge source hashes")
     for key, digest in sources.items():
@@ -192,6 +333,11 @@ def source_checks(ref, meta, depth=None):
         outputs = {k: v["outputs"] for k, v in layers.items() if k.startswith("dit.blocks.") and k.count(".") == 2}
         exact("Forge block layers", outputs,
               {f"dit.blocks.{i}": ["bfloat16", 2, 1, 32, 32, 2048] for i in range(depth)})
+        if meta["args"]["lora"]:
+            for i in range(depth):
+                for name, shape in PROJECTIONS.items():
+                    key = f"dit.blocks.{i}.{name}"
+                    exact(f"merged {key} dtype and shape", layers[key]["weight"], ["bfloat16", *shape])
     exact("VAE input", layers["vae.decoder"]["inputs"], [["bfloat16", 1, 16, 1, 64, 64]])
     exact("VAE output", layers["vae.decoder"]["outputs"], [["bfloat16", 1, 3, 1, 512, 512]])
     return layer_sha
@@ -199,8 +345,10 @@ def source_checks(ref, meta, depth=None):
 
 def model_checks(meta, benchmark, cache):
     paths = meta["models"]
+    pairs = lora_specs(meta)
     if benchmark is not None:
         exact("benchmark model paths", paths, benchmark["files"])
+        exact("benchmark LoRA order and strengths", pairs, benchmark.get("lora", []))
     hashes = {}
     for name in paths:
         path = Path(name)
@@ -211,13 +359,23 @@ def model_checks(meta, benchmark, cache):
         saved, hashes[name] = cache[name]
         if saved != key or (benchmark is not None and benchmark["sha256"][name] != hashes[name]):
             raise ValueError(f"Changed model file: {name}")
+    if pairs:
+        # Never reuse a cached digest for a small adapter, even if the file
+        # size and mtime survived a replacement between preflight and launch.
+        digests = [sha256(Path(name)) for name, _ in pairs]
+        exact("ordered LoRA SHA-256", digests, meta["lora_sha256"])
+        if benchmark is not None:
+            exact("benchmark LoRA SHA-256", digests, [benchmark["sha256"][name] for name, _ in pairs])
     return hashes
 
 
 def fingerprints(ref, meta):
+    extra = []
+    if meta["args"]["lora"]:
+        extra = ["diag/calls.json", *(f"diag/dit.blocks.0.{name}.weight.bin" for name in PROJECTIONS)]
     return {name: sha256(ref / name) for name in
             ("manifest.json", "results.json", "environment.json", "diag/layers.json", "result.png",
-             *(k + ".bin" for k in meta["shapes"]))}
+             *extra, *(k + ".bin" for k in meta["shapes"]))}
 
 
 def preflight(ref, meta, benchmark, cache):
@@ -225,6 +383,7 @@ def preflight(ref, meta, benchmark, cache):
     depth = model_depth(meta)
     stage_shapes(meta, depth)
     layers = source_checks(ref, meta, depth)
+    adapters = lora_checks(ref, meta, depth)
     if "block_inputs" in meta:
         checks = check_block_inputs.verify(ref)
     else:
@@ -233,6 +392,8 @@ def preflight(ref, meta, benchmark, cache):
         checks["dit"] = check_dit_trace.verify(ref)
     if "sage" in meta:
         _, checks["sage"] = bench_sage.preflight(ref, meta)
+    if adapters:
+        checks["lora"] = adapters
     exact("reference node count", checks["nodes"], 15 + depth + meta["args"]["steps"])
     exact("root stage files", sorted(p.stem for p in ref.glob("*.bin")), sorted(meta["shapes"]))
     hashes = fingerprints(ref, meta)
@@ -248,6 +409,20 @@ def check_cli(stats, meta, depth=None):
     check_sage_native(stats["precision"], [stats])
     if depth != 28 or "dit_blocks" in stats["precision"]:
         exact("CLI dit_blocks", stats["precision"].get("dit_blocks"), depth)
+    pairs = lora_specs(meta)
+    if pairs or any(key in stats for key in ("loras", "merge_lora", "merged_matrices")):
+        exact("CLI merge_lora", stats.get("merge_lora"), bool(pairs))
+        exact("CLI merged_matrices", stats.get("merged_matrices"), depth * len(PROJECTIONS) if pairs else 0)
+        items = stats.get("loras")
+        if not isinstance(items, list) or len(items) != len(pairs):
+            raise ValueError("Unexpected CLI LoRA count")
+        for (name, weight), item in zip(pairs, items):
+            # Rust parses strengths as f32. Compare those bits regardless of
+            # whether the JSON serializer widened the printed value to f64.
+            value = item.get("strength")
+            if (item.get("path") != name or type(value) not in (float, int) or not math.isfinite(value)
+                    or struct.pack("<f", value) != struct.pack("<f", weight)):
+                raise ValueError("Unexpected CLI LoRA order or strength")
     exact("CUDA device name", stats["device_name"], meta["gpu"])
     exact("Sage condition length", stats["precision"]["condition_rows"], 512)
     exact("CFG batch", stats["cfg_batch"], 2)

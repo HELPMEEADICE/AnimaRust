@@ -109,6 +109,169 @@ class SageMatrixTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Different Forge source"):
             sage.source_checks(self.ref, self.meta)
 
+    def lora_case(self, depth=28):
+        # Keep all ten names, ordered adapters and all blocks. Only the matrix
+        # sizes are reduced, allowing real file hashing and BF16 loading on CPU.
+        self.assertEqual(len(sage.PROJECTIONS), 10)
+        small = patch.object(sage, "PROJECTIONS", {name: [3, 4] for name in sage.PROJECTIONS})
+        small.start()
+        self.addCleanup(small.stop)
+        pairs, digests, dispatch = [], [], []
+        for rank, dtype, strength in ((1, "F16", 0.6), (2, "BF16", -0.35)):
+            path = self.root / f"style{rank}.safetensors"
+            header = {}
+            end = 0
+            for i in range(28):
+                for name in sage.PROJECTIONS:
+                    stem = f"lora_unet_blocks_{i}_{name.replace('.', '_')}"
+                    for suffix, shape, size in (("lora_down.weight", [rank, 4], rank * 8),
+                                                ("lora_up.weight", [3, rank], rank * 6), ("alpha", [], 2)):
+                        header[f"{stem}.{suffix}"] = dict(dtype=dtype, shape=shape, data_offsets=[end, end+size])
+                        end += size
+            data = json.dumps(header).encode()
+            path.write_bytes(struct.pack("<Q", len(data)) + data + b"\x00\x3c" * (end // 2))
+            pairs.append([str(path), strength])
+            digests.append(sage.sha256(path))
+            dispatch.append(dict(path="lora", op="aten.mm.default", inputs=[["float32", 3, rank], ["float32", rank, 4]],
+                                 outputs=["float32", 3, 4], count=10 * depth))
+        dispatch.append(dict(path="lora", op="aten.mul.Tensor", inputs=[["float32", 3, 4]],
+                             outputs=["float32", 3, 4], count=20 * depth))
+        (self.ref / "diag/calls.json").write_text(json.dumps(dispatch), encoding="utf-8")
+        weights = {}
+        for name in sage.PROJECTIONS:
+            key = f"dit.blocks.0.{name}"
+            path = self.ref / "diag" / (key + ".weight.bin")
+            path.write_bytes(b"\x80\x3f" * 12)
+            weights[key] = dict(shape=[3, 4], dtype="bfloat16", source_stride=[4, 1],
+                                bytes=24, sha256=sage.sha256(path))
+        self.benchmark["lora"] = pairs
+        self.benchmark["sha256"].update({p: digest for (p, _), digest in zip(pairs, digests)})
+        targets = [f"diffusion_model.blocks.{i}.{name}.weight" for i in range(depth) for name in sage.PROJECTIONS]
+        self.meta.update(online_lora=False, lora_sha256=digests, lora_targets=targets,
+                         lora_merges={sage.MERGE_DTYPE: 10 * depth}, lora_weights=weights, block_inputs={})
+        self.meta["args"].update(lora=[f"{name}:{value}" for name, value in pairs], dispatch=True)
+        self.plan["dit_blocks"] = depth
+        self.stats.update(loras=[dict(path=name, strength=struct.unpack("<f", struct.pack("<f", value))[0])
+                                 for name, value in pairs], merge_lora=True, merged_matrices=10 * depth)
+        return dispatch
+
+    def test_offline_lora_order_and_cli_reports(self):
+        self.lora_case(40)
+        sage.model_checks(self.meta, self.benchmark, {})
+        argv = sage.command(self.exe, self.ref, self.meta, "auto")
+        self.assertEqual(argv.count("--merge-lora"), 1)
+        self.assertEqual([argv[i+1] for i, key in enumerate(argv) if key == "--lora"], self.meta["args"]["lora"])
+        sage.check_cli(self.stats, self.meta, 40)
+        adapters = self.stats["loras"]
+        for wrong in (dict(merge_lora=1), dict(merge_lora=False), dict(merged_matrices=800),
+                      dict(merged_matrices=400.0), dict(merged_matrices=280), dict(loras=[]),
+                      dict(loras=adapters[::-1]), dict(loras=[adapters[0], dict(adapters[1], strength=0.35)])):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                sage.check_cli(dict(self.stats, **wrong), self.meta, 40)
+        for key in ("merge_lora", "merged_matrices", "loras"):
+            with self.assertRaises(ValueError):
+                sage.check_cli({k: v for k, v in self.stats.items() if k != key}, self.meta, 40)
+        for wrong in (dict(online_lora=0), dict(online_lora=True), dict(args=dict(self.meta["args"], dispatch=False))):
+            with self.assertRaisesRegex(ValueError, "offline LoRA"):
+                sage.command(self.exe, self.ref, dict(self.meta, **wrong))
+
+    def test_lora_hash_checks_order_and_changed_inputs(self):
+        self.lora_case()
+        pairs, digests = self.benchmark["lora"], self.meta["lora_sha256"]
+        for wrong in (digests[::-1], digests[:1], [digests[0], "0" * 64]):
+            with self.assertRaisesRegex(ValueError, "ordered LoRA SHA-256"):
+                sage.model_checks(dict(self.meta, lora_sha256=wrong), None, {})
+        for config in (dict(self.benchmark, lora=pairs[::-1]),
+                       dict(self.benchmark, lora=[pairs[0], [pairs[1][0], 0.3]]),
+                       dict(self.benchmark, sha256={**self.benchmark["sha256"], pairs[0][0]: "1" * 64})):
+            with self.assertRaisesRegex(ValueError, "benchmark LoRA"):
+                sage.model_checks(self.meta, config, {})
+        cache = {}
+        sage.model_checks(self.meta, self.benchmark, cache)
+        path = Path(pairs[1][0])
+        path.write_bytes(path.read_bytes()[:-1] + b"X")
+        with self.assertRaisesRegex(ValueError, "ordered LoRA SHA-256"):
+            sage.model_checks(self.meta, self.benchmark, cache)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "Invalid offline LoRA"):
+            sage.command(self.exe, self.ref, self.meta)
+
+    def test_lora_targets_with_two_adapters_and_expanded_40_blocks(self):
+        calls = self.lora_case(40)
+        checked = sage.lora_checks(self.ref, self.meta, 40)
+        self.assertEqual((checked["merged_matrices"], checked["fp32_mm"]), (400, 800))
+        self.assertEqual([x["source_blocks"] for x in checked["adapters"]], [28, 28])
+        self.assertEqual([x["dtypes"] for x in checked["adapters"]], [["F16"], ["BF16"]])
+        targets = self.meta["lora_targets"]
+        self.assertEqual(checked, sage.lora_checks(self.ref, dict(self.meta, lora_targets=targets[::-1]), 40))
+        for wrong in (dict(lora_targets=targets[:280]), dict(lora_targets=[targets[0], *targets[:-1]]),
+                      dict(lora_merges={sage.MERGE_DTYPE: 800}), dict(lora_merges={sage.MERGE_DTYPE: 400.0}),
+                      dict(lora_merges={"torch.bfloat16 + torch.float32 -> torch.bfloat16": 400})):
+            with self.assertRaises(ValueError):
+                sage.lora_checks(self.ref, dict(self.meta, **wrong), 40)
+        for rows in (calls[:2], [*calls, calls[0]], [dict(calls[0], count=280), *calls[1:]],
+                     [dict(calls[0], outputs=["float16", 3, 4]), *calls[1:]]):
+            (self.ref / "diag/calls.json").write_text(json.dumps(rows), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "FP32 dispatch"):
+                sage.lora_checks(self.ref, self.meta, 40)
+
+    def test_lora_files_and_final_weights(self):
+        self.lora_case()
+        checked = sage.lora_checks(self.ref, self.meta, 28)
+        self.assertEqual((checked["merged_matrices"], checked["fp32_mm"]), (280, 560))
+        weights = self.meta["lora_weights"]
+        first = next(iter(weights))
+        for key, value in (("dtype", "float16"), ("bytes", 20), ("shape", [4, 3]), ("source_stride", [1, 3]),
+                           ("sha256", "0" * 64)):
+            with patch.dict(weights[first], {key: value}), self.assertRaises(ValueError):
+                sage.lora_checks(self.ref, self.meta, 28)
+        path = self.ref / "diag" / (first + ".weight.bin")
+        path.write_bytes(b"\x80\x7f" * 12)
+        weights[first]["sha256"] = sage.sha256(path)
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            sage.lora_checks(self.ref, self.meta, 28)
+        adapter = Path(self.benchmark["lora"][0][0])
+        raw = adapter.read_bytes()
+        for bad in (raw[:-1], raw[:-2] + b"\x00\x7c", raw.replace(b"lora_down", b"bad_parts", 1),
+                    raw.replace(b"[1, 4]", b"[2, 2]", 1), raw.replace(b"F16", b"I16", 1)):
+            adapter.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                sage.lora_factors(adapter, 28)
+        bf16 = Path(self.benchmark["lora"][1][0])
+        bf16.write_bytes(bf16.read_bytes()[:-2] + b"\xc0\x7f")
+        with self.assertRaisesRegex(ValueError, "non-finite LoRA factor"):
+            sage.lora_factors(bf16, 28)
+
+    def test_lora_source_hash_and_weights_are_part_of_the_reference(self):
+        self.lora_case()
+        forge = Path(self.meta["args"]["forge"])
+        for key in sage.LORA_SOURCES:
+            path = forge / key
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"source")
+            self.meta["sources"][key] = sage.sha256(path)
+        (self.ref / "results.json").write_text(json.dumps(dict(self.meta, process_seconds=3.)), encoding="utf-8")
+        path = self.ref / "diag/layers.json"
+        layers = json.loads(path.read_bytes())
+        for i in range(28):
+            layers[f"dit.blocks.{i}"] = dict(outputs=["bfloat16", 2, 1, 32, 32, 2048])
+            for name in sage.PROJECTIONS:
+                layers[f"dit.blocks.{i}.{name}"] = dict(weight=["bfloat16", 3, 4])
+        path.write_text(json.dumps(layers), encoding="utf-8")
+        sage.source_checks(self.ref, self.meta, 28)
+        before = sage.fingerprints(self.ref, self.meta)
+        self.assertIn("diag/calls.json", before)
+        weight = "diag/dit.blocks.0.self_attn.q_proj.weight.bin"
+        (self.ref / weight).write_bytes(b"changed")
+        self.assertNotEqual(before[weight], sage.fingerprints(self.ref, self.meta)[weight])
+        layers["dit.blocks.27.mlp.layer2"]["weight"][0] = "float16"
+        path.write_text(json.dumps(layers), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "merged dit.blocks.27"):
+            sage.source_checks(self.ref, self.meta, 28)
+        (forge / "backend/patcher/lora.py").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "Different Forge source"):
+            sage.source_checks(self.ref, self.meta, 28)
+
     def test_reject_device_plan_or_memory_mismatch(self):
         sage.check_cli(self.stats, self.meta, 28)
         for bad in (dict(memory="Low"), dict(device_name="Other"), dict(cfg_batch=1), dict(backend="vulkan"),
