@@ -11,14 +11,22 @@ impl Cuda {
         y: &mut CudaSlice<f32>,
         op: Op,
     ) -> Result<()> {
-        let Op::Attention {
+        let (Op::Attention {
             q: rows,
             k: keys,
             heads,
             kv,
             dim,
             causal: false,
-        } = op
+        }
+        | Op::TextAttention {
+            q: rows,
+            k: keys,
+            heads,
+            kv,
+            dim,
+            causal: false,
+        }) = op
         else {
             bail!("expected noncausal attention")
         };
@@ -143,6 +151,51 @@ mod tests {
                 (state >> 8) as f32 / 4194304. - 2.
             })
             .collect()
+    }
+
+    #[test]
+    #[ignore = "requires CUDA SM80+ with compensated attention"]
+    fn text_causal_gqa_tails() -> Result<()> {
+        let gpu = Cuda::new(0)?;
+        if !gpu.compensated || !gpu.sliced {
+            return Ok(());
+        }
+        let (heads, kv, dim) = (16, 8, 128);
+        for rows in [64, 65, 127, 128, 129, 687] {
+            // Zero scores and a single unit impulse per channel give an
+            // exact prefix oracle. Vary the impulse across K/V heads.
+            let len = rows * heads * dim;
+            let q = gpu.upload(&vec![0.; len])?;
+            let k = gpu.upload(&vec![0.; rows * kv * dim])?;
+            let mut values = vec![0.; rows * kv * dim];
+            let at = |h: usize, d: usize| (h * 31 + d * 11) % rows;
+            for h in 0..kv {
+                for d in 0..dim {
+                    values[(at(h, d) * kv + h) * dim + d] = 1.;
+                }
+            }
+            let v = gpu.upload(&values)?;
+            let op = Op::TextAttention {
+                q: rows,
+                k: rows,
+                heads,
+                kv,
+                dim,
+                causal: true,
+            };
+            let out = gpu.run(op, &[&q, &k, &v], len)?;
+            for (i, actual) in gpu.read(&out, len)?.into_iter().enumerate() {
+                let row = i / (heads * dim);
+                let h = i / dim % heads / (heads / kv);
+                let expected = if at(h, i % dim) <= row {
+                    1. / (row + 1) as f32
+                } else {
+                    0.
+                };
+                assert_eq!(actual, expected, "rows={rows}, output={i}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

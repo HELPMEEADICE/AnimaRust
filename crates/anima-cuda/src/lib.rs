@@ -285,7 +285,11 @@ impl Backend for Cuda {
             compensated: mma,
             native_bf16: false,
             gemm: "cuBLAS GemmEx FP16 x FP16 -> FP32, mixed 2048x2048 at M=384/768/1536 uses cuBLASLt without split workspace",
-            dense_text: "cuBLAS SGEMM and cuBLASLt FP32 bias epilogue (1 MiB)",
+            dense_text: if mma {
+                "cuBLAS SGEMM and cuBLASLt FP32 bias epilogue (1 MiB), compensated causal GQA at >=131072 query elements (D=128)"
+            } else {
+                "cuBLAS SGEMM and cuBLASLt FP32 bias epilogue (1 MiB)"
+            },
             packed_mlp: if self.compact_mlp {
                 "MLP1 dense eligible M: GemmEx FP16 x FP16, strict FP32 reduction -> FP16 + in-place erf GELU, FP32 output otherwise. MLP2 cuBLASLt FP16 x FP16 -> FP32 (zero workspace on M>=768 N=2048 K=8192), GemmEx otherwise"
             } else {
@@ -891,11 +895,45 @@ impl Backend for Cuda {
                     kv,
                     dim,
                     causal,
+                }
+                | TextAttention {
+                    q,
+                    k,
+                    heads,
+                    kv,
+                    dim,
+                    causal,
                 } => {
                     ensure!(
                         matches!(dim, 64 | 128 | 384),
                         "unsupported attention head dimension {dim}"
                     );
+                    // Forge expands masked GQA into efficient SDPA starting at
+                    // 128K query elements. Below it Torch uses math SDPA.
+                    if matches!(op, TextAttention { .. })
+                        && causal
+                        && dim == 128
+                        && heads > kv
+                        && len >= 131_072
+                        && self.compensated
+                        && self.sliced
+                    {
+                        // SAFETY: validation guarantees q == k, kv > 0, heads
+                        // divisible by kv. Every warp writes at most 16 rows
+                        // of a single Q head and reads one shared K/V head.
+                        let f = self.module.load_function("sdpa_causal128")?;
+                        let _event = self.measure("sdpa_causal128", Some(op), 0)?;
+                        s.launch_builder(&f)
+                            .arg(x)
+                            .arg(input(1)?)
+                            .arg(input(2)?)
+                            .arg(&mut out)
+                            .arg(&(q as i32))
+                            .arg(&(heads as i32))
+                            .arg(&(kv as i32))
+                            .launch(warp_cfg(q.div_ceil(16) * heads))?;
+                        return Ok(self.track(Data::Float(out)));
+                    }
                     // SAFETY: one warp owns 16 consecutive query rows of a
                     // single head. Both matrix edges are predicated in sdpa.cu.
                     if self.compensated

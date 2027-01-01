@@ -28,7 +28,7 @@ __device__ __forceinline__ void products(float *z,Split a,Split b,Split c,Split 
 // adjacent score fragments so they reuse the same split queries. P groups
 // adjacent output fragments so they reuse the same split probabilities.
 // The k loop must preserve the original collect points at 8, 40, 72, ...
-template<int D,int T,int G,int P> __device__ __forceinline__ void sdpa(const float *q,const float *k,const float *v,float *o,int M,int N,int heads,float (*tiles)[16][D+4],int padding=0){
+template<int D,int T,int G,int P,bool Causal=false> __device__ __forceinline__ void sdpa(const float *q,const float *k,const float *v,float *o,int M,int N,int heads,float (*tiles)[16][D+4],int padding=0,int group=1){
  static_assert(T%32==0 && T%(8*G)==0 && D%(8*P)==0, "Invalid SDPA tile");
  int local=threadIdx.x/32, warp=4*blockIdx.x+local;
  int x=(threadIdx.x%32)>>2,y=threadIdx.x&3;
@@ -36,11 +36,16 @@ template<int D,int T,int G,int P> __device__ __forceinline__ void sdpa(const flo
  if(row-x>=M)return;
  auto &w=tiles[local];
  int stride=heads*D;
- q+=offset;o+=offset;k+=offset;v+=offset;
+ // Qwen shares each K/V head across a group of consecutive Q heads.
+ // Keep the original compact layout, including for the last partial tile.
+ int key_stride=stride/group,key_offset=((warp%heads)/group)*D;
+ q+=offset;o+=offset;k+=key_offset;v+=key_offset;
  float sums[2]={0.f,0.f},maxima[2]={-__int_as_float(0x7f800000),-__int_as_float(0x7f800000)};
  float z[D/8][4]={};
  // Short keys are a single padded tile. No change in reduction order.
- const int limit=T<D?T:N;
+ // The loop bound must agree across a warp. All 16 rows participate in
+ // the MMA even when the last query or key tile is incomplete.
+ const int limit=Causal?min(N,row-x+16):(T<D?T:N);
  for(int start=0;start<limit;start+=T){
 
   #pragma unroll 1
@@ -53,7 +58,7 @@ template<int D,int T,int G,int P> __device__ __forceinline__ void sdpa(const flo
     Split c(row<M?q[row*stride+h+4]:0.f),d(row+8<M?q[(row+8)*stride+h+4]:0.f);
     #pragma unroll
     for(int i=0;i<G;i++){
-     int col=start+j+i*8+x,ki=col*stride+h;
+     int col=start+j+i*8+x,ki=col*key_stride+h;
      products(part[i],a,b,c,d,Split(col<N?k[ki]:0.f),Split(col<N?k[ki+4]:0.f));
      if((kk&31)==0)collect(score[i],part[i]);
     }
@@ -65,7 +70,8 @@ template<int D,int T,int G,int P> __device__ __forceinline__ void sdpa(const flo
     for(int t=0;t<4;t++){
      int col=j+i*8+2*y+t%2;
      float a=__fmul_rn(score[i][t],D==64?0.125f:0.08838834764831845f);
-     w[x+8*(t/2)][col]=start+col<N?__fmul_rn(a,1.4426950408889634f):-__int_as_float(0x7f800000);
+     bool visible=start+col<N && (!Causal || start+col<=row+8*(t/2));
+     w[x+8*(t/2)][col]=visible?__fmul_rn(a,1.4426950408889634f):-__int_as_float(0x7f800000);
     }
    }
   }
@@ -125,8 +131,8 @@ template<int D,int T,int G,int P> __device__ __forceinline__ void sdpa(const flo
     Split f(w[x][c]),g(w[x+8][c]),r(w[x][c+4]),s(w[x+8][c+4]);
     #pragma unroll
     for(int i=0;i<P;i++){
-     int vi=pos*stride+(j+i)*8+x;
-     products(part[i],f,g,r,s,Split(pos<N?v[vi]:0.f),Split(pos+4<N?v[vi+4*stride]:0.f));
+     int vi=pos*key_stride+(j+i)*8+x;
+     products(part[i],f,g,r,s,Split(pos<N?v[vi]:0.f),Split(pos+4<N?v[vi+4*key_stride]:0.f));
      if((kk&31)==0)collect(z[j+i],part[i]);
     }
    }
@@ -156,6 +162,10 @@ extern "C" __global__ void sdpa128(const float*q,const float*k,const float*v,flo
  __shared__ float tiles[4][16][132];
  if(N<=32)sdpa<128,32,4,4>(q,k,v,o,M,N,heads,tiles);
  else sdpa<128,128,4,8>(q,k,v,o,M,N,heads,tiles);
+}
+extern "C" __global__ void sdpa_causal128(const float*q,const float*k,const float*v,float*o,int M,int heads,int kv){
+ __shared__ float tiles[4][16][132];
+ sdpa<128,128,4,8,true>(q,k,v,o,M,M,heads,tiles,0,heads/kv);
 }
 // Inspect real projections. A checkpoint with biases or a long prompt
 // may have a non-zero tail even though short prompts normally do not.

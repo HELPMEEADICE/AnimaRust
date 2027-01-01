@@ -113,6 +113,15 @@ pub enum Op {
         dim: usize,
         causal: bool,
     },
+    /// Forge FP32 text attention. Long causal GQA uses compensated products where supported.
+    TextAttention {
+        q: usize,
+        k: usize,
+        heads: usize,
+        kv: usize,
+        dim: usize,
+        causal: bool,
+    },
     /// X[h,w,c] nearest upsample by factor (1 or 2) then 3x3 im2col padding=1.
     /// Return [h*factor,w*factor,3,3,c] in row-major order.
     Im2Col {
@@ -356,7 +365,15 @@ impl Op {
                 let v = product(&[batch, k, heads, dim])?;
                 ([len, v, v], 3)
             }
-            Attention {
+            TextAttention {
+                q,
+                k,
+                heads,
+                kv,
+                dim,
+                causal,
+            }
+            | Attention {
                 q,
                 k,
                 heads,
@@ -514,6 +531,32 @@ mod tests {
                     .is_err()
             );
         }
+    }
+    #[test]
+    fn text_attention_bounds() {
+        let gqa = |q, k, kv| Op::TextAttention {
+            q,
+            k,
+            heads: 16,
+            kv,
+            dim: 128,
+            causal: true,
+        };
+        let inputs = [(131072, false), (65536, false), (65536, false)];
+        assert!(gqa(64, 64, 8).validate(&inputs, 131072).is_ok());
+        for op in [
+            gqa(64, 64, 0),
+            gqa(64, 64, 3),
+            gqa(64, 32, 8),
+            gqa(usize::MAX, usize::MAX, 8),
+        ] {
+            assert!(op.validate(&inputs, 131072).is_err());
+        }
+        assert!(
+            gqa(64, 64, 8)
+                .validate(&[(131072, false), (65535, false), (65536, false)], 131072)
+                .is_err()
+        );
     }
     #[test]
     fn mixed_bounds() {

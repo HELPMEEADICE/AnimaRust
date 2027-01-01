@@ -55,6 +55,7 @@ fn main() {
         "causal_long",
         "sdpa64",
         "sdpa128",
+        "sdpa_text128",
         "attention_tile",
         "attn64",
         "attn128",
@@ -65,6 +66,7 @@ fn main() {
             .strip_prefix("attn")
             .or_else(|| name.strip_prefix("stream"))
             .or_else(|| name.strip_prefix("mixed"))
+            .or_else(|| name.strip_prefix("sdpa_text"))
             .or_else(|| name.strip_prefix("sdpa"));
         let path = source_dir.join(if name.starts_with("mixed") {
             "mixed.comp".to_owned()
@@ -96,6 +98,10 @@ fn main() {
                     },
                 )
                 .replace("HEAD_DIM", dim.unwrap_or(""))
+                .replace(
+                    "TEXT_GQA_VARIANT",
+                    if name == "sdpa_text128" { "1" } else { "0" },
+                )
                 .replace("VAE_96", if name == "packed_vae96" { "1" } else { "0" })
                 .replace("PATCH_INPUT", if name == "patch68" { "1" } else { "0" })
                 .replace(r#"#include "math.glsl""#, &math)

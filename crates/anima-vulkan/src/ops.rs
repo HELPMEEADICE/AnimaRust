@@ -68,6 +68,98 @@ fn full_tiles_match_cpu_for_float_and_packed_inputs() -> Result<()> {
     Ok(())
 }
 
+// Every score is the same negative number. Each value channel has a
+// single nonzero key, so its causal result is either exactly zero or
+// the KV head's power of two divided by the visible prefix length.
+#[test]
+#[ignore = "requires real Vulkan device"]
+fn text_sdpa_causal_gqa() -> Result<()> {
+    let gpu = Vulkan::with_precision(0, false)?;
+    eprintln!("compensated text SDPA enabled: {}", gpu.device.text_sdpa);
+    let (heads, kv, dim) = (16usize, 8usize, 128usize);
+    for q in [63usize, 64, 129, 512, 687] {
+        let len = q * heads * dim;
+        let mut queries = vec![0.; len];
+        queries.iter_mut().step_by(dim).for_each(|x| *x = 16.);
+        let mut keys = vec![0.; q * kv * dim];
+        keys.iter_mut().step_by(dim).for_each(|x| *x = -128.);
+        let mut values = vec![0.; keys.len()];
+        let location = |d: usize| {
+            let boundaries = [
+                0,
+                1,
+                15,
+                16,
+                31,
+                32,
+                63,
+                64,
+                127,
+                128,
+                511,
+                512,
+                q - 2,
+                q - 1,
+            ];
+            boundaries.get(d).copied().unwrap_or(d * 37) % q
+        };
+        for d in 0..dim {
+            for group in 0..kv {
+                values[(location(d) * kv + group) * dim + d] = (1u32 << group) as f32;
+            }
+        }
+        let (a, b, c) = (
+            gpu.upload(&queries)?,
+            gpu.upload(&keys)?,
+            gpu.upload(&values)?,
+        );
+        let args = [&a, &b, &c];
+        let op = Op::TextAttention {
+            q,
+            k: q,
+            heads,
+            kv,
+            dim,
+            causal: true,
+        };
+        let y = gpu.run(op, &args, len)?;
+        let got = gpu.read(&y, len)?;
+        if q < 64 || !gpu.device.text_sdpa {
+            let baseline = gpu.run(
+                Op::Attention {
+                    q,
+                    k: q,
+                    heads,
+                    kv,
+                    dim,
+                    causal: true,
+                },
+                &args,
+                len,
+            )?;
+            for (i, want) in gpu.read(&baseline, len)?.into_iter().enumerate() {
+                assert_eq!(got[i].to_bits(), want.to_bits(), "fallback q={q}, i={i}");
+            }
+            continue;
+        }
+        for (i, &actual) in got.iter().enumerate() {
+            let row = i / (heads * dim);
+            let group = (i / dim % heads) / (heads / kv);
+            let expected = if location(i % dim) <= row {
+                (1u32 << group) as f32 / (row + 1) as f32
+            } else {
+                0.
+            };
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "q={q}, i={i}, got {actual} vs {expected}"
+            );
+        }
+    }
+    Ok(())
+}
+
 // K intervals measured by tools/check_text_splits.py. The precision
 // path reproduces the reference reduction order for text projections.
 // Each chunk must cover complete 32-wide cooperative matrix tiles.
@@ -131,7 +223,9 @@ impl Backend for Vulkan {
             packed_gemm: true,
             compensated,
             native_bf16: false,
-            dense_text: if self.device.shuffle {
+            dense_text: if self.device.text_sdpa {
+                "FP32 GEMV / segmented FP32 GEMM, compensated causal GQA at >=131072 query elements (D=128)"
+            } else if self.device.shuffle {
                 "FP32 GEMV / segmented FP32 GEMM"
             } else {
                 "FP32 GEMM"
@@ -771,7 +865,15 @@ impl Backend for Vulkan {
                     launch!("norm", params, grid(rows));
                 }
             }
-            Attention {
+            TextAttention {
+                q,
+                k,
+                heads,
+                kv,
+                dim,
+                causal,
+            }
+            | Attention {
                 q,
                 k,
                 heads,
@@ -796,6 +898,16 @@ impl Backend for Vulkan {
                 ];
                 let subgroups = grid(rows.div_ceil(4));
                 match (self.device.subgroup32, dim) {
+                    (true, 128)
+                        if self.device.text_sdpa
+                            && matches!(op, TextAttention { .. })
+                            && causal
+                            && q == k
+                            && heads > kv
+                            && len >= 131_072 =>
+                    {
+                        launch!("sdpa_text128", params, grid(q.div_ceil(16) * heads))
+                    }
                     (true, 128) if self.compensated_attention(128) && !causal && heads == kv => {
                         launch!("sdpa128", params, grid(q.div_ceil(16) * heads))
                     }
@@ -872,6 +984,7 @@ impl Backend for Vulkan {
                     | HalfRmsRope { .. }
                     | Ada { .. }
                     | HalfAda { .. }
+                    | TextAttention { .. }
                     | Attention { .. } => {
                         unreachable!()
                     }
