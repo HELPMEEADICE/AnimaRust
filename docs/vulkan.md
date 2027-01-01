@@ -120,3 +120,8 @@ Remove-Item Env:ANIMA_VULKAN_PORTABLE
 ## Intel 集成显卡
 
 Intel UHD Graphics 770（驱动 101.6129）使用通用 Vulkan 独立构建，直接加载 `anima-base-v1.0-Q4_K_S.gguf`（混合 Q4_K 和 Q5_K）、Qwen3 0.6B 和 Qwen Image VAE。256×256、Euler、Uniform、2 步、CFG 4、shift 1、种子 1234 的运行完成了 PNG 输出，跟踪到的分配峰值为 3299.57 MiB。45 份转储均为有限值，PNG 与 RGB 转储逐值相等。与相同提示词和外置 Qwen3 编码器的参考比较，正负提示词的两组 token ID 均完全一致，正负文本嵌入的余弦相似度分别为 0.99999960 和 0.99999995。此项仅验证 Intel 设备运行和文本编码。GGUF 整图的同权重参考差分、AMD 设备以及协作矩阵构建下其余模型的整图数值比较仍需独立验证。
+## Auto 文本和大矩阵
+
+`crates/anima-vulkan/tests/probe_text_fp32.py` 在独立的 Forge Python 下用 `-I -B` 执行。M 从 1 到 1024，共八类权重形状。每个形状比较两组独立输入、每组 128 个值，实测 8192 个矩阵形状均可识别。第一轮 88 个形状无法从数据区分偏置是在首段还是末段加入，第二组输入消除了歧义。两次实测保留在 `artifacts/mp/fp32-shapes-qt6rz03c` 和 `artifacts/mp/text-fp32-ranges.csv`。全表单测核对形状、偏置标志、分段长度、并行累加顺序。额外的实卡测试覆盖 21 个极短形状和 7 个非整齐或分段样例。Precise 不调用这些混合文本算子。
+
+满足条件的 NVIDIA 设备启用[128×128 大矩阵分块](performance-optimization.md)，可设置 `ANIMA_VULKAN_GEMM128=0` 独立复测原路径。

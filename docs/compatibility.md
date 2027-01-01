@@ -52,4 +52,12 @@ Turbo 使用内置文本编码器及 VAE，512×512，8 步，CFG 1，seed 1234�
 | 设备及平台 | Windows x86_64 RTX 4080 SUPER，Intel UHD 770 部分测试 | RTX 2080 Ti 22GB、AMD、Linux 实机及其他显存容量未验证。Linux x86_64 和 ARM64 均通过 cargo check |
 
 运行 `./tools/matrix.ps1` 可在已有六份参考 manifest 的本机重跑两后端并为失败组合返回非零状态。转储会占用数 GiB 存储，使用独立的输出目录。
+## 标准、40 块模型和多适配器的混合精度复验
 
+实测硬件和参考配置见[混合矩阵](mixed-matrix.md)。相同模型文件、种子 1234、12 步 DPM++ 2M / Normal、512² 合批 CFG。A16 的 2.9B 与社区模型均为 40 块，各端均通过全部 67 项，其中 65 项逐字节一致。A18 双 LoRA 离线合并均通过 55 项，其中 53 项逐字节一致。没有将这些结果外推到在线低秩、量化或其他硬件。
+
+| 检查点与适配器 | Forge 参考 | CUDA PSNR dB | Vulkan PSNR dB |
+|---|---|---:|---:|
+| Anima-2.9B-preview-v1 | `fp16-29b` | 63.11 | 63.16 |
+| Silvermoon Mix Anima Evolved v23 2.9B BF16 | `fp16-community` | 63.74 | 63.72 |
+| 标准 + jinchi 0.6 + BlueArchiveStyleB1 0.35 | `fp16-multi` | 63.50 | 63.55 |

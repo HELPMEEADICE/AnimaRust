@@ -99,3 +99,10 @@ A14 用已实测的 Vulkan 文本 FP32 分段更新替代逐列单累加器。�
 | DPM++ 2M 单 LoRA | 61.60 | 61.64 |
 
 A15 在此基础上改进解码器。双端合批 DPM++ 2M [完整 110 节点](benchmark/mp-matrix-v15.csv) 都通过，另有[同一 latent 的独立复验](vae-benchmark.md)。这两轮都未更改 `tools/fp16-flow.json`。
+## A16 至 A18
+
+模型与双 LoRA 的独立参考保存在 `artifacts/mp-forge/{fp16-29b,fp16-community,fp16-multi}`，先通过 `check_forge_precision.py` 的 67、67 和 55 项核对。均为合批、原生随机数、12 步。具体 RGB 分数见[兼容矩阵](compatibility.md)。
+
+- [A16 完整结果](benchmark/mp-matrix-v16.csv) 中 2.9B、社区模型两端通过。双 LoRA 均从第 11 步超限。CUDA 首块 Q 投影有 1586/2097152 个元素不同。第二个适配器是 rank 48 的 BF16 文件，首块 Q 投影中 down 的 17 个、up 的 494 个低幅值在转换到 FP16 时发生舍入。模型中的 BF16 文件与 LoRA 源矩阵有各自的计算路径。
+- [A17 矩阵分块实验](benchmark/mp-matrix-v17.csv) 的 Vulkan 合批样例各 55 项均通过，与 A15 的全部 65 份张量文件同字节，含附加诊断。
+- [A18 复测](benchmark/mp-matrix-v18.csv) 离线合并按源类型直接读取 FP32 因子，保留缩放前的低幅值。首层 Q 投影不再有差异，双端 110 项均通过，106 项逐字节一致。历史分支仍以半精度读取原来的因子。
