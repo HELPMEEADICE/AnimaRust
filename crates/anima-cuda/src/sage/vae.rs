@@ -1,17 +1,14 @@
-//! Fixed 512² one-frame Wan decoder for the BF16 Forge probe. No model
-//! intermediates or reference tensors are supplied to the decoder.
+//! Fixed 512² one-frame Wan decoder. Packed BF16 parameters belong to one
+//! model and stream. Activations and decoded pixels are local to each call.
 use super::{
     config,
-    lt::{Dtype, Session},
+    lt::{Dtype, LIMIT, Session},
 };
 use anima_loader::Weights;
 use anyhow::{Context, Result, ensure};
-use cudarc::{
-    driver::*,
-    nvrtc::{CompileOptions, compile_ptx_with_opts},
-};
+use cudarc::driver::*;
 use half::bf16;
-use std::sync::Arc;
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 const MEAN: [f32; 16] = [
     -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134, -0.0715, 0.5517,
@@ -24,31 +21,83 @@ const STD: [f32; 16] = [
 const TILE: usize = 8192;
 type Buf = CudaSlice<u16>;
 
-struct Decoder<'a> {
-    stream: &'a Arc<CudaStream>,
-    model: &'a Weights,
+pub(super) struct Decoder {
+    stream: Arc<CudaStream>,
+    model: Weights,
     lt: Session,
     ops: Arc<CudaModule>,
+    cache: HashMap<String, Rc<Buf>>,
 }
 
-impl Decoder<'_> {
-    fn raw(&self, name: &str, len: usize) -> Result<&[[u8; 2]]> {
+impl Decoder {
+    /// The engine loads its embedded Wan module on this stream's CUDA context.
+    pub(super) fn new(
+        stream: &Arc<CudaStream>,
+        model: Weights,
+        ops: Arc<CudaModule>,
+    ) -> Result<Self> {
+        ensure!(
+            stream.context().compute_capability()? == (8, 9),
+            "expected SM89"
+        );
+        stream.context().bind_to_thread()?;
+        Ok(Self {
+            stream: stream.clone(),
+            model,
+            lt: Session::new(stream)?,
+            ops,
+            cache: HashMap::new(),
+        })
+    }
+
+    /// Device parameter payloads plus this decoder's private cuBLASLt workspace.
+    pub(super) fn resident_bytes(&self) -> u64 {
+        LIMIT as u64
+            + self
+                .cache
+                .values()
+                .map(|w| w.num_bytes() as u64)
+                .sum::<u64>()
+    }
+
+    // Each exact parameter name has one layout in this immutable model. Return
+    // a shared owner so projecting with it never clones the device allocation.
+    fn parameter(
+        &mut self,
+        name: &str,
+        words: usize,
+        planes: usize,
+        pack: impl FnOnce(&[[u8; 2]]) -> Vec<u16>,
+    ) -> Result<Rc<Buf>> {
+        if let Some(buf) = self.cache.get(name) {
+            ensure!(buf.len() == words, "inconsistent cached shape for {name}");
+            return Ok(Rc::clone(buf));
+        }
         let bytes = self
             .model
             .bf16_bytes(name)?
             .with_context(|| format!("expected BF16 {name}"))?;
-        ensure!(bytes.len() == 2 * len, "wrong size for {name}");
-        Ok(bytes.as_chunks::<2>().0)
+        ensure!(
+            words.checked_mul(planes).and_then(|n| n.checked_mul(2)) == Some(bytes.len()),
+            "wrong size for {name}"
+        );
+        let packed = pack(bytes.as_chunks::<2>().0);
+        ensure!(packed.len() == words, "invalid packed length for {name}");
+        let buf = Rc::new(self.stream.clone_htod(&packed)?);
+        self.cache.insert(name.to_owned(), Rc::clone(&buf));
+        Ok(buf)
     }
 
-    fn vector(&self, name: &str, len: usize) -> Result<Buf> {
-        let data: Vec<_> = self
-            .raw(name, len)?
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect();
-        Ok(self.stream.clone_htod(&data)?)
+    fn vector(&mut self, name: &str, len: usize) -> Result<Rc<Buf>> {
+        ensure!(
+            self.model.shape(name).is_some_and(
+                |shape| shape.first() == Some(&len) && shape[1..].iter().all(|&n| n == 1)
+            ),
+            "invalid channel vector {name}"
+        );
+        self.parameter(name, len, 1, |raw| {
+            raw.iter().copied().map(u16::from_le_bytes).collect()
+        })
     }
 
     fn conv(&mut self, x: &Buf, prefix: &str, side: usize, up: bool) -> Result<Buf> {
@@ -68,6 +117,7 @@ impl Decoder<'_> {
                 && matches!(time, 1 | 3)
                 && matches!(c, 16 | 96 | 192 | 384)
                 && matches!(n, 3 | 16 | 96 | 192 | 384 | 1152)
+                && Arc::ptr_eq(x.stream(), &self.stream)
                 && x.len() == side * side * c
                 && (!up || (side < 512 && r == 3)),
             "invalid convolution {name}"
@@ -75,17 +125,18 @@ impl Decoder<'_> {
         // A single frame observes just the last causal plane. Convert
         // [out,in,t,r,s] -> [out,r,s,in] by moving the raw BF16 words.
         let k = r * r * c;
-        let raw = self.raw(&name, n * k * time)?;
-        let mut packed = vec![0u16; n * k];
-        for o in 0..n {
-            for i in 0..c {
-                let from = ((o * c + i) * time + time - 1) * r * r;
-                for j in 0..r * r {
-                    packed[o * k + j * c + i] = u16::from_le_bytes(raw[from + j]);
+        let w = self.parameter(&name, n * k, time, |raw| {
+            let mut packed = vec![0u16; n * k];
+            for o in 0..n {
+                for i in 0..c {
+                    let from = ((o * c + i) * time + time - 1) * r * r;
+                    for j in 0..r * r {
+                        packed[o * k + j * c + i] = u16::from_le_bytes(raw[from + j]);
+                    }
                 }
             }
-        }
-        let w = self.stream.clone_htod(&packed)?;
+            packed
+        })?;
         let bias = self.vector(&format!("{prefix}.bias"), n)?;
         let column = self.ops.load_function("col_b")?;
         let finish = self.ops.load_function("bias_b")?;
@@ -135,7 +186,7 @@ impl Decoder<'_> {
                 self.stream
                     .launch_builder(&finish)
                     .arg(&product)
-                    .arg(&bias)
+                    .arg(bias.as_ref())
                     .arg(&mut y)
                     .arg(&(n as i32))
                     .arg(&((first * n) as i32))
@@ -145,11 +196,14 @@ impl Decoder<'_> {
         Ok(y)
     }
 
-    fn norm(&self, x: &Buf, prefix: &str, side: usize, silu: bool) -> Result<Buf> {
+    fn norm(&mut self, x: &Buf, prefix: &str, side: usize, silu: bool) -> Result<Buf> {
+        ensure!(matches!(side, 64 | 128 | 256 | 512), "invalid VAE side");
         let rows = side * side;
         let c = x.len() / rows;
         ensure!(
-            matches!(c, 96 | 192 | 384) && x.len() == rows * c,
+            matches!(c, 96 | 192 | 384)
+                && x.len() == rows * c
+                && Arc::ptr_eq(x.stream(), &self.stream),
             "invalid {prefix}"
         );
         let gamma = self.vector(&format!("{prefix}.gamma"), c)?;
@@ -162,7 +216,7 @@ impl Decoder<'_> {
             self.stream
                 .launch_builder(&norm)
                 .arg(x)
-                .arg(&gamma)
+                .arg(gamma.as_ref())
                 .arg(&mut y)
                 .arg(&(c as i32))
                 .arg(&i32::from(silu))
@@ -173,7 +227,11 @@ impl Decoder<'_> {
 
     fn add(&self, x: &Buf, mut y: Buf) -> Result<Buf> {
         ensure!(
-            x.len() == y.len() && x.len().is_multiple_of(256),
+            x.len() == y.len()
+                && (1..=i32::MAX as usize).contains(&x.len())
+                && x.len().is_multiple_of(256)
+                && Arc::ptr_eq(x.stream(), &self.stream)
+                && Arc::ptr_eq(y.stream(), &self.stream),
             "invalid VAE residual"
         );
         let add = self.ops.load_function("residual_b")?;
@@ -223,66 +281,46 @@ impl Decoder<'_> {
         let y = self.conv(&y, "decoder.middle.1.proj", 64, false)?;
         self.add(&x, y)
     }
-}
 
-pub fn decode(stream: &Arc<CudaStream>, vae: &Weights, z: &[f32]) -> Result<Vec<f32>> {
-    ensure!(
-        z.len() == 65_536 && z.iter().all(|v| v.is_finite()),
-        "invalid VAE latent"
-    );
-    ensure!(
-        stream.context().compute_capability()? == (8, 9),
-        "expected SM89"
-    );
-    // SAFETY: resolve only the trusted, installed NVRTC library. Kernel
-    // source is embedded in the probe and independent of the model file.
-    ensure!(
-        unsafe { cudarc::nvrtc::sys::is_culib_present() },
-        "NVRTC required"
-    );
-    let ops = stream.context().load_module(compile_ptx_with_opts(
-        include_str!("vae.cu"),
-        CompileOptions {
-            arch: Some("compute_89"),
-            ..Default::default()
-        },
-    )?)?;
-    let mut d = Decoder {
-        stream,
-        model: vae,
-        lt: Session::new(stream)?,
-        ops,
-    };
-    let mut input = vec![0u16; 65_536];
-    for (i, pixel) in input.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-        for c in 0..16 {
-            pixel[c] = bf16::from_f32(z[c * 4096 + i] * STD[c] + MEAN[c]).to_bits();
+    /// Decode channel-major latent values to interleaved RGB in Wan's native range.
+    pub(super) fn decode(&mut self, z: &[f32]) -> Result<Vec<f32>> {
+        ensure!(
+            z.len() == 65_536 && z.iter().all(|v| v.is_finite()),
+            "invalid VAE latent"
+        );
+        self.stream.context().bind_to_thread()?;
+        let mut input = vec![0u16; 65_536];
+        for (i, pixel) in input.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            for c in 0..16 {
+                pixel[c] = bf16::from_f32(z[c * 4096 + i] * STD[c] + MEAN[c]).to_bits();
+            }
         }
-    }
-    let mut x = stream.clone_htod(&input)?;
-    x = d.conv(&x, "conv2", 64, false)?;
-    x = d.conv(&x, "decoder.conv1", 64, false)?;
-    x = d.resnet(x, "decoder.middle.0", 64)?;
-    x = d.attention(x)?;
-    x = d.resnet(x, "decoder.middle.2", 64)?;
-    let mut side = 64;
-    for i in 0..15 {
-        let prefix = format!("decoder.upsamples.{i}");
-        if i % 4 == 3 {
-            x = d.conv(&x, &format!("{prefix}.resample.1"), side, true)?;
-            side *= 2;
-        } else {
-            x = d.resnet(x, &prefix, side)?;
+        let mut x = self.stream.clone_htod(&input)?;
+        x = self.conv(&x, "conv2", 64, false)?;
+        x = self.conv(&x, "decoder.conv1", 64, false)?;
+        x = self.resnet(x, "decoder.middle.0", 64)?;
+        x = self.attention(x)?;
+        x = self.resnet(x, "decoder.middle.2", 64)?;
+        let mut side = 64;
+        for i in 0..15 {
+            let prefix = format!("decoder.upsamples.{i}");
+            if i % 4 == 3 {
+                x = self.conv(&x, &format!("{prefix}.resample.1"), side, true)?;
+                side *= 2;
+            } else {
+                x = self.resnet(x, &prefix, side)?;
+            }
         }
+        x = self.norm(&x, "decoder.head.0", side, true)?;
+        x = self.conv(&x, "decoder.head.2", side, false)?;
+        ensure!(x.len() == 512 * 512 * 3, "invalid VAE output");
+        let image: Vec<_> = self
+            .stream
+            .clone_dtoh(&x)?
+            .into_iter()
+            .map(|b| bf16::from_bits(b).to_f32())
+            .collect();
+        ensure!(image.iter().all(|x| x.is_finite()), "non-finite VAE output");
+        Ok(image)
     }
-    x = d.norm(&x, "decoder.head.0", side, true)?;
-    x = d.conv(&x, "decoder.head.2", side, false)?;
-    ensure!(x.len() == 512 * 512 * 3, "invalid VAE output");
-    let image: Vec<_> = stream
-        .clone_dtoh(&x)?
-        .into_iter()
-        .map(|b| bf16::from_bits(b).to_f32())
-        .collect();
-    ensure!(image.iter().all(|x| x.is_finite()), "non-finite VAE output");
-    Ok(image)
 }

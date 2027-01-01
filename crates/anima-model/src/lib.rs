@@ -12,7 +12,7 @@ mod vae;
 
 use anima_loader::{Weights, load_lora};
 use anima_sampler::{CpuRng, NvRng};
-use anima_tensor::Backend;
+use anima_tensor::{Backend, SagePipeline};
 use anyhow::{Context, Result, ensure};
 use network::{Mat, Network};
 use prompt::Tokenizers;
@@ -110,6 +110,8 @@ pub struct AdapterReport {
     pub errors: Vec<String>,
 }
 pub struct Engine<B: Backend> {
+    // Drop backend-specific resources before releasing their owning backend.
+    sage: Option<Box<dyn SagePipeline>>,
     net: Network<B>,
     tokenizers: Tokenizers,
     memory: Memory,
@@ -160,7 +162,27 @@ impl<B: Backend> Engine<B> {
         };
         net.cpu_offload = memory == Memory::CpuOffload;
         net.stream = matches!(memory, Memory::Low | Memory::CpuOffload);
+        let sage = if net.plan.sage {
+            ensure!(
+                memory == Memory::High,
+                "SageAttention requires high memory mode"
+            );
+            ensure!(
+                net.dit.blocks("blocks.") == 28
+                    && net.dit.bf16_bytes("x_embedder.proj.1.weight")?.is_some()
+                    && net.decoder().bf16_bytes("conv2.weight")?.is_some(),
+                "SageAttention requires the standard 28-block BF16 model and BF16 VAE"
+            );
+            ensure!(
+                !net.te().is_quantized() && !net.decoder().is_quantized(),
+                "SageAttention does not support quantized components"
+            );
+            Some(net.gpu.sage_pipeline(model, vae.unwrap_or(model))?)
+        } else {
+            None
+        };
         Ok(Self {
+            sage,
             net,
             tokenizers: Tokenizers::new()?,
             memory,
@@ -173,8 +195,12 @@ impl<B: Backend> Engine<B> {
     pub fn memory_mode(&self) -> Memory {
         self.memory
     }
+    /// Tracked live and high-water bytes. The experimental Sage numbers
+    /// add current resident storage to both, excluding temporary workspaces.
     pub fn memory(&self) -> (u64, u64) {
-        self.net.gpu.memory()
+        let (live, peak) = self.net.gpu.memory();
+        let resident = self.sage.as_deref().map_or(0, SagePipeline::resident_bytes);
+        (live.saturating_add(resident), peak.saturating_add(resident))
     }
     pub fn trim(&self) -> Result<()> {
         self.net.gpu.trim()
@@ -192,6 +218,10 @@ impl<B: Backend> Engine<B> {
         adapters: &[(PathBuf, f32)],
         merge: bool,
     ) -> Result<Vec<AdapterReport>> {
+        ensure!(
+            self.sage.is_none() || adapters.is_empty(),
+            "SageAttention does not support LoRA"
+        );
         let mut reports = vec![];
         let mut loaded = vec![];
         for (path, strength) in adapters {
@@ -234,6 +264,10 @@ impl<B: Backend> Engine<B> {
             "prompt exceeds 32768 tokens"
         );
         let cond = self.net.encode(tokens, prefix)?;
+        ensure!(
+            self.sage.is_none() || (cond.rows, cond.cols) == (512, 1024),
+            "SageAttention requires 512 conditioning rows with 1024 channels per prompt"
+        );
         if self.conditions.len() >= 2 {
             self.conditions.remove(0);
         }
@@ -276,6 +310,19 @@ impl<B: Backend> Engine<B> {
             })
             .collect()
     }
+    fn decode_image(&mut self, z: &[f32], width: usize, height: usize) -> Result<Vec<f32>> {
+        if let Some(sage) = &mut self.sage {
+            ensure!(
+                (width, height) == (512, 512),
+                "SageAttention requires 512x512 images"
+            );
+            let y = sage.decode(z)?;
+            ensure!(y.len() == 512 * 512 * 3, "invalid Sage VAE output shape");
+            Ok(y)
+        } else {
+            self.net.decode(z, height / 8, width / 8)
+        }
+    }
     /// Decode a single NCHW flow latent into the unclamped HWC RGB tensor.
     /// Dimensions refer to output pixels. This uses the same decoder and
     /// precision policy as generation, without running the denoiser.
@@ -289,7 +336,7 @@ impl<B: Backend> Engine<B> {
             "invalid VAE input"
         );
         self.net.gpu.profile_label("image.begin");
-        let result = self.net.decode(z, height / 8, width / 8);
+        let result = self.decode_image(z, width, height);
         self.net.gpu.profile_label("image.end");
         if self.memory == Memory::Normal {
             self.net.clear_cache();
@@ -323,6 +370,16 @@ impl<B: Backend> Engine<B> {
                 && req.shift > 0.,
             "invalid steps, CFG or shift"
         );
+        if self.sage.is_some() {
+            ensure!(
+                (w, h) == (512, 512),
+                "SageAttention requires 512x512 images"
+            );
+            ensure!(
+                req.cfg != 1.,
+                "SageAttention requires two CFG branches (CFG != 1)"
+            );
+        }
         ensure!(progress(0, req.steps), "cancelled");
         self.net.gpu.profile_label("image.begin");
         self.net.trace.0 = req.trace.clone();
@@ -334,6 +391,13 @@ impl<B: Backend> Engine<B> {
         } else {
             None
         };
+        if let Some(sage) = &mut self.sage {
+            let n = negative
+                .as_ref()
+                .context("missing Sage negative condition")?;
+            sage.prepare(&self.net.read(&positive)?, &self.net.read(n)?)?;
+            self.net.cfg_batch = 2;
+        }
         self.net.gpu.sync()?;
         let text = start.elapsed();
         if self.memory == Memory::Normal {
@@ -342,6 +406,7 @@ impl<B: Backend> Engine<B> {
         // Batch only complete, equally padded context rows. Never append more
         // zero keys to make two different lengths fit one attention dispatch.
         let pair = if let Some(n) = &negative
+            && self.sage.is_none()
             && self.net.plan.allow_cfg_batch
             && self.memory == Memory::High
             && h * w <= 1024 * 1024
@@ -383,19 +448,24 @@ impl<B: Backend> Engine<B> {
         let mut first = true;
         // Keys and values are constant across all evaluations of the same
         // conditioning. Never share them between CFG branches or requests.
-        let mut branches = std::iter::once(pair.as_ref().unwrap_or(&positive))
-            .chain(negative.as_ref().filter(|_| pair.is_none()))
-            .map(|context| dit::Branch::<B> {
-                context,
-                kv: (self.memory == Memory::High && context.rows <= 1024 * net.cfg_batch)
-                    .then(network::Kv::<B>::new),
-            })
-            .collect::<Vec<_>>();
-        let phases = dit::spatial_phases(h / 16, w / 16).repeat(net.cfg_batch);
-        let rope = network::Matrix {
-            data: net.gpu.spatial_angles(&phases)?,
-            rows: phases.len() / 64,
-            cols: 128,
+        let mut standard = if self.sage.is_none() {
+            let branches = std::iter::once(pair.as_ref().unwrap_or(&positive))
+                .chain(negative.as_ref().filter(|_| pair.is_none()))
+                .map(|context| dit::Branch::<B> {
+                    context,
+                    kv: (self.memory == Memory::High && context.rows <= 1024 * net.cfg_batch)
+                        .then(network::Kv::<B>::new),
+                })
+                .collect::<Vec<_>>();
+            let phases = dit::spatial_phases(h / 16, w / 16).repeat(net.cfg_batch);
+            let rope = network::Matrix {
+                data: net.gpu.spatial_angles(&phases)?,
+                rows: phases.len() / 64,
+                cols: 128,
+            };
+            Some((branches, rope))
+        } else {
+            None
         };
         let clean = net.plan.mixed_dit;
         let x = anima_sampler::sample_predictions(
@@ -406,11 +476,24 @@ impl<B: Backend> Engine<B> {
             x,
             &mut rng,
             &mut |_, x, t| {
-                let mut estimates = net
-                    .predict(x, t, &mut branches, (h / 16, w / 16), &rope, first)?
-                    .into_iter();
-                let p = estimates.next().context("missing positive prediction")?;
-                let Some(n) = estimates.next() else {
+                let (p, n) = if let Some(sage) = &mut self.sage {
+                    let [p, n] = sage.predict(x, t, net.trace.0.as_deref())?;
+                    ensure!(
+                        p.len() == len && n.len() == len,
+                        "invalid Sage prediction shape"
+                    );
+                    (p, Some(n))
+                } else {
+                    let (branches, rope) = standard.as_mut().context("missing DiT inputs")?;
+                    let mut estimates = net
+                        .predict(x, t, branches, (h / 16, w / 16), rope, first)?
+                        .into_iter();
+                    (
+                        estimates.next().context("missing positive prediction")?,
+                        estimates.next(),
+                    )
+                };
+                let Some(n) = n else {
                     net.gpu.profile_label("sampler");
                     first = false;
                     return Ok(if clean {
@@ -453,13 +536,14 @@ impl<B: Backend> Engine<B> {
             |grid| net.gpu.dpm_coefficients(grid),
             clean,
         )?;
-        drop((branches, rope));
+        drop(standard);
         let denoise = start.elapsed();
         if self.memory == Memory::Normal {
             net.clear_cache();
         }
         let start = Instant::now();
-        let y = net.decode(&x, h / 8, w / 8).context("decoding image")?;
+        let y = self.decode_image(&x, w, h).context("decoding image")?;
+        let net = &self.net;
         ensure!(y.iter().all(|v| v.is_finite()), "non-finite decoder output");
         net.trace.save("vae", &y)?;
         let rgb = self.quantize_rgb(&y);
@@ -471,7 +555,7 @@ impl<B: Backend> Engine<B> {
         if self.memory == Memory::Normal {
             net.clear_cache();
         }
-        let (live, peak) = net.gpu.memory();
+        let (live, peak) = self.memory();
         net.gpu.profile_label("image.end");
         Ok(Image {
             rgb,

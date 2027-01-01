@@ -1,5 +1,4 @@
-//! Fixed-input DiT validation. The residual, time conditioning and text
-//! context are the only inputs to the block stack. Compare on readback only.
+//! SM89 BF16 transformer. Validation compares device outputs only on explicit fixed-input runs.
 use super::{
     Mode, Shape, bf, bytes, chain, check, config, execute,
     lt::{Dtype, Session},
@@ -8,40 +7,29 @@ use super::{
 };
 use anima_loader::Weights;
 use anyhow::{Context, Result, ensure};
-use cudarc::{
-    driver::*,
-    nvrtc::{CompileOptions, compile_ptx_with_opts},
-};
+use cudarc::driver::*;
 use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, sync::Arc};
 
 type Buf = CudaSlice<u16>;
 const IMAGE: usize = 2048 * 2048;
-const SOURCE: &str = concat!(
-    include_str!("../../../../kernels/cuda/inference.cu"),
-    "\n",
-    include_str!("../../../../kernels/cuda/normalization.cu"),
-    "\n",
-    include_str!("block.cu")
-);
-
-struct Block<'a> {
-    stream: &'a Arc<CudaStream>,
-    sage: &'a Arc<CudaModule>,
+struct Block {
+    stream: Arc<CudaStream>,
+    sage: Arc<CudaModule>,
     ops: Arc<CudaModule>,
     table: CudaSlice<f32>,
-    weights: &'a Weights,
+    weights: Weights,
     cache: RefCell<HashMap<String, Rc<Buf>>>,
     validate: bool,
     first: bool,
     step_dir: Option<std::path::PathBuf>,
     inspect: Option<usize>,
     lt: Session,
-    root: &'a Path,
+    root: std::path::PathBuf,
     index: usize,
     errors: usize,
 }
 
-impl Block<'_> {
+impl Block {
     fn embeds(&mut self, latent: &[u16], t: f32) -> Result<(Buf, Buf, Buf)> {
         ensure!(
             latent.len() == 2 * 65536 && t.is_finite(),
@@ -164,7 +152,7 @@ impl Block<'_> {
         } else {
             format!("blocks.{}.{name}.weight", self.index)
         };
-        let w = self.weights;
+        let w = &self.weights;
         ensure!(w.shape(&key) == Some(shape), "invalid {key} shape");
         if let Some(v) = self.cache.borrow().get(&key) {
             return Ok(v.clone());
@@ -392,7 +380,7 @@ impl Block<'_> {
             }
         }
         chain::inputs(
-            self.sage,
+            &self.sage,
             &packed,
             self.weights("self_attn.q_norm", &[128])?.as_ref(),
             self.weights("self_attn.k_norm", &[128])?.as_ref(),
@@ -429,12 +417,12 @@ impl Block<'_> {
             }
         }
         let shape = Shape::checked(2, 1024, if spatial { 1024 } else { 512 })?;
-        let (hnd, errors) = execute(self.sage, reference, shape, Mode::Check, qkv.each_ref())?;
+        let (hnd, errors) = execute(&self.sage, reference, shape, Mode::Check, qkv.each_ref())?;
         self.errors += errors;
-        let nhd = chain::transpose(self.sage, &hnd, false)?;
+        let nhd = chain::transpose(&self.sage, &hnd, false)?;
         self.compare(&format!("{part}.output_proj.in"), &nhd)?;
         if spatial && self.first && !self.validate && self.index == 0 {
-            self.save_positive("rope", &chain::transpose(self.sage, &qkv[0], false)?)?;
+            self.save_positive("rope", &chain::transpose(&self.sage, &qkv[0], false)?)?;
         }
         self.linear(&nhd, &format!("{part}.output_proj"), 2048, 2048)
     }
@@ -448,7 +436,7 @@ impl Block<'_> {
     fn save_positive(&self, name: &str, buf: &Buf) -> Result<()> {
         ensure!(buf.len() == IMAGE, "unexpected dump length");
         let a = self.stream.clone_dtoh(buf)?;
-        save(self.root, name, &expand(&a[IMAGE / 2..]))
+        save(&self.root, name, &expand(&a[IMAGE / 2..]))
     }
     fn run(&mut self, mut x: Buf, time: &Buf, global: &Buf, context: &Buf) -> Result<Buf> {
         for part in ["self_attn", "cross_attn", "mlp"] {
@@ -477,7 +465,7 @@ impl Block<'_> {
             return Ok(x);
         }
         let values = self.stream.clone_dtoh(&x)?;
-        let data = bytes(self.root, &key, IMAGE * 2)?;
+        let data = bytes(&self.root, &key, IMAGE * 2)?;
         let bad = values[IMAGE / 2..]
             .iter()
             .zip(data.as_chunks::<4>().0)
@@ -501,7 +489,7 @@ pub fn validate(
     let read = |name, len| -> Result<Buf> { Ok(stream.clone_htod(&bf(&dir, name, len)?)?) };
     let context = read("context", 1024 * 1024)?;
 
-    let mut b = create(stream, sage, root, &fx.weights, true)?;
+    let mut b = create(stream, sage, root, fx.weights, true)?;
     let (mut x, t, global) = if predict {
         let latent = bf(&dir, "latent", 2 * 65536)?;
         let ts = bytes(&dir, "t", 8)?;
@@ -535,28 +523,17 @@ pub fn validate(
     Ok(())
 }
 
-fn create<'a>(
-    stream: &'a Arc<CudaStream>,
-    sage: &'a Arc<CudaModule>,
-    root: &'a Path,
-    weights: &'a Weights,
+fn create(
+    stream: &Arc<CudaStream>,
+    sage: &Arc<CudaModule>,
+    root: &Path,
+    weights: Weights,
     validate: bool,
-) -> Result<Block<'a>> {
-    // SAFETY: only the development host's trusted CUDA toolkit is probed.
-    ensure!(
-        unsafe { cudarc::nvrtc::sys::is_culib_present() },
-        "block diagnostic requires NVRTC"
-    );
-    let ops = stream.context().load_module(compile_ptx_with_opts(
-        SOURCE,
-        CompileOptions {
-            arch: Some("compute_80"),
-            ..Default::default()
-        },
-    )?)?;
+) -> Result<Block> {
+    let ops = stream.context().load_module(super::aux_ptx(false)?)?;
     Ok(Block {
-        stream,
-        sage,
+        stream: stream.clone(),
+        sage: sage.clone(),
         ops,
         table: norm::table(stream)?,
         weights,
@@ -566,7 +543,7 @@ fn create<'a>(
         step_dir: None,
         inspect: None,
         lt: Session::new(stream)?,
-        root,
+        root: root.to_owned(),
         index: 0,
         errors: 0,
     })
@@ -594,111 +571,40 @@ fn pack(x: &[f32]) -> Vec<u16> {
         .map(|&a| half::bf16::from_f32(a).to_bits())
         .collect()
 }
-fn coefficients(
-    stream: &Arc<CudaStream>,
-    f: &CudaFunction,
-    grid: &[f32],
-) -> Result<Option<Vec<[f32; 3]>>> {
-    ensure!(
-        (2..=10001).contains(&grid.len())
-            && grid
-                .windows(2)
-                .all(|w| w[0].is_finite() && w[0] > w[1] && w[1] > 0.),
-        "invalid DPM grid"
-    );
-    let n = grid.len() - 1;
-    let times = stream.clone_htod(grid)?;
-    let mut out = stream.alloc_zeros::<f32>(n * 3)?;
-    // SAFETY: each interval reads two neighboring time points and one
-    // guarded previous value. Output holds 3 floats per active thread.
-    // CUDA-aligned buffers on this stream survive through D2H completion.
-    unsafe {
-        stream
-            .launch_builder(f)
-            .arg(&times)
-            .arg(&mut out)
-            .arg(&(n as i32))
-            .launch(LaunchConfig::for_num_elems(n as u32))?;
-    }
-    Ok(Some(stream.clone_dtoh(&out)?.as_chunks::<3>().0.to_vec()))
+
+// This pipeline is bound to immutable model files and one engine stream.
+// All BF16 caches are destroyed with that engine. The condition is always
+// replaced at prepare time, including when the previous request failed.
+struct Pipeline {
+    block: Block,
+    decoder: super::vae::Decoder,
+    condition: Option<Buf>,
+    step: usize,
+    inspect: Option<(usize, usize)>,
+    diagnostic: bool,
 }
 
-// Only the JSON request is read here. Reference files are not opened.
-// All model mappings, the QKV cache and condition buffers belong to a single run.
-pub fn sample(
+pub(super) fn open(
     stream: &Arc<CudaStream>,
-    sage: &Arc<CudaModule>,
-    request: &Path,
-    out: &Path,
-) -> Result<()> {
-    use anima_model::{Engine, Image, Memory, PrecisionPolicy, Stats};
-    use anima_sampler::{CpuRng, Sampler, Scheduler};
-    use std::{fs, time::Instant};
-    let config: serde_json::Value = serde_json::from_slice(&fs::read(request)?)?;
-    let a = &config["args"];
-    let field = |name: &str| a[name].as_str().with_context(|| format!("missing {name}"));
-    let scalar = |name: &str| {
-        a[name]
-            .as_f64()
-            .map(|x| x as f32)
-            .with_context(|| format!("missing {name}"))
-    };
-    let cfg = scalar("cfg")?;
-    let shift = scalar("shift")?;
-    let seed = a["seed"].as_u64().context("missing seed")?;
-    let steps = a["steps"].as_u64().context("missing steps")? as usize;
+    model: &Path,
+    vae: &Path,
+) -> Result<Box<dyn anima_tensor::SagePipeline>> {
     ensure!(
-        a["width"] == 512
-            && a["height"] == 512
-            && a["rng"] == "cpu"
-            && a["lora"] == serde_json::json!([])
-            && a["profile"] == "default"
-            && a["serial"] == false
-            && (1..=10000).contains(&steps)
-            && cfg.is_finite()
-            && cfg != 1.0
-            && shift.is_finite()
-            && shift > 0.0,
-        "expected 512-square default batched CFG, CPU RNG and no adapters"
+        stream.context().compute_capability()? == (8, 9),
+        "Sage requires SM89"
     );
-    let sampler: Sampler = field("sampler")?.parse().map_err(anyhow::Error::msg)?;
-    let scheduler: Scheduler = field("scheduler")?.parse().map_err(anyhow::Error::msg)?;
-    let model = Path::new(field("model")?);
-    let te = Path::new(field("text_encoder")?);
-    let decoder = Path::new(field("vae")?);
-    let prompt = field("prompt")?;
-    let negative = field("negative")?;
-    fs::create_dir(out)?;
-    let trace = out.join("trace");
-    let gpu = anima_cuda::Cuda::new(0)?;
-    let mut engine = Engine::open_with_precision(
-        gpu,
-        model,
-        Some(te),
-        Some(decoder),
-        Memory::Normal,
-        PrecisionPolicy {
-            source_text_weights: true,
-            ..Default::default()
-        },
-    )?;
     let weights = Weights::open(model)?;
-    let depth = weights.blocks("blocks.");
-    ensure!(matches!(depth, 28 | 40), "unsupported DiT depth");
-    let mut b = create(stream, sage, &trace, &weights, false)?;
-    let f = b.ops.load_function("dpm_coefficients")?;
-    let start = Instant::now();
-    let [positive, negative] = engine.encode_prompts(prompt, negative, Some(&trace))?;
+    let decoder = Weights::open(vae)?;
     ensure!(
-        positive.len() == 512 * 1024 && negative.len() == 512 * 1024,
-        "expected padded 512-key conditioning"
+        weights.blocks("blocks.") == 28 && !weights.is_quantized(),
+        "Sage requires the standard unquantized Anima model"
     );
-    let context = stream.clone_htod(&pack(&[negative, positive].concat()))?;
-    let text = start.elapsed();
-    let mut rng = CpuRng::new(seed);
-    let noise = rng.sample(65536);
-    save(&trace, "noise", &noise)?;
-    let start = Instant::now();
+    let sage = stream
+        .context()
+        .load_module(cudarc::nvrtc::Ptx::from_src(super::generated_ptx()))?;
+    let block = create(stream, &sage, Path::new(""), weights, false)?;
+    let ops = stream.context().load_module(super::aux_ptx(true)?)?;
+    let decoder = super::vae::Decoder::new(stream, decoder, ops)?;
     let diagnostic = std::env::var_os("ANIMA_SAGE_TRACE").is_some_and(|v| v == "1");
     let inspect = std::env::var("ANIMA_SAGE_INSPECT")
         .ok()
@@ -706,160 +612,86 @@ pub fn sample(
             let (s, b) = v.split_once(':').context("expected step:block")?;
             let pair = (s.parse::<usize>()?, b.parse::<usize>()?);
             ensure!(
-                diagnostic && (1..=steps).contains(&pair.0) && pair.1 < depth,
+                diagnostic && pair.0 > 0 && pair.1 < 28,
                 "invalid step:block"
             );
             Ok(pair)
         })
         .transpose()?;
-    let mut first = true;
-    let z = anima_sampler::sample_predictions(
-        sampler,
-        scheduler,
-        steps,
-        shift,
-        noise,
-        &mut |n| rng.sample(n),
-        &mut |idx, x, t| {
-            let step = idx + 1;
-            b.step_dir = None;
-            b.inspect = None;
-            if diagnostic && inspect.is_none_or(|v| v.0 == step) {
+    Ok(Box::new(Pipeline {
+        block,
+        decoder,
+        condition: None,
+        step: 0,
+        inspect,
+        diagnostic,
+    }))
+}
+
+impl anima_tensor::SagePipeline for Pipeline {
+    fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()> {
+        self.condition = None;
+        self.step = 0;
+        ensure!(
+            positive.len() == 512 * 1024
+                && negative.len() == 512 * 1024
+                && positive.iter().chain(negative).all(|v| v.is_finite()),
+            "expected two complete 512-row conditions"
+        );
+        let mut words = pack(negative);
+        words.extend(pack(positive));
+        self.condition = Some(self.block.stream.clone_htod(&words)?);
+        Ok(())
+    }
+    fn predict(&mut self, latent: &[f32], t: f32, trace: Option<&Path>) -> Result<[Vec<f32>; 2]> {
+        ensure!(
+            latent.len() == 65536 && latent.iter().all(|x| x.is_finite()),
+            "invalid 512-square latent"
+        );
+        let b = &mut self.block;
+        let context = self
+            .condition
+            .as_ref()
+            .context("missing Sage conditioning")?;
+        b.first = trace.is_some() && self.step == 0;
+        self.step += 1;
+        let step = self.step;
+        b.step_dir = None;
+        b.inspect = None;
+        b.index = 0;
+        let batch = pack(latent).repeat(2);
+        if let Some(trace) = trace {
+            b.root = trace.to_owned();
+            if self.diagnostic && self.inspect.is_none_or(|v| v.0 == step) {
                 let dir = trace.join("diag/dit").join(format!("step{step}"));
-                fs::create_dir_all(&dir)?;
-                write_words(&dir, "latent", &pack(x).repeat(2))?;
+                std::fs::create_dir_all(&dir)?;
+                write_words(&dir, "latent", &batch)?;
                 save(&dir, "t", &[t, t])?;
                 b.step_dir = Some(dir);
-                b.inspect = inspect.filter(|v| v.0 == step).map(|v| v.1);
+                b.inspect = self.inspect.filter(|v| v.0 == step).map(|v| v.1);
             }
-            b.first = first;
-            b.index = 0;
-            let (mut state, tn, global) = b.embeds(&pack(x).repeat(2), t)?;
-            let time = b.unary(&tn, false)?;
-            for i in 0..depth {
-                b.index = i;
-                state = b.run(state, &time, &global, &context)?;
-            }
-            let output = b.final_layer(&state, &time, &global)?;
-            if let Some(dir) = &b.step_dir {
-                write_words(dir, "pred", &output)?;
-            }
-            let preds = expand(&output);
-            let (n, p) = preds.split_at(65536);
-            if first {
-                save(&trace, "pred", p)?;
-                save(&trace, "neg_pred", n)?;
-                first = false;
-            }
-            Ok(p.iter()
-                .zip(n)
-                .zip(x)
-                .map(|((&p, &n), &x)| {
-                    let (p, n) = (x - t * p, x - t * n);
-                    n + cfg * (p - n)
-                })
-                .collect())
-        },
-        &mut |step, x| {
-            println!("step {step}/{steps}");
-            save(&trace, &format!("step{step}"), x)
-        },
-        |grid| coefficients(stream, &f, grid),
-        true,
-    )?;
-    stream.synchronize()?;
-    let denoise = start.elapsed();
-    let weight_bytes: usize = b.cache.borrow().values().map(|w| w.len() * 2).sum();
-    drop(b);
-    let start = Instant::now();
-    let y = super::vae::decode(stream, &Weights::open(decoder)?, &z)?;
-    let rgb = engine.quantize_rgb(&y);
-    let decode = start.elapsed();
-    save(&trace, "vae", &y)?;
-    save(
-        &trace,
-        "rgb",
-        &rgb.iter().map(|&v| v as f32).collect::<Vec<_>>(),
-    )?;
-    let (live, peak) = engine.memory();
-    let image = Image {
-        width: 512,
-        height: 512,
-        rgb,
-        stats: Stats {
-            cfg_batch: 2,
-            text,
-            denoise,
-            decode,
-            live,
-            peak,
-        },
-    };
-    let info = serde_json::json!({
-        "request":a,"gpu":stream.context().name()?,"engine":"SM89 validation example",
-        "dit":"BF16 cuBLASLt + INT8 QK / E4M3 PV SageAttention2","text":"source -> FP32",
-        "vae":"BF16 convolution and SDPA, FP32 accumulation","weight_bytes":weight_bytes,
-        "cfg_batch":2,"cfg_order":["negative","positive"],"sampler_precision":"FP32",
-        "seconds_including_traces":{"text":text.as_secs_f64(),"denoise":denoise.as_secs_f64(),"decode":decode.as_secs_f64()}
-    });
-    image.save(&out.join("result.png"), &info.to_string())?;
-    fs::write(out.join("run.json"), serde_json::to_vec_pretty(&info)?)?;
-    println!("{info}");
-    Ok(())
-}
-pub fn decode_reference(stream: &Arc<CudaStream>, root: &Path, out: &Path) -> Result<()> {
-    use anima_model::{Image, Stats};
-    use std::{
-        fs,
-        time::{Duration, Instant},
-    };
-    let config: serde_json::Value = serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
-    let a = &config["args"];
-    ensure!(
-        a["profile"] == "default" && a["width"] == 512 && a["height"] == 512,
-        "requires a 512-square default capture"
-    );
-    let steps = a["steps"].as_u64().context("missing steps")?;
-    let model = Weights::open(Path::new(a["vae"].as_str().context("missing VAE")?))?;
-    let raw = bytes(root, &format!("step{steps}"), 65536 * 4)?;
-    let z: Vec<_> = raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(f32::from_le_bytes)
-        .collect();
-    fs::create_dir(out)?;
-    let start = Instant::now();
-    let y = super::vae::decode(stream, &model, &z)?;
-    let decode = start.elapsed();
-    let rgb: Vec<_> = y
-        .iter()
-        .map(|v| ((v.clamp(-1., 1.) + 1.) * 127.5) as u8)
-        .collect();
-    save(out, "vae", &y)?;
-    save(
-        out,
-        "rgb",
-        &rgb.iter().map(|&v| v as f32).collect::<Vec<_>>(),
-    )?;
-    let image = Image {
-        width: 512,
-        height: 512,
-        rgb,
-        stats: Stats {
-            cfg_batch: 0,
-            text: Duration::ZERO,
-            denoise: Duration::ZERO,
-            decode,
-            live: 0,
-            peak: 0,
-        },
-    };
-    image.save(
-        &out.join("result.png"),
-        "SM89 BF16 fixed-latent VAE validation",
-    )?;
-    println!("fixed input step{steps}, BF16 decode including JIT/weights: {decode:?}");
-    Ok(())
+        }
+        let (mut state, tn, global) = b.embeds(&batch, t)?;
+        let time = b.unary(&tn, false)?;
+        for i in 0..28 {
+            b.index = i;
+            state = b.run(state, &time, &global, context)?;
+        }
+        let output = b.final_layer(&state, &time, &global)?;
+        if let Some(dir) = &b.step_dir {
+            write_words(dir, "pred", &output)?;
+        }
+        let (n, p) = output.split_at(65536);
+        Ok([expand(p), expand(n)])
+    }
+    fn decode(&mut self, z: &[f32]) -> Result<Vec<f32>> {
+        self.decoder.decode(z)
+    }
+    fn resident_bytes(&self) -> u64 {
+        let b = &self.block;
+        let weights: usize = b.cache.borrow().values().map(|w| w.len() * 2).sum();
+        let context = self.condition.as_ref().map_or(0, |x| x.len() * 2);
+        (weights + context + super::lt::LIMIT + b.table.len() * 4) as u64
+            + self.decoder.resident_bytes()
+    }
 }

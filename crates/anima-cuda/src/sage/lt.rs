@@ -8,7 +8,7 @@ use cudarc::{
 use serde_json::json;
 use std::{mem::MaybeUninit, sync::Arc};
 
-const LIMIT: usize = 32 << 20;
+pub(super) const LIMIT: usize = 32 << 20;
 const CANDIDATES: usize = 16;
 const FP32: cudaDataType = cudaDataType_t::CUDA_R_32F;
 

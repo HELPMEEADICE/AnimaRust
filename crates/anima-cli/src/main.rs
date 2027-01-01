@@ -60,7 +60,8 @@ struct Options {
     source_text_weights: bool,
     #[arg(long)]
     vae_precision: Option<Precision>,
-    /// DiT SDPA kernel selection (auto, fp16 or reference).
+    /// DiT attention (auto, fp16, reference, or experimental sage).
+    /// Sage selects the SM89 BF16 pipeline, 512x512, high memory and batched CFG.
     #[arg(long, default_value = "auto")]
     attention: Attention,
     /// Execute positive and negative conditions serially even when both fit.

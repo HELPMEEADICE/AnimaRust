@@ -6,6 +6,7 @@ mod ggml;
 mod graph_test;
 mod mlp;
 mod profile;
+pub mod sage;
 #[cfg(not(anima_embedded_ptx))]
 mod source;
 mod text_projection;
@@ -283,7 +284,7 @@ impl Backend for Cuda {
             half_attention: mma,
             packed_gemm: true,
             compensated: mma,
-            native_bf16: false,
+            native_bf16: self.stream.context().compute_capability().ok() == Some((8, 9)),
             gemm: "cuBLAS GemmEx FP16 x FP16 -> FP32, mixed 2048x2048 at M=384/768/1536 uses cuBLASLt without split workspace",
             dense_text: if mma {
                 "cuBLAS SGEMM and cuBLASLt FP32 bias epilogue (1 MiB), compensated causal GQA at >=131072 query elements (D=128)"
@@ -304,6 +305,13 @@ impl Backend for Cuda {
             },
             mixed_attention: "FP16 MMA m16n8k16, tiled KV for aligned self-attention, online FP32 softmax",
         }
+    }
+    fn sage_pipeline(
+        &self,
+        model: &std::path::Path,
+        vae: &std::path::Path,
+    ) -> Result<Box<dyn anima_tensor::SagePipeline>> {
+        sage::open(&self.stream, model, vae)
     }
     fn device_name(&self) -> String {
         self.stream.context().name().unwrap_or_default()

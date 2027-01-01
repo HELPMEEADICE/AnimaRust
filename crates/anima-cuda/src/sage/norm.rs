@@ -1,12 +1,11 @@
 //! First-block image Q/K in the 512² SM89 probe. Each warp normalizes
 //! one 128-channel head, rotates split halves and writes Sage's HND layout.
+#[cfg(not(anima_embedded_ptx))]
+use crate::source;
 use anyhow::Result;
 use cudarc::{driver::*, nvrtc::Ptx};
 use half::f16;
 use std::{fmt::Write, sync::Arc};
-#[cfg(not(anima_embedded_ptx))]
-#[path = "../../src/source.rs"]
-mod source;
 
 /// Same 44/42/42 split and frequency rounding as the model's spatial_phases.
 /// One frame has zero temporal phase. Each table row is [cos(64), sin(64)].

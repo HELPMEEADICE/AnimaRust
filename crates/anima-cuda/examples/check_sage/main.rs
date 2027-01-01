@@ -1,536 +1,132 @@
-//! Fixed-input SM89 development probe. No inference runtime dependencies.
-//! cargo run --release -p anima-cuda --example check_sage -- <diag/sage>
-mod attention;
-mod block;
-mod chain;
-mod lt;
-mod norm;
-mod projection;
-mod qk;
-mod v;
-mod vae;
-
+//! Exercise the native engine with only a JSON request, or run a fixed-input probe.
+use anima_model::{Attention, Engine, Image, Memory, PrecisionPolicy, Request, Stats};
 use anyhow::{Context, Result, ensure};
-use cudarc::{driver::*, nvrtc::Ptx};
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
 
-#[derive(Clone, Copy)]
-struct Shape {
-    batch: usize,
-    queries: usize,
-    keys: usize,
+fn save(dir: &Path, key: &str, values: &[f32]) -> Result<()> {
+    use std::io::Write;
+    let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    fs::File::create_new(dir.join(format!("{key}.bin")))?.write_all(&bytes)?;
+    Ok(())
 }
 
-impl Shape {
-    fn checked(batch: usize, queries: usize, keys: usize) -> Result<Self> {
-        ensure!(
-            matches!(batch, 1 | 2) && (1..=32768).contains(&queries) && (1..=32768).contains(&keys),
-            "expected B=1 or 2, Q and K in 1..=32768"
-        );
-        Ok(Self {
-            batch,
-            queries,
-            keys,
-        })
-    }
-}
-
-fn unpad<T: Copy>(mut values: Vec<T>, heads: usize, rows: usize, pitch: usize) -> Vec<T> {
-    if rows != pitch {
-        for h in 1..heads {
-            let start = h * pitch * 128;
-            values.copy_within(start..start + rows * 128, h * rows * 128);
-        }
-        values.truncate(heads * rows * 128);
-    }
-    values
-}
-
-fn bytes(dir: &Path, name: &str, size: usize) -> Result<Vec<u8>> {
-    let path = dir.join(format!("{name}.bin"));
+fn generate(path: &Path, out: &Path, replay: bool) -> Result<()> {
+    let request = if replay {
+        path.join("manifest.json")
+    } else {
+        path.to_owned()
+    };
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(request)?)?;
+    let a = &config["args"];
+    let field = |name: &str| a[name].as_str().with_context(|| format!("missing {name}"));
+    let scalar = |name: &str| {
+        a[name]
+            .as_f64()
+            .map(|x| x as f32)
+            .with_context(|| format!("missing {name}"))
+    };
+    let steps = a["steps"].as_u64().context("missing steps")? as usize;
     ensure!(
-        fs::metadata(&path)?.len() == size as u64,
-        "unexpected length: {}",
-        path.display()
+        a["width"] == 512
+            && a["height"] == 512
+            && a["rng"] == "cpu"
+            && a["lora"] == serde_json::json!([])
+            && a["profile"] == "default"
+            && a["serial"] == false
+            && (1..=10000).contains(&steps),
+        "expected a 512-square default merged CFG run with CPU RNG and no adapters"
     );
-    let data = fs::read(&path)?;
-    ensure!(data.len() == size, "incomplete read");
-    Ok(data)
-}
-
-fn bf(dir: &Path, name: &str, n: usize) -> Result<Vec<u16>> {
-    let data = bytes(dir, name, n * 2)?;
-    let values: Vec<_> = data
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .copied()
-        .map(u16::from_le_bytes)
-        .collect();
-    ensure!(
-        values.iter().all(|v| v & 0x7f80 != 0x7f80),
-        "non-finite {name}"
-    );
-    Ok(values)
-}
-
-fn check<const W: usize>(
-    dir: &Path,
-    name: &str,
-    actual: impl ExactSizeIterator<Item = [u8; W]>,
-) -> Result<usize> {
-    let data = bytes(dir, name, actual.len() * W)?;
-    let mut count = 0;
-    for (i, (a, b)) in actual.zip(data.as_chunks::<W>().0).enumerate() {
-        if a != *b {
-            if count < 2 {
-                eprintln!("{name} index={i} got={a:02x?} expected={b:02x?}");
-            }
-            count += 1;
-        }
-    }
-    println!("{name} mismatches={count}/{}", data.len() / W);
-    Ok(count)
-}
-
-fn config(x: usize, y: usize, z: usize, threads: u32) -> LaunchConfig {
-    LaunchConfig {
-        grid_dim: (x as u32, y as u32, z as u32),
-        block_dim: (threads, 1, 1),
-        shared_mem_bytes: 0,
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Chain,
-    Check,
-    Profile,
-    Compare,
-}
-
-fn run(
-    stream: &std::sync::Arc<CudaStream>,
-    module: &std::sync::Arc<CudaModule>,
-    dir: &Path,
-    shape: Shape,
-    mode: Mode,
-) -> Result<usize> {
-    let Shape {
-        batch,
-        queries: m,
-        keys: n,
-    } = shape;
-    let channels = batch * 16 * 128;
-    let mut chain = if mode == Mode::Chain {
-        ensure!(
-            (batch, m, n) == (2, 1024, 1024),
-            "expected first self attention"
-        );
-        Some(chain::Chain::new(stream, dir)?)
-    } else {
-        None
-    };
-    let folder = dir.join("diag/sage/self");
-    let dir = if chain.is_some() {
-        folder.as_path()
-    } else {
-        dir
-    };
-    let [q, k, v] = if let Some(c) = &chain {
-        c.inputs(module)?
-    } else {
-        [
-            stream.clone_htod(&bf(dir, "q", m * channels)?)?,
-            stream.clone_htod(&bf(dir, "k", n * channels)?)?,
-            stream.clone_htod(&bf(dir, "v", n * channels)?)?,
-        ]
-    };
-    let (output, mut errors) = execute(module, Some(dir), shape, mode, [&q, &k, &v])?;
-    if let Some(c) = &mut chain {
-        errors += c.finish(module, &output)?;
-        for (name, t) in [("q", &q), ("k", &k), ("v", &v)] {
-            errors += check(
-                dir,
-                name,
-                stream.clone_dtoh(t)?.into_iter().map(u16::to_le_bytes),
-            )?;
-        }
-    }
-    Ok(errors)
-}
-
-fn execute(
-    module: &std::sync::Arc<CudaModule>,
-    reference: Option<&Path>,
-    shape: Shape,
-    mode: Mode,
-    [q, k, v]: [&CudaSlice<u16>; 3],
-) -> Result<(CudaSlice<u16>, usize)> {
-    let Shape {
-        batch,
-        queries: m,
-        keys: n,
-    } = shape;
-    let headed = batch * 16;
-    let channels = headed * 128;
-    let stream = q.stream();
-    ensure!(
-        q.len() == m * channels
-            && k.len() == n * channels
-            && v.len() == n * channels
-            && std::sync::Arc::ptr_eq(stream, k.stream())
-            && std::sync::Arc::ptr_eq(stream, v.stream()),
-        "invalid QKV buffers"
-    );
-    let mp = m.next_multiple_of(128);
-    let np = n.next_multiple_of(64);
-    let mut km = stream.alloc_zeros::<u16>(channels)?;
-    let mut centered = stream.alloc_zeros::<u16>(n * channels)?;
-    let mut qi = stream.alloc_zeros::<u8>(mp * channels)?;
-    let mut ki = stream.alloc_zeros::<u8>(np * channels)?;
-    let mut vf = stream.alloc_zeros::<u8>(np * channels)?;
-    let mut qs = stream.alloc_zeros::<f32>(headed * mp / 4)?;
-    let mut ks = stream.alloc_zeros::<f32>(headed * np / 16)?;
-    let mut vs = stream.alloc_zeros::<f32>(channels)?;
-    let mean = module.load_function(if n == 1024 { "mean_k_1024" } else { "mean_k" })?;
-    let q8 = module.load_function("quant_q")?;
-    let k8 = module.load_function("quant_k")?;
-    let (v_name, v_launch) = if matches!(n, 512 | 1024) {
-        ("sage_v_bf16", config(16, 16, batch, n as u32 / 4))
-    } else {
-        ("sage_v_tail", config(128, 16, batch, 256))
-    };
-    let v8 = module.load_function(v_name)?;
-    let attn = module.load_function(if np == n {
-        "sage_attention"
-    } else {
-        "sage_attention_tail"
-    })?;
-    let mut output = stream.alloc_zeros::<u16>(mp * channels)?;
-    let stamp = || stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT));
-    let bench = mode == Mode::Profile;
-    let phases: &[&str] = if mode == Mode::Compare {
-        &["total", "quantize", "fused"]
-    } else {
-        &["total"]
-    };
-    for &phase in phases {
-        // Match bench_sage.py. Prime event handles before measurement and
-        // keep component timing outside the complete Q/K/V -> output pass.
-        let mut pairs = Vec::new();
-        let count = match mode {
-            Mode::Check | Mode::Chain => 1,
-            Mode::Profile => 25,
-            Mode::Compare => 110,
-        };
-        if mode == Mode::Compare {
-            for _ in 0..count {
-                pairs.push((stamp()?, stamp()?));
-            }
-            stream.synchronize()?;
-        }
-        let mut times = Vec::new();
-        for i in 0..count {
-            if let Some((start, _)) = pairs.get(i) {
-                start.record(stream)?;
-            }
-            if phase != "fused" {
-                if bench {
-                    times.push(stamp()?);
-                }
-                // SAFETY: module, stream and disjoint device allocations belong to this
-                // context. Driver allocations satisfy 2/4-byte scalar alignment. Every
-                // mean CTA owns 32 columns. Masked Q/K loads and the mean
-                // stop at the true length. INT8 storage uses padded pitches.
-                // The V fast path reads 16-byte aligned vectors for N=512/1024,
-                // otherwise each CTA writes one channel of N padded to 64.
-                // Shape::checked bounds offsets below u32::MAX. Resources
-                // use stream guards that order release after the final kernel.
-                unsafe {
-                    stream
-                        .launch_builder(&mean)
-                        .arg(k)
-                        .arg(&mut km)
-                        .arg(&(n as u32))
-                        .launch(config(headed * 4, 1, 1, 512))?;
-                    if bench {
-                        times.push(stamp()?);
-                    }
-                    stream
-                        .launch_builder(&q8)
-                        .arg(q)
-                        .arg(&mut qi)
-                        .arg(&mut qs)
-                        .arg(&km)
-                        .arg(&mut centered)
-                        .arg(&(m as u32))
-                        .arg(&(mp as u32))
-                        .launch(config(mp / 4, headed, 1, 128))?;
-                    if bench {
-                        times.push(stamp()?);
-                    }
-                    stream
-                        .launch_builder(&k8)
-                        .arg(k)
-                        .arg(&mut ki)
-                        .arg(&mut ks)
-                        .arg(&km)
-                        .arg(&mut centered)
-                        .arg(&(n as u32))
-                        .arg(&(np as u32))
-                        .launch(config(np / 16, headed, 1, 128))?;
-                    if bench {
-                        times.push(stamp()?);
-                    }
-                    stream
-                        .launch_builder(&v8)
-                        .arg(v)
-                        .arg(&mut vf)
-                        .arg(&mut vs)
-                        .arg(&(n as u32))
-                        .arg(&2.25f32)
-                        .launch(v_launch)?;
-                }
-                if bench {
-                    times.push(stamp()?);
-                }
-            }
-            if phase != "quantize" {
-                // SAFETY: contiguous, driver-aligned HND tensors share the same live
-                // stream. Each CTA covers four 16-row warps of one head. K/V copies
-                // are 16-byte aligned and bounded by 8192 bytes each. Barriers
-                // guard tile reuse. Q/K storage pitches are multiples of 128/64
-                // and synthetic keys are masked before the maximum. All
-                // offsets fit u32, and each lane owns disjoint pairs of BF16 outputs.
-                // All buffers use cudarc guards for ordered reuse and release.
-                unsafe {
-                    stream
-                        .launch_builder(&attn)
-                        .arg(&qi)
-                        .arg(&ki)
-                        .arg(&vf)
-                        .arg(&qs)
-                        .arg(&ks)
-                        .arg(&vs)
-                        .arg(&mut output)
-                        .arg(&(np as u32))
-                        .arg(&(n as u32))
-                        .launch(config(mp / 64, headed, 1, 128))?;
-                }
-                if bench {
-                    times.push(stamp()?);
-                }
-            }
-            if let Some((_, end)) = pairs.get(i) {
-                end.record(stream)?;
-            }
-        }
-        if reference.is_some() || mode != Mode::Check {
-            stream.synchronize()?;
-        }
-        if mode == Mode::Compare {
-            let mut samples = Vec::new();
-            for (a, b) in &pairs {
-                samples.push(a.elapsed_ms(b)?);
-            }
-            println!("{phase} warmup_ms={:?}", &samples[..10]);
-            let hot = &mut samples[10..];
-            println!("{phase} event_ms={hot:?}");
-            hot.sort_by(f32::total_cmp);
-            println!("{phase} median_ms={}", (hot[49] + hot[50]) * 0.5);
-        }
-        if bench {
-            for (phase, begin, end) in [
-                ("mean", 0, 1),
-                ("Q", 1, 2),
-                ("K", 2, 3),
-                ("V", 3, 4),
-                ("quantize", 0, 4),
-                ("attention", 4, 5),
-                ("combined", 0, 5),
-            ] {
-                let mut samples = Vec::new();
-                for events in times.chunks_exact(6).skip(5) {
-                    samples.push(events[begin].elapsed_ms(&events[end])?);
-                }
-                println!("{phase} event_ms={samples:?}");
-                samples.sort_by(f32::total_cmp);
-                println!("{phase} median_ms={}", (samples[9] + samples[10]) * 0.5);
-            }
-        }
-    }
-    let Some(dir) = reference else {
-        return Ok((output, 0));
-    };
-    let mut errors = 0;
-    for (key, t) in [("k_mean", &km), ("k_smooth", &centered)] {
-        errors += check(
-            dir,
-            key,
-            stream.clone_dtoh(t)?.into_iter().map(u16::to_le_bytes),
-        )?;
-    }
-    for (key, t) in [("q_scale", &qs), ("k_scale", &ks), ("v_scale", &vs)] {
-        errors += check(
-            dir,
-            key,
-            stream.clone_dtoh(t)?.into_iter().map(f32::to_le_bytes),
-        )?;
-    }
-    for (key, t, rows, pitch) in [
-        ("q_int8", &qi, m, mp),
-        ("k_int8", &ki, n, np),
-        ("v_fp8", &vf, np, np),
-    ] {
-        errors += check(
-            dir,
-            key,
-            unpad(stream.clone_dtoh(t)?, headed, rows, pitch)
-                .into_iter()
-                .map(u8::to_le_bytes),
-        )?;
-    }
-    errors += check(
-        dir,
-        "out",
-        unpad(stream.clone_dtoh(&output)?, headed, m, mp)
-            .into_iter()
-            .map(u16::to_le_bytes),
+    fs::create_dir(out)?;
+    let gpu = anima_cuda::Cuda::new(0)?;
+    let mut engine = Engine::open_with_precision(
+        gpu,
+        Path::new(field("model")?),
+        Some(Path::new(field("text_encoder")?)),
+        Some(Path::new(field("vae")?)),
+        Memory::High,
+        PrecisionPolicy {
+            attention: Attention::Sage,
+            ..Default::default()
+        },
     )?;
-    Ok((output, errors))
+    let image = if replay {
+        let raw = fs::read(path.join(format!("step{steps}.bin")))?;
+        ensure!(raw.len() == 65536 * 4, "invalid reference size");
+        let z: Vec<_> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_le_bytes)
+            .collect();
+        let start = Instant::now();
+        let y = engine.decode_latent(&z, 512, 512)?;
+        let decode = start.elapsed();
+        let rgb = engine.quantize_rgb(&y);
+        save(out, "vae", &y)?;
+        save(
+            out,
+            "rgb",
+            &rgb.iter().map(|&v| v as f32).collect::<Vec<_>>(),
+        )?;
+        let (live, peak) = engine.memory();
+        Image {
+            width: 512,
+            height: 512,
+            rgb,
+            stats: Stats {
+                cfg_batch: 0,
+                text: Duration::ZERO,
+                denoise: Duration::ZERO,
+                decode,
+                live,
+                peak,
+            },
+        }
+    } else {
+        let req = Request {
+            prompt: field("prompt")?.to_owned(),
+            negative: field("negative")?.to_owned(),
+            seed: a["seed"].as_u64().context("missing seed")?,
+            steps,
+            cfg: scalar("cfg")?,
+            shift: scalar("shift")?,
+            sampler: field("sampler")?.parse().map_err(anyhow::Error::msg)?,
+            scheduler: field("scheduler")?.parse().map_err(anyhow::Error::msg)?,
+            trace: Some(out.join("trace")),
+            ..Default::default()
+        };
+        engine.generate(&req, |s, total| {
+            println!("step {s}/{total}");
+            true
+        })?
+    };
+    let info = serde_json::json!({
+        "request":a,"fixed_latent":replay,"precision":engine.precision().report(),
+        "cfg_batch":image.stats.cfg_batch,"seconds_including_traces":{"text":image.stats.text.as_secs_f64(),
+        "denoise":image.stats.denoise.as_secs_f64(),"decode":image.stats.decode.as_secs_f64()}
+    });
+    image.save(&out.join("result.png"), &info.to_string())?;
+    fs::write(out.join("run.json"), serde_json::to_vec_pretty(&info)?)?;
+    println!("{info}");
+    Ok(())
 }
 
 fn main() -> Result<()> {
-    let path = std::env::args_os()
-        .nth(1)
-        .context("expected a Sage capture directory or --ptx")?;
-    let source = format!(
-        ".version 8.7\n.target sm_89\n.address_size 64\n{}\n{}\n{}\n{}\n{}",
-        qk::ptx(),
-        v::ptx(),
-        attention::ptx(),
-        norm::ptx(),
-        chain::layouts()
-    );
-    if path == "--ptx" {
-        print!("{source}");
-        return Ok(());
-    }
-    let ctx = CudaContext::new(0)?;
-    ensure!(ctx.compute_capability()? == (8, 9), "probe requires SM89");
-    let stream = ctx.default_stream();
-    let mode = match std::env::args_os().nth(2) {
-        Some(x) if x == "--vae" => {
-            let out = std::env::args_os()
-                .nth(3)
-                .context("expected a new output directory")?;
-            return block::decode_reference(&stream, Path::new(&path), Path::new(&out));
+    let mut args = std::env::args_os().skip(1);
+    let path = args
+        .next()
+        .context("expected a capture directory, request or --ptx")?;
+    let mode = args.next();
+    match mode {
+        Some(arg) if arg == "--sample" || arg == "--vae" => {
+            let out = args.next().context("expected a new output directory")?;
+            generate(Path::new(&path), Path::new(&out), arg == "--vae")
         }
-        Some(x) if x == "--sample" => {
-            let out = std::env::args_os()
-                .nth(3)
-                .context("expected a new output directory")?;
-            let module = ctx.load_module(Ptx::from_src(source))?;
-            return block::sample(&stream, &module, Path::new(&path), Path::new(&out));
-        }
-        Some(x) if x == "--block" || x == "--stack" || x == "--prediction" => {
-            let module = ctx.load_module(Ptx::from_src(source))?;
-            return block::validate(
-                &stream,
-                &module,
-                Path::new(&path),
-                if x == "--block" { 1 } else { 28 },
-                x == "--prediction",
-            );
-        }
-        Some(x) if x == "--tune-bf16" => {
-            return projection::tune(&stream, Path::new(&path), lt::Dtype::BF16);
-        }
-        Some(x) if x == "--tune-fp16" => {
-            return projection::tune(&stream, Path::new(&path), lt::Dtype::FP16);
-        }
-        None => Mode::Check,
-        Some(x) if x == "--chain" => Mode::Chain,
-        Some(x) if x == "--bench" => Mode::Profile,
-        Some(x) if x == "--compare" => Mode::Compare,
-        _ => anyhow::bail!(
-            "expected --vae, --sample, --prediction, --block, --stack, --chain, --bench, --compare, --tune-bf16 or --tune-fp16"
-        ),
-    };
-    let module = ctx.load_module(Ptx::from_src(source))?;
-    println!("device={}", ctx.name()?);
-    let mut errors = 0;
-    let root = Path::new(&path);
-    if mode == Mode::Chain {
-        errors += run(&stream, &module, root, Shape::checked(2, 1024, 1024)?, mode)?;
-        ensure!(errors == 0, "{errors} bit mismatches");
-        return Ok(());
-    }
-    let cases = if let Some(key) = root.file_name().and_then(|s| s.to_str()).filter(|s| {
-        s.matches('x').count() == 2 && s.chars().all(|c| c.is_ascii_digit() || c == 'x')
-    }) {
-        let dims = key
-            .split('x')
-            .map(str::parse::<usize>)
-            .collect::<Result<Vec<_>, _>>()?;
-        let shape = Shape::checked(dims[0], dims[1], dims[2])?;
-        vec![(
-            if shape.queries == shape.keys {
-                "self"
-            } else {
-                "cross"
-            },
-            shape,
-        )]
-    } else {
-        vec![
-            ("self", Shape::checked(2, 1024, 1024)?),
-            ("cross", Shape::checked(2, 1024, 512)?),
-        ]
-    };
-    for (scope, shape) in cases {
-        println!(
-            "{scope} Q={} K={} batch={}",
-            shape.queries, shape.keys, shape.batch
-        );
-        errors += run(&stream, &module, &root.join(scope), shape, mode)?;
-    }
-    ensure!(errors == 0, "{errors} bit mismatches");
-    Ok(())
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bound_sage_offsets() {
-        for (b, m, n) in [
-            (0, 1, 1),
-            (3, 1, 1),
-            (1, 0, 1),
-            (1, 2, 0),
-            (2, 32769, 1),
-            (2, 1, usize::MAX),
-        ] {
-            assert!(Shape::checked(b, m, n).is_err());
-        }
-        let shape = Shape::checked(2, 32768, 32768).unwrap();
-        for rows in [shape.queries, shape.keys] {
-            assert!(u32::try_from(shape.batch * 16 * rows * 128 * 2).is_ok());
-        }
-    }
-
-    #[test]
-    fn unpad_keeps_head_boundaries() {
-        for (rows, pitch) in [(1, 128), (64, 64), (687, 704), (1008, 1024)] {
-            let input: Vec<u32> = (0..4 * pitch * 128).map(|x| x as u32).collect();
-            let actual = unpad(input, 4, rows, pitch);
-            assert_eq!(actual.len(), 4 * rows * 128);
-            for (i, x) in actual.into_iter().enumerate() {
-                let head = i / (rows * 128);
-                assert_eq!(x as usize, i + head * (pitch - rows) * 128);
-            }
-        }
+        _ => anima_cuda::sage::probe(&path, mode),
     }
 }

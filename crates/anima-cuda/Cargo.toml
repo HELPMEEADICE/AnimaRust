@@ -5,6 +5,8 @@ edition = "2024"
 version = "0.1.0-dev"
 
 [dependencies]
+anima-loader = { path="../anima-loader" }
+serde_json = "1"
 anima-tensor = { path="../anima-tensor" }
 half = "2"
 anyhow = "1"
@@ -13,8 +15,6 @@ cudarc = { version="0.19.10", default-features=false, features=["std","cublas","
 
 [build-dependencies]
 cudarc = { version="0.19.10", default-features=false, features=["std","nvrtc","cuda-12060","dynamic-loading"] }
+
 [dev-dependencies]
 anima-model = { path="../anima-model" }
-anima-sampler = { path="../anima-sampler" }
-anima-loader = { path="../anima-loader" }
-serde_json = "1"

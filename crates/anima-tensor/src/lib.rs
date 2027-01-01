@@ -139,10 +139,37 @@ pub enum Op {
     },
 }
 
+/// Per-engine BF16 DiT and VAE implementation. A new image starts with
+/// prepare(), even when its conditioning was served from the text cache.
+/// The pipeline owns its device resources and never borrows host inputs
+/// beyond the call that supplied them.
+pub trait SagePipeline {
+    /// Two full row-major FP32 conditioning tensors in positive, negative order.
+    fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()>;
+    /// Return positive and negative velocities, in that order, before CFG.
+    fn predict(
+        &mut self,
+        latent: &[f32],
+        t: f32,
+        trace: Option<&std::path::Path>,
+    ) -> Result<[Vec<f32>; 2]>;
+    /// One NCHW FP32 latent to an unclamped HWC FP32 image.
+    fn decode(&mut self, z: &[f32]) -> Result<Vec<f32>>;
+    /// Persistent allocations outside Backend::memory(), excluding temporaries.
+    fn resident_bytes(&self) -> u64;
+}
+
 pub trait Backend {
     type Buf: Clone;
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+    fn sage_pipeline(
+        &self,
+        _model: &std::path::Path,
+        _vae: &std::path::Path,
+    ) -> Result<Box<dyn SagePipeline>> {
+        anyhow::bail!("this backend does not support the BF16 SageAttention pipeline")
     }
     fn device_name(&self) -> String {
         "unknown".into()

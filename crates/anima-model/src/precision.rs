@@ -28,6 +28,8 @@ pub enum Attention {
     Auto,
     Fp16,
     Reference,
+    /// Experimental SM89 BF16 pipeline. This is never selected implicitly.
+    Sage,
 }
 impl FromStr for Attention {
     type Err = String;
@@ -36,7 +38,8 @@ impl FromStr for Attention {
             "auto" => Ok(Self::Auto),
             "fp16" => Ok(Self::Fp16),
             "reference" => Ok(Self::Reference),
-            _ => Err("expected auto, fp16 or reference".into()),
+            "sage" => Ok(Self::Sage),
+            _ => Err("expected auto, fp16, reference or sage".into()),
         }
     }
 }
@@ -61,6 +64,7 @@ pub struct Plan {
     pub float_text: bool,
     pub source_text_weights: bool,
     pub half_attention: bool,
+    pub sage: bool,
     pub allow_cfg_batch: bool,
     pub packed: bool,
     pub quantized: bool,
@@ -72,6 +76,24 @@ impl PrecisionPolicy {
         let dit = self.dit.unwrap_or(self.mode);
         let text = self.text.unwrap_or(self.mode);
         let vae = self.vae.unwrap_or(self.mode);
+        let sage = self.attention == Attention::Sage;
+        if sage {
+            ensure!(
+                [self.mode, dit, text, vae]
+                    .iter()
+                    .all(|p| *p == Precision::Auto),
+                "SageAttention requires Auto precision for the engine and all components"
+            );
+            ensure!(
+                caps.native_bf16,
+                "SageAttention requires the CUDA SM89 BF16 pipeline"
+            );
+            ensure!(
+                !quantized,
+                "SageAttention does not support quantized weights"
+            );
+            ensure!(!self.serial_cfg, "SageAttention requires batched CFG");
+        }
         ensure!(
             !self.source_text_weights || text == Precision::Auto,
             "source text weights require the Auto FP32 text path"
@@ -92,17 +114,18 @@ impl PrecisionPolicy {
                 );
                 true
             }
-            Attention::Reference => false,
+            Attention::Reference | Attention::Sage => false,
         };
         Ok(Plan {
             mode: self.mode,
             mixed_dit,
             mixed_vae,
             half_attention,
-            allow_cfg_batch: half_attention && !self.serial_cfg,
+            sage,
+            allow_cfg_batch: sage || (half_attention && !self.serial_cfg),
             float_text: text == Precision::Auto,
-            source_text_weights: self.source_text_weights,
-            packed: caps.packed_gemm,
+            source_text_weights: self.source_text_weights || sage,
+            packed: caps.packed_gemm && !sage,
             quantized,
             caps,
         })
@@ -112,6 +135,25 @@ impl PrecisionPolicy {
 impl Plan {
     pub fn report(&self) -> serde_json::Value {
         let c = self.caps;
+        if self.sage {
+            return serde_json::json!({
+                "mode": "auto", "sage": true, "experimental": true,
+                "dit": "bf16", "accelerated_bf16": true,
+                "text": "fp32-dense", "source_text_weights": true,
+                "dense_text_weights": "source to FP32", "dense_text_kernel": c.dense_text,
+                "text_projection": "fp32 dense",
+                "gemm": "cuBLASLt BF16 x BF16 -> BF16, FP32 accumulation",
+                "attention": "SageAttention 2 SM89, per-thread INT8 QK, E4M3FN PV with FP16 tile and FP32 accumulation",
+                "vae": "BF16 tiled im2col and cuBLASLt, FP32 accumulation, BF16 bias and residual",
+                "vae_attention": "BF16 Tensor Core SDPA, FP32 online softmax and accumulation",
+                "residual": "bf16", "normalization": "fp32 reduction, bf16 output",
+                "sampler": "fp32", "cfg": "two batched branches", "resolution": [512, 512],
+                "condition_rows": 512, "quantized": false, "quantization": null,
+                "fallback": null, "packed_mlp_kernel": null, "packed_gelu_col": false,
+                "memory_accounting": "Backend tracked live and peak plus current Sage resident bytes. Excludes Sage workspaces and temporary kernel allocations.",
+                "differences": "Experimental 28-block BF16 pipeline. VAE convolution and SDPA reduction order can differ from Forge."
+            });
+        }
         serde_json::json!({
             "mode":format!("{:?}",self.mode).to_ascii_lowercase(),
             "dit":if self.mixed_dit {"fp16"} else {"fp16-products-fp32-activations"},
@@ -126,7 +168,7 @@ impl Plan {
             "residual":"fp32","normalization":"fp32 reduction","sampler":"fp32",
             "cfg":if self.allow_cfg_batch {"adaptive, see cfg_batch"} else {"serial, shared modulation and first self-attention"},
             "quantized":self.quantized,
-            "accelerated_bf16":c.native_bf16,
+            "sage":false, "accelerated_bf16":false, "native_bf16_available":c.native_bf16,
             "vae_attention":"fp32",
             "text_projection":if self.float_text {"fp32 dense; quantized matrices and online adapter deltas use FP16 products"} else {"fp16 products"},
             "fallback":(self.mixed_dit && !self.half_attention).then_some(if c.half_attention {"requested reference attention"} else {"device lacks enabled FP16 SDPA"}),
@@ -141,6 +183,57 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sage_is_explicit_and_requires_the_complete_profile() {
+        let caps = Capabilities {
+            native_bf16: true,
+            half_attention: true,
+            packed_gemm: true,
+            ..Default::default()
+        };
+        let auto = PrecisionPolicy::default().resolve(caps, false).unwrap();
+        assert!(!auto.sage && auto.half_attention && !auto.source_text_weights);
+        let p = PrecisionPolicy {
+            attention: "sage".parse().unwrap(),
+            ..Default::default()
+        };
+        let plan = p.resolve(caps, false).unwrap();
+        assert!(plan.sage && plan.allow_cfg_batch && !plan.half_attention && !plan.packed);
+        assert!(plan.float_text && plan.source_text_weights && plan.mixed_dit && plan.mixed_vae);
+        let report = plan.report();
+        assert_eq!(report["experimental"], true);
+        assert_eq!(report["dit"], "bf16");
+        assert!(report["fallback"].is_null());
+        assert!(p.resolve(Default::default(), false).is_err());
+        assert!(p.resolve(caps, true).is_err());
+        assert!(
+            PrecisionPolicy {
+                serial_cfg: true,
+                ..p
+            }
+            .resolve(caps, false)
+            .is_err()
+        );
+        for mode in [Precision::Fast, Precision::Precise] {
+            for invalid in [
+                PrecisionPolicy { mode, ..p },
+                PrecisionPolicy {
+                    dit: Some(mode),
+                    ..p
+                },
+                PrecisionPolicy {
+                    text: Some(mode),
+                    ..p
+                },
+                PrecisionPolicy {
+                    vae: Some(mode),
+                    ..p
+                },
+            ] {
+                assert!(invalid.resolve(caps, false).is_err());
+            }
+        }
+    }
     #[test]
     fn source_weights_require_dense_text() {
         let mut p = PrecisionPolicy {

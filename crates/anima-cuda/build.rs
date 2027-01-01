@@ -1,4 +1,6 @@
 //! Embed virtual-architecture PTX for binaries distributed without NVRTC.
+#[path = "src/sage/source.rs"]
+mod sage;
 #[path = "src/source.rs"]
 mod source;
 use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
@@ -8,6 +10,9 @@ fn main() {
     println!("cargo::rerun-if-env-changed=ANIMA_EMBED_PTX");
     println!("cargo::rerun-if-changed=../../kernels/cuda");
     println!("cargo::rerun-if-changed=src/source.rs");
+    println!("cargo::rerun-if-changed=src/sage/source.rs");
+    println!("cargo::rerun-if-changed=src/sage/block.cu");
+    println!("cargo::rerun-if-changed=src/sage/vae.cu");
     if env::var("ANIMA_EMBED_PTX").as_deref() != Ok("1") {
         return;
     }
@@ -27,6 +32,17 @@ fn main() {
         )
         .expect("failed to compile built-in CUDA kernels");
         fs::write(out.join(format!("{arch}.ptx")), ptx.to_src()).expect("write PTX");
+    }
+    for (file, src) in [("sage_dit", sage::BLOCK), ("sage_vae", sage::VAE)] {
+        let ptx = compile_ptx_with_opts(
+            src,
+            CompileOptions {
+                arch: Some("compute_89"),
+                ..Default::default()
+            },
+        )
+        .expect("compile SM89 BF16 kernels");
+        fs::write(out.join(format!("{file}.ptx")), ptx.to_src()).expect("write SM89 PTX");
     }
     println!("cargo::rustc-cfg=anima_embedded_ptx");
 }
