@@ -14,15 +14,14 @@ __device__ __forceinline__ float rounded(float x) { return value(bits(x)); }
 // One block materializes one output pixel's 3x3 neighborhood. Only the
 // final temporal plane of a causal convolution sees a nonzero input.
 extern "C" __global__ void col_b(const uint4 *x, uint4 *out, int start,
-                                int side, int groups, int up) {
+                                int side, int groups, int up, int stripe) {
     int row = start + blockIdx.x;
     int width = side << up;
     int y = row / width, x0 = row % width;
     for (int j = threadIdx.x; j < 9 * groups; j += blockDim.x) {
-        // cuDNN's 384-channel path visits all nine taps for each
-        // group of 64 channels. Match the packed weight order exactly.
-        int p = groups == 48 ? j / 8 % 9 : j / groups;
-        int group = groups == 48 ? (j / 72 * 8 + j % 8) : j % groups;
+        // Each strip of channels visits the nine taps in row order.
+        int p = j / stripe % 9;
+        int group = j / (9 * stripe) * stripe + j % stripe;
         int dy = y + p / 3 - 1, dx = x0 + p % 3 - 1;
         uint4 a = make_uint4(0, 0, 0, 0);
         if (unsigned(dy) < unsigned(width) && unsigned(dx) < unsigned(width)) {
@@ -120,6 +119,39 @@ extern "C" __global__ void first_conv_b(const B *x, const B *w,
                 bits(rounded(acc[n][i]) + value(bias[channel]));
         }
     }
+}
+
+// Wan output head, 512x512x96 -> RGB. Reuse each input across the RGB
+// filters and the 16x8 output tile. One extra word per pixel reduces bank
+// conflicts between adjacent threads. The halo is zero outside the picture.
+extern "C" __global__ void rgb_b(const B *x, const B *w, const B *bias, B *out) {
+    __shared__ unsigned patch[10*18][49];
+    int t = threadIdx.x;
+    int top = 8 * blockIdx.y, left = 16 * blockIdx.x;
+    for (int j = t; j < 10*18*48; j += 128) {
+        int p = j / 48, c = j % 48;
+        int i = top + p / 18 - 1, k = left + p % 18 - 1;
+        patch[p][c] = unsigned(i) < 512 && unsigned(k) < 512
+                    ? load2(x + (i * 512 + k) * 96 + 2 * c) : 0;
+    }
+    __syncthreads();
+    float z[3] = {};
+    // The three-channel output is a sequence of scalar FP32 FMAs, not MMA.
+    #pragma unroll 1
+    for (int c = 0; c < 96; ++c) {
+        #pragma unroll
+        for (int tap = 0; tap < 9; ++tap) {
+            int p = (t / 16 + tap / 3) * 18 + t % 16 + tap % 3;
+            float a = value(B(patch[p][c / 2] >> (16 * (c & 1))));
+            #pragma unroll
+            for (int f = 0; f < 3; ++f)
+                z[f] = fmaf(a, value(w[(9 * f + tap) * 96 + c]), z[f]);
+        }
+    }
+    int dst = (top + t / 16) * 512 + left + t % 16;
+    #pragma unroll
+    for (int f = 0; f < 3; ++f)
+        out[3 * dst + f] = bits(rounded(z[f]) + value(bias[f]));
 }
 
 // One warp produces 16 queries x 128 output channels. Recompute QK for

@@ -244,17 +244,23 @@ impl Decoder {
         // A single frame observes just the last causal plane. Convert
         // [out,in,t,r,s] -> [out,r,s,in] by moving the raw BF16 words.
         let k = r * r * c;
+        // The single-frame decoder fixes each weight's side and role.
+        // Select the channel traversal seen in that layer's Forge trace.
+        let stripe = if r == 1 || c == 16 || n == 3 {
+            c
+        } else if (c == 384 && (side == 64 || up)) || (side == 128 && c == 192 && n == 384) {
+            64
+        } else {
+            32
+        };
+        ensure!(c.is_multiple_of(stripe), "invalid Wan channel strip");
         let w = self.parameter(&name, n * k, time, |raw| {
             let mut packed = vec![0u16; n * k];
             for o in 0..n {
                 for i in 0..c {
                     let from = ((o * c + i) * time + time - 1) * r * r;
                     for j in 0..r * r {
-                        let offset = if c == 384 && r == 3 {
-                            (i / 64 * 9 + j) * 64 + i % 64
-                        } else {
-                            j * c + i
-                        };
+                        let offset = (i / stripe * r * r + j) * stripe + i % stripe;
                         packed[o * k + offset] = u16::from_le_bytes(raw[from + j]);
                     }
                 }
@@ -289,6 +295,28 @@ impl Decoder {
             self.dump(prefix, side, &y, false)?;
             return Ok(y);
         }
+        if !up && (side, c, r, n) == (512, 96, 3, 3) {
+            let kernel = self.ops.load_function("rgb_b")?;
+            {
+                let _event = self.capture.begin(&self.stream, "sage.vae.rgb")?;
+                // SAFETY: 32x64 CTAs each write 16x8 disjoint RGB pixels.
+                // The shared 10x18 halo uses 48 aligned input pairs and one
+                // padding word per pixel, with a full CTA barrier before
+                // reads. The checked 3x9x96 filter and 3 biases are immutable.
+                // All stream-owned allocations outlive their queued uses.
+                unsafe {
+                    self.stream
+                        .launch_builder(&kernel)
+                        .arg(x)
+                        .arg(w.as_ref())
+                        .arg(bias.as_ref())
+                        .arg(&mut y)
+                        .launch(config(32, 64, 1, 128))?;
+                }
+            }
+            self.dump(prefix, side, &y, false)?;
+            return Ok(y);
+        }
         let mut col = if r == 3 {
             Some(self.stream.alloc_zeros::<u16>(rows * k)?)
         } else {
@@ -313,6 +341,7 @@ impl Decoder {
                         .arg(&(side as i32))
                         .arg(&((c / 8) as i32))
                         .arg(&i32::from(up))
+                        .arg(&((stripe / 8) as i32))
                         .launch(config(rows, 1, 1, 128))?;
                 }
                 &*dst
