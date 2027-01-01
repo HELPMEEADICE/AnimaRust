@@ -18,7 +18,7 @@
 
 **按运行日志中的实际计划选择参考。** 仅凭 `precision.mode=auto` 无法区分两套计算。若 `precision.sage=true`、`dit=bf16`、`source_text_weights=true`，原始文本权重直接扩至 FP32，DiT 使用 BF16 和 SageAttention 2，Wan 解码器使用 BF16。该组合对照 Forge 缺省采集。重放历史 FP16 用例时固定 `--attention fp16`，保留原 CFG 执行方式，核对文本权重是否经过 FP16 舍入。Precise 继续使用单独的[高精度参考](numerical-validation.md)。
 
-自动选择要求引擎、三组件和注意力均为 Auto，CUDA SM89、High 显存模式、标准 28 块稠密 BF16 组件、无不支持的主干偏置，且请求无 LoRA、512×512、CFG 不等于 1、正负分支合批，每支含结束符的 T5 词元数至多 512。DPM++ SDE 暂不自动启用 Sage。其他请求按[引擎选择规则](architecture.md)执行，并记录 `precision.fallback`。Vulkan 和其他 CUDA 架构使用各自的原生路径。遇到不支持的组件、量化或注意力时，应单独核对实际精度差异。
+自动选择要求引擎、三组件和注意力均为 Auto，CUDA SM89、High 显存模式、28 或 40 块稠密 BF16 组件、无不支持的主干偏置，且请求无 LoRA、512×512、CFG 不等于 1、正负分支合批，每支含结束符的 T5 词元数至多 512。DPM++ SDE 暂不自动启用 Sage。其他请求按[引擎选择规则](architecture.md)执行，并记录 `precision.fallback`。Vulkan 和其他 CUDA 架构使用各自的原生路径。遇到不支持的组件、量化或注意力时，应单独核对实际精度差异。
 
 实测的标准版 SafeTensors 文件头中，DiT 有 1,956,405,248 个 BF16 参数，适配器有 134,663,680 个 BF16 参数。`backend/loader.py::process_anima` 把适配器交给文本侧。Qwen 独立文件有 596,049,920 个 BF16 参数，VAE 文件有 126,892,531 个 BF16 参数。显式 FP16 对照加载后文本有 542,232,064 个 FP16 参数和 188,481,536 个 BF16 参数，后者由 151936×1024 和 32128×1024 两张表组成。两套模式都观察到 FP32 的词嵌入输出及 FP32 的文本线性层输入。只查看参数总数或模型文件头会误判实际计算。
 
