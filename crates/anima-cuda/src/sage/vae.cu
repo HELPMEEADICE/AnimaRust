@@ -135,7 +135,8 @@ extern "C" __global__ void spatial_b(const B *qkv, B *out) {
     const B *q = qkv + row * stride + t;
     float acc[16][4] = {};
     float peak[2] = {-1.e30f, -1.e30f}, denom[2] = {};
-    const float scale = 1.4426950408889634f / sqrtf(384.f);
+    constexpr float scale = 0.05103103630798288f;  // 1/sqrt(384)
+    constexpr float log2e = 1.4426950408889634f;
     for (int tile = 0; tile < 4096; tile += 128) {
         const B *k = qkv + (tile + r) * stride + 384 + t;
         float p[16][4] = {};
@@ -149,49 +150,70 @@ extern "C" __global__ void spatial_b(const B *qkv, B *out) {
                 mma(p[j], a, b, c, e, load2(s), load2(s+8));
             }
         }
+        // The 32x128 global-accumulator SDPA kernel scales scores in
+        // two FP32 steps, then sums four independent 32-key stripes.
+        float alpha[2], beta[2];
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
             int u = 2 * h;
             float mx = peak[h];
             #pragma unroll
-            for (int j = 0; j < 16; ++j)
-                mx = fmaxf(mx, fmaxf(p[j][u], p[j][u+1]));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
-            float alpha = exp2f((peak[h] - mx) * scale);
-            peak[h] = mx;
-            float sum = 0.f;
-            #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 #pragma unroll
                 for (int i = u; i < u + 2; ++i) {
-                    p[j][i] = exp2f(p[j][i] * scale - mx * scale);
-                    sum += p[j][i];
-                    acc[j][i] *= alpha;
+                    p[j][i] = __fmul_rn(__fmul_rn(p[j][i], scale), log2e);
+                    mx = fmaxf(mx, p[j][i]);
                 }
             }
-            sum += __shfl_xor_sync(0xffffffff, sum, 1);
-            sum += __shfl_xor_sync(0xffffffff, sum, 2);
-            denom[h] = fmaf(denom[h], alpha, sum);
-        }
-        #pragma unroll
-        for (int j = 0; j < 16; j += 2) {
-            unsigned a = pair(bits(p[j][0]),bits(p[j][1]));
-            unsigned b = pair(bits(p[j][2]),bits(p[j][3]));
-            unsigned c = pair(bits(p[j+1][0]),bits(p[j+1][1]));
-            unsigned e = pair(bits(p[j+1][2]),bits(p[j+1][3]));
-            const B *v = qkv + (tile + 8*j + t) * stride + 768 + col + r;
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+            float rescale = exp2f(peak[h] - mx);
+            peak[h] = mx;
+            float total = __fmul_rn(denom[h], rescale);
             #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                const B *s = v + 8*d;
-                mma(acc[d], a, b, c, e, pair(s[0],s[stride]), pair(s[8*stride],s[9*stride]));
+            for (int stripe = 0; stripe < 4; ++stripe) {
+                float sum = 0.f;
+                #pragma unroll
+                for (int j = stripe * 4; j < stripe * 4 + 4; ++j) {
+                    #pragma unroll
+                    for (int i = u; i < u + 2; ++i) {
+                        p[j][i] = exp2f(p[j][i] - mx);
+                        sum += p[j][i];
+                    }
+                }
+                sum += __shfl_xor_sync(0xffffffff, sum, 1);
+                sum += __shfl_xor_sync(0xffffffff, sum, 2);
+                total += sum;
             }
+            denom[h] = total;
+            alpha[h] = tile == 4096 - 128 ? 1.f / total : 1.f;
+            beta[h] = alpha[h] * rescale;
+        }
+        // Each PV tile starts at zero. Apply the online renormalization
+        // once after MMA, including the final reciprocal in both factors.
+        #pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            float partial[4] = {};
+            #pragma unroll
+            for (int j = 0; j < 16; j += 2) {
+                unsigned a = pair(bits(p[j][0]),bits(p[j][1]));
+                unsigned b = pair(bits(p[j][2]),bits(p[j][3]));
+                unsigned c = pair(bits(p[j+1][0]),bits(p[j+1][1]));
+                unsigned e = pair(bits(p[j+1][2]),bits(p[j+1][3]));
+                const B *s = qkv + (tile + 8*j + t) * stride + 768 + col + r + 8*d;
+                mma(partial, a, b, c, e, pair(s[0],s[stride]), pair(s[8*stride],s[9*stride]));
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                acc[d][i] = tile != 4096 - 128
+                    ? fmaf(beta[i/2], acc[d][i], partial[i])
+                    : fmaf(alpha[i/2], partial[i], __fmul_rn(beta[i/2], acc[d][i]));
         }
     }
     #pragma unroll
     for (int d = 0; d < 16; ++d) {
         #pragma unroll
         for (int i = 0; i < 4; ++i)
-            out[(row + (i/2)*8)*384 + col + d*8 + t + i%2] = bits(acc[d][i]/denom[i/2]);
+            out[(row + (i/2)*8)*384 + col + d*8 + t + i%2] = bits(acc[d][i]);
     }
 }
