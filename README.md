@@ -8,6 +8,8 @@ Anima 系列的 Rust 原生文生图引擎。当前为 **0.1.0-dev**，提供命
 
 Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的加权提示。CUDA 与 Vulkan 精确模式通过 20 组对照。Vulkan 快速模式在一组长提示 DPM++ 2M 测试中未达到原阈值。需要复现时使用支持精确模式的显卡并指定 `--vulkan-precise`。
 
+[A33 Windows 开发包实测](docs/release-a33.md)覆盖 CUDA、Vulkan 和双端构建。双端包另跑 20 组 Auto 自由采样。SM89 上的[原生 SageAttention 探针](docs/forge-precision.md)已通过 62 组固定输入验证，整网仍在开发。
+
 ## 选择精度
 
 **Auto 仍在验收中。** 本机 RTX 4080 SUPER 上，无精度参数的 Forge 使用 BF16 和 SageAttention。当前原生混合路径对应实测的 Forge 显式 FP16、PyTorch 注意力配置，保留 FP32 文本矩阵、DiT 残差、采样和 VAE 注意力。512²、12 步的标准版显式 FP16 参考，双端均通过了 DPM++ 2M 合批与串行、Euler、Euler A 和单 LoRA 五组回归。请查看[逐层结果](docs/mixed-matrix.md)、[Forge 精度映射](docs/forge-precision.md)和[性能实测](docs/performance-optimization.md)。

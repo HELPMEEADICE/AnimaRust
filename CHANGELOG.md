@@ -4,6 +4,8 @@
 
 ### 混合精度开发版
 
+- A33 解压包完成 4 次 Precise 出图和 20 组 Auto 双端回归。扩展 SM89 Sage 探针至单分支及非整齐长度，修复 1008 行的 K 均值舍入。
+
 - 在 SM89 上用稳定 Rust 生成 PTX，首块探针对齐 SageAttention2 的 INT8 QK、E4M3 PV、在线 softmax 和 BF16 输出。独立计量量化与融合阶段。新增默认关闭的 cuBLASLt 计划复用实验。
 
 - 对齐 Forge 长 Qwen 的因果分组注意力和适配器长序列归约，修正 Vulkan 极小概率与 DiT 末层投影。两种后端通过 Shift 3 长文本两组独立回归。

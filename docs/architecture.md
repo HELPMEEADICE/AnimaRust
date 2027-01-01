@@ -55,6 +55,10 @@ Precise 使用 FP16 乘数、FP32 累加和残差，注意力 softmax、归一�
 - Vulkan 存储、描述符与命令引用由 fence 管理。释放用户句柄不会提前释放未提交命令所需的内存。设备池可用 `Engine::trim` 清空。
 - Auto 离线合并先从原始 LoRA 因子计算 FP32 增量，每个适配器独立缩放、舍入到 FP16 并更新 FP16 临时副本。混合文本层再将合并权重扩展到 FP32。新适配器集构造成功后整体替换。合并从只读文件生成独立权重。失败不会累积更改。标签路径限定在指定 LoRA 根目录内。
 
+## SM89 算子实验
+
+独立 Rust 示例 check_sage 生成 PTX 并通过驱动装载，仅使用 SM89。头数 16，头宽 128。输入为连续 HND，按逻辑长度读取，物理步幅与逻辑长度分别传入量化内核。分块注意力以对应掩码跳过物理尾部。测试时输出才回读到主机。该示例和 CUDA 推理入口相互独立。详见[精度与逐位复验](forge-precision.md)。
+
 ## 上游核对
 
 [Anima 官方说明](https://huggingface.co/circlestone-labs/Anima)用于核对模型生态和组件。[Forge Classic](https://github.com/Haoming02/sd-webui-forge-classic) 的本机版本及真实文件头决定这里的计算细节。[ComfyUI Predict2](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/ldm/cosmos/predict2.py) 与 [Diffusers Cosmos](https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_cosmos.py) 用于核对主干结构。[stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)、[GGML Vulkan](https://github.com/ggml-org/llama.cpp/tree/master/ggml/src/ggml-vulkan)、[Candle](https://github.com/huggingface/candle) 和 [FlashAttention](https://github.com/Dao-AILab/flash-attention) 用于比较独立后端、量化存储与注意力实现路线。

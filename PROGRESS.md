@@ -2,6 +2,10 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A33 独立包与 Sage 长度复验
+
+[A33 的四份归档](docs/release-a33.md)对应 867b558。四组受限 PATH 的 Precise 和双端包 20 组 Auto 复验全过，240 个 Auto 步均逐字节一致。29 个实卡测试全过，日志 artifacts/mp/hw-a33.log。Euler 和 Euler A 的额外冷热数据见[基准](docs/precision-benchmark.md)，未作严格同精度声明。固定输入探针 19034cc，检查点 checkpoint/pre-sage-shapes。保留 K=1008 两组均值错误与修复结果。artifacts/mp/sage-check-01 复跑 62 组、558 项零差异。工作区格式、clippy、CPU 测试、示例 2 项测试和开发工具 74 项通过。K 盘空间有限，新建的大型实验置于 artifacts/mp/large，联接至 E 盘。下一步用原始 BF16 权重验证首块投影、归一化及实际注意力链路。
+
 ## 2027-01-01 A33 与 Sage 首块优化
 
 提交 `02bf7ac`。复验使用 `cargo run --release -p anima-cuda --example check_sage -- artifacts/mp-forge/sage-sm89-01/diag/sage --compare`。原始数据 `artifacts/mp/sage13{,b}.log`、`sage-bench-02/report.json` 和[性能文档](docs/performance-optimization.md)。首块两条量化加注意力路径分别为 123.90 与 79.87 µs。只覆盖固定 HND、SM89、batch 2，不能代表整网。cuBLASLt 缓存两种顺序实测均未证实端到端收益，保留 `ANIMA_CUDA_LT_PLAN=1` 实验，默认关闭。A33 程序 `artifacts/mp/v33.exe`，基准另见 `artifacts/mp-sweep-a33`。工作区 fmt/clippy/test 和 58 个开发工具测试通过。

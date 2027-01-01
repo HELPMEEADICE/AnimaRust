@@ -131,3 +131,13 @@ A20 在 `artifacts/mp-capture-v20` 重新运行 Forge 显式 FP16、CUDA Auto、
 & $py @common --save-images --out artifacts/new-mp-capture
 & $py -I -B tools/check_bench_images.py artifacts/new-mp-capture --out artifacts/new-mp-images
 ```
+## A33 的 Euler 与 Euler A
+
+沿用本页 512²、标准版、无 LoRA、12 步、CPU 随机源、CFG 4、shift 1、每次一张的显式 FP16 设置。每个引擎和采样器单独进行三次冷启动、三次预热、十次热推理。下表为热推理墙钟中位数和 P95，单位秒。计时不含写盘。VAE 注意力、常驻张量及缓存策略仍有差异，所有记录的 strict_comparison 均为 False。不能推断与缺省 BF16 引擎的速度关系。
+
+| 采样器 | Forge | CUDA | Vulkan |
+|---|---:|---:|---:|
+| Euler / Uniform | 0.882931 / 0.890049 | 1.071057 / 1.094765 | 1.548787 / 1.557131 |
+| Euler A / Simple | 0.886360 / 0.903434 | 1.055720 / 1.073633 | 1.539287 / 1.555891 |
+
+[完整统计](benchmark/mp-sweep-a33.csv)对应本地 artifacts/mp-sweep-a33。跨引擎冷热数据和各子阶段时间分开记录。

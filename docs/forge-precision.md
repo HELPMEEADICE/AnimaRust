@@ -233,4 +233,18 @@ cargo run --release -p anima-cuda --example check_sage -- (Join-Path $capture 'd
 
 `crates/anima-cuda/examples/check_sage` 使用稳定 Rust 生成 PTX 8.7，由 CUDA Driver 在 SM89 上加载。探针读入真实 Q/K/V 后在 GPU 上生成全部量化缓冲。期望输出只在回读后比较。QK 用 16×8×32 有符号 INT8 矩阵乘加和 INT32 累加器。每 16 个查询顺序处理 64 个键，无完整注意力矩阵。每行分母用未量化的 FP32 概率。每个线程先将相邻两项和间隔八键的两项依序相加，然后加入跨块分母，全部键处理完才进行两次 XOR 归约。移位常量是 FP32 的 8.807。概率存为 E4M3，两次 32 项 PV 矩阵乘加使用 FP16 累加，再合入 FP32 运行和。
 
-`artifacts/mp/sage5.log` 中最初自注意力有 288 个 BF16 输出不一致，交叉注意力有 22 个。改为前序键块先合并 Q/K 缩放与 softmax 系数，最后两块先把 Q/K 缩放乘到点积，再做指数前的乘加。结合上述分母归约，`sage7.log` 中两组各 4194304 个输出均与 Forge 一致。使用默认配置和 512² 首块的两份实测输入。该程序要求 SM89、两条 CFG 分支、1024 行 Q 和 1024 或 512 行 K。未接入 Auto，不将固定输入的零位差外推至整网。
+`artifacts/mp/sage5.log` 中最初自注意力有 288 个 BF16 输出不一致，交叉注意力有 22 个。改为前序键块先合并 Q/K 缩放与 softmax 系数，最后两块先把 Q/K 缩放乘到点积，再做指数前的乘加。结合上述分母归约，`sage7.log` 中两组各 4194304 个输出均与 Forge 一致。使用默认配置和 512² 首块的两份实测输入。首轮要求 SM89、两条 CFG 分支、1024 行 Q 和 1024 或 512 行 K。未接入 Auto，不将固定输入的零位差外推至整网。
+## S15 的批次与长度复验
+
+从缺省配置实际首块的 HND 捕获截取前缀。单样本取正分支，两样本按 Forge 负正顺序。矩形输入在 K 大于 512 时三个操作数都取自自注意力捕获。每组还原 NHD 物理步幅，用原版 SageAttention 重新计算，核对无钩子与挂钩返回值，并记录 13 个原始张量。62 组共 1,451,937,024 字节。B 为 1、2，M 为 16、64、128、768、1024，K 为 64、128、512、687、781、1024，另测两组 M=K=1008。
+
+Rust 在分配时向上对齐 Q 到 128 行、K/V 到 64 行。仅屏蔽超出真实长度的键。保留原有补到 512 的条件和分母贡献。S14 全部最终输出相同，但 1008 行的两组 K 均值分别有 1、2 个 BF16 值不同，中心化后分别有 31、62 个。Forge 先将 1/K 舍入至 FP32 再乘求和结果。直接除在一处得到 0xa5b08000，乘舍入后的倒数得到 0xa5b08001，两者位于不同 BF16 舍入区间。S15 的 62 组均值、中心化结果、三组缩放、INT8 Q/K、FP8 V 和 BF16 输出均逐位一致。[保留两轮差异计数](benchmark/sage-shapes.csv)。固定输入不验证自由采样或更长序列。
+
+原始数据在本机 artifacts/mp/large/shapes-1 和 artifacts/mp/sage-cases-{14,15}。复跑时使用新目录。
+
+~~~powershell
+$shapes = Join-Path 'artifacts' ("shapes-" + (New-Guid))
+& $py -I -B tools/sage_shapes.py $capture --out $shapes
+cargo build --release -p anima-cuda --example check_sage
+& $py -I -B tools/check_sage_shapes.py $shapes --probe target/release/examples/check_sage.exe --out (Join-Path 'artifacts' ("check-" + (New-Guid)))
+~~~
