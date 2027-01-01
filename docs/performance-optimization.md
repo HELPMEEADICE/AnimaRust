@@ -240,3 +240,18 @@ QKV 两列均用第一候选，分开耗时为单独测量的中位数相加，�
 ## A70b 大图 Vulkan 消融
 
 [实测与原始摘要](vulkan-epilogues.md)包含 64 张图，逐步计时与整卡采样分开保存。首轮的父进程开关被隔离，重跑时通过命令行显式传递选项，并检查每张图的内核名称、M/N/K 和实际调度次数。768² 热请求减少 5.80%。1024² 关闭组出现持续减速，保留整条轨迹，另行复验。
+
+## A71 SM89 大图 V 量化
+
+CUDA Event 按实际自注意力与交叉注意力拆分。A69 是计时目录编号，基线程序为 A68s，本轮使用 A71 的独立构建。28 层、CFG 4 合批、12 步 DPM++ 2M Normal、默认 BF16/Sage、无 LoRA，固定请求使用原生种子 1234 与 1235。下表是每个进程的**第二张**，只用于定位热点。事件覆盖提交间隙，墙钟及事件时间不能相加。
+
+| 尺寸 | 336 次自注意力 V，ms | 28 次交叉 V，ms | GPU 事件合计，ms | 请求至 RGB，ms |
+|---|---:|---:|---:|---:|
+| 768² | 101.190 → 18.098 | 0.289 → 0.289 | 1691.627 → 1607.114 | 1833.976 → 1752.053 |
+| 1024² | 182.583 → 36.098 | 0.420 → 0.439 | 3201.415 → 3050.089 | 3466.867 → 3308.718 |
+
+[事件](benchmark/sage-wide-v-a71-events.csv)、[请求分项](benchmark/sage-wide-v-a71-images.csv)、[命令和结果摘要](benchmark/sage-wide-v-a71-sources.csv)。两轮的四对原始 RGB 均与单独的 A68s 配对记录一致。事件清单和调用次数相同。仅一张重复请求，未用它推算正式热运行分布，采集文件也不含完整的可执行文件和设备身份证明。运行时采用驱动 JIT。离线 ptxas 12.8.93 的新版内核使用 52 个寄存器、1024 字节共享内存、一个屏障，无寄存器溢出。未测硬件计数器或实际占用率。
+
+```powershell
+& $py -I -B tools/compare_sage_profiles.py --baseline artifacts/mp/nvme/profile-a69-768x768 artifacts/mp/nvme/profile-a69-1024x1024 --candidate artifacts/mp/nvme/profile-a71-768x768 artifacts/mp/nvme/profile-a71-1024x1024 --out artifacts/mp/nvme/new-wide-comparison
+```

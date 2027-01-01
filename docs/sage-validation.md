@@ -139,3 +139,9 @@ Remove-Item Env:ANIMA_SAGE_TRACE
 `--large-auto` 要求运行时实际启用 SM89 BF16、INT8 QK、FP8 V 和正确的高宽。回退将使检查失败。原 `--large --attention sage` 和 512² 验证独立保留。大图 Auto 选择在引擎初始化时读取一次可用显存，12 GiB 是本轮保守的自动选择门槛，同机标准 1024² CUDA-only 的连续进程整卡峰值为 9055 MiB。尚未验证 12 GiB 物理显卡，不保证并发进程下显存充足。
 
 [三轮逐图汇总](benchmark/sage-large-a68.csv)保留 12 条轨迹的初始参考摘要、CLI 摘要与指标摘要。各尺寸在三轮使用相同的 Forge 清单。另用 `sage_large_auto` 在实卡上验证新建引擎、同提示与尺寸下的采样器回退、离线 LoRA 触发的尺寸回退和卸载恢复。
+
+## A71 大图 V 的向量化
+
+- 用 `vector_values_match_scalar_bits` 在 SM89 实卡比较 B=1、2 和 N=512、1024、2304、3952、4096 的完整 E4M3 缓冲与 FP32 缩放位。对照始终是保留的逐通道标量实现。另用 `zero_value_channels_are_finite` 覆盖全零与非对齐尾部。两项通过，见 `artifacts/mp/zero-vector-v-a71.log`。
+- 对 `large/sage-large-a63/ref` 的 6 个独立固定输入重跑 `tools/sage_large_shapes.py check`，54/54 项全等。再将 `check_sage` 用于实际四种大图的 `diag/sage`，8 组自注意力与交叉注意力共 435,748,864 个元素同字节。报告为 `sage-large-a71.log` 和 `raw-sm89-a71-宽x高-01-native.log`。
+- 四组 Auto 自由生成相对于各自 Forge 参考均 55/55 全等，含 48 步 latent。另核对 `nvme/sage-matrix-large-a71` 与 `nvme/sage-matrix-large-a68s` 的 220 份原生张量、4 张 PNG 和 1 份指标 CSV，共 3,680,872,747 字节一致。[设备计时](performance-optimization.md)独立执行。

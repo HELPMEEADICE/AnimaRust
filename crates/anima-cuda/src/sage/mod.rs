@@ -292,6 +292,16 @@ impl PackedKv {
     }
 }
 
+fn value_kernel(shape: Shape) -> (&'static str, LaunchConfig) {
+    let n = shape.keys;
+    let vector = || config(16, 16, shape.batch, n.next_multiple_of(64) as u32 / 4);
+    match n {
+        512 | 1024 => ("sage_v_bf16", vector()),
+        2304 | 3952 | 4096 => ("sage_v_wide", vector()),
+        _ => ("sage_v_tail", config(128, 16, shape.batch, 256)),
+    }
+}
+
 fn execute(
     module: &std::sync::Arc<CudaModule>,
     reference: Option<&Path>,
@@ -334,11 +344,7 @@ fn execute(
     })?;
     let q8 = module.load_function("quant_q")?;
     let k8 = module.load_function("quant_k")?;
-    let (v_name, v_launch) = if matches!(n, 512 | 1024) {
-        ("sage_v_bf16", config(16, 16, batch, n as u32 / 4))
-    } else {
-        ("sage_v_tail", config(128, 16, batch, 256))
-    };
+    let (v_name, v_launch) = value_kernel(shape);
     let v8 = module.load_function(v_name)?;
     let attn = module.load_function(if np == n {
         "sage_attention"
@@ -381,8 +387,10 @@ fn execute(
                 // context. Driver allocations satisfy 2/4-byte scalar alignment. Every
                 // mean CTA owns 32 columns. Masked Q/K loads and the mean
                 // stop at the true length. INT8 storage uses padded pitches.
-                // The V fast path reads 16-byte aligned vectors for N=512/1024,
-                // otherwise each CTA writes one channel of N padded to 64.
+                // Vector V reads aligned groups of eight BF16 channels from
+                // whole 16-row packets. Padded packets skip reads. One full
+                // warp per 128 padded tokens, at most 32 shared partials
+                // per channel. Both V variants write with pitch np.
                 // Shape::checked bounds offsets below u32::MAX. Resources
                 // use stream guards that order release after the final kernel.
                 unsafe {
@@ -691,7 +699,7 @@ mod tests {
         }
         let stream = ctx.default_stream();
         let module = ctx.load_module(Ptx::from_src(generated_ptx()))?;
-        for n in [512, 687, 1024] {
+        for n in [512, 687, 1024, 2304, 3952, 4096] {
             let shape = Shape::checked(1, 128, n)?;
             let q = stream.alloc_zeros::<u16>(128 * 2048)?;
             let kv = stream.alloc_zeros::<u16>(n * 2048)?;
@@ -710,6 +718,87 @@ mod tests {
                 "N={n}, first={:04x}",
                 words[0]
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn value_dispatch_bounds() -> Result<()> {
+        for (n, warps) in [(2304, 18), (3952, 31), (4096, 32)] {
+            let (name, launch) = value_kernel(Shape::checked(2, 128, n)?);
+            assert_eq!(name, "sage_v_wide");
+            assert_eq!(launch.grid_dim, (16, 16, 2));
+            assert_eq!(launch.block_dim, (warps * 32, 1, 1));
+            assert_eq!(warps as usize * 128, n.next_multiple_of(64));
+            assert_eq!(n % 16, 0);
+        }
+        for n in [1, 687, 2303, 2305, 3951, 3953, 3968, 4097, 32768] {
+            assert_eq!(value_kernel(Shape::checked(1, 128, n)?).0, "sage_v_tail");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an SM89 CUDA device"]
+    fn vector_values_match_scalar_bits() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        if ctx.compute_capability()? != (8, 9) {
+            eprintln!("Sage vector check requires SM89");
+            return Ok(());
+        }
+        let stream = ctx.default_stream();
+        let module = ctx.load_module(Ptx::from_src(generated_ptx()))?;
+        for batch in [1, 2] {
+            for n in [512, 1024, 2304, 3952, 4096] {
+                let shape = Shape::checked(batch, 128, n)?;
+                let channels = batch * 2048;
+                let pitch = n.next_multiple_of(64);
+                // Each channel's unique peak visits a different warp,
+                // including the last valid row. Include zero channels,
+                // subnormals, signed zero and exact binary fractions.
+                let input: Vec<u16> = (0..channels * n)
+                    .map(|i| {
+                        let row = i / 128 % n;
+                        let c = (i / (128 * n)) * 128 + i % 128;
+                        let sign = ((row ^ c) as u16 & 1) << 15;
+                        sign | match c % 128 {
+                            0 => 0,
+                            1 => 1,
+                            _ if row == n - 1 - (c * 129 % n) => 0x4110,
+                            _ => 0x3c00 + ((row * 37 + c * 19) % 1024) as u16,
+                        }
+                    })
+                    .collect();
+                let v = stream.clone_htod(&input)?;
+                let pack = |(name, launch): (&str, LaunchConfig)| -> Result<_> {
+                    let kernel = module.load_function(name)?;
+                    let mut vf = stream.alloc_zeros::<u8>(channels * pitch)?;
+                    let mut vs = stream.alloc_zeros::<u32>(channels)?;
+                    // SAFETY: checked shapes, disjoint driver allocations on
+                    // one stream, V is 16-byte aligned, scales are 4-byte
+                    // aligned raw FP32 words. Both launches cover exactly
+                    // channels*pitch bytes. DtoH completes before drop.
+                    unsafe {
+                        stream
+                            .launch_builder(&kernel)
+                            .arg(&v)
+                            .arg(&mut vf)
+                            .arg(&mut vs)
+                            .arg(&(n as u32))
+                            .arg(&2.25f32)
+                            .launch(launch)?;
+                    }
+                    Ok((stream.clone_dtoh(&vf)?, stream.clone_dtoh(&vs)?))
+                };
+                let scalar = pack(("sage_v_tail", config(128, 16, batch, 256)))?;
+                let vector = pack(value_kernel(shape))?;
+                assert_eq!(scalar.1, vector.1, "scale B={batch} N={n}");
+                assert_eq!(
+                    scalar.0.iter().zip(&vector.0).position(|(x, y)| x != y),
+                    None,
+                    "E4M3 B={batch} N={n}"
+                );
+            }
         }
         Ok(())
     }

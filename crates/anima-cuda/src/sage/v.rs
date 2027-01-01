@@ -1,6 +1,9 @@
 //! SM89 V transpose, per-channel scaling and E4M3 conversion.
 //! For sage_v_bf16, one CTA owns eight adjacent channels and one head. The 128/256 threads
 //! each cover a permuted packet of four tokens when N is 512/1024.
+//! sage_v_wide uses the same layout for N=2304/3952/4096. Launch one
+//! thread per four padded tokens (18/31/32 full warps respectively).
+//! Both vector entries require 16-byte input and 4-byte output alignment.
 //!
 //! sage_v_tail accepts any positive N up to i32::MAX-63 with the same ABI.
 //! Launch (128, 16, B) blocks of (256, 1, 1). Each block reads one channel
@@ -9,17 +12,41 @@
 use std::fmt::Write;
 
 pub fn ptx() -> String {
-    let mut s = String::from(
+    let mut s = String::new();
+    vector(&mut s, false);
+    vector(&mut s, true);
+    s.push_str(TAIL);
+    s
+}
+
+fn vector(s: &mut String, wide: bool) {
+    let (name, stride) = if wide {
+        ("sage_v_wide", 128)
+    } else {
+        ("sage_v_bf16", 32)
+    };
+    writeln!(s, "\n.visible .entry {name}(").unwrap();
+    s.push_str(
         r#"
-.visible .entry sage_v_bf16(
     .param .u64 v, .param .u64 out, .param .u64 scales,
     .param .u32 n, .param .f32 scale_max
 )
-{
-    .shared .align 4 .u32 warp_peaks[64];
+"#,
+    );
+    if wide {
+        s.push_str(".maxntid 1024, 1, 1\n");
+    }
+    writeln!(
+        s,
+        "{{\n    .shared .align 4 .u32 warp_peaks[{}];",
+        stride * 8 / 4
+    )
+    .unwrap();
+    s.push_str(
+        r#"
     .reg .pred %p, %zero;
     .reg .b16 %pair<2>;
-    .reg .u32 %b,%h,%d,%bh,%channel,%thread,%n,%warp,%sm,%addr;
+    .reg .u32 %b,%h,%d,%bh,%channel,%thread,%n,%warp,%sm,%addr,%pitch;
     .reg .u32 %a,%r,%j,%source,%maximum,%pack,%v<16>,%u<4>;
     .reg .u64 %input,%output,%scale,%ptr,%step;
     .reg .f32 %amax,%limit,%factor,%inv,%lo,%hi;
@@ -35,16 +62,37 @@ pub fn ptx() -> String {
     mad.lo.u32 %bh,%b,16,%h;
     mul.lo.u32 %d,%d,8;
     mad.lo.u32 %channel,%bh,128,%d;
-    mad.wide.u32 %output,%channel,%n,%output;
-    mad.wide.u32 %scale,%channel,4,%scale;
-    mad.wide.u32 %output,%thread,4,%output;
-    cvt.u64.u32 %step,%n;
+"#,
+    );
+    let pitch = if wide {
+        s.push_str("    mov.u32 %pitch,%ntid.x;\n    shl.b32 %pitch,%pitch,2;\n");
+        "%pitch"
+    } else {
+        "%n"
+    };
+    writeln!(s, "    mad.wide.u32 %output,%channel,{pitch},%output;").unwrap();
+    s.push_str(
+        "    mad.wide.u32 %scale,%channel,4,%scale;\n    mad.wide.u32 %output,%thread,4,%output;\n",
+    );
+    writeln!(s, "    cvt.u64.u32 %step,{pitch};").unwrap();
+    s.push_str(
+        r#"
 
     // Destination packet 4*t holds rows 16*(t/4)+2*(t%4)+{0,1,8,9}.
     and.b32 %j,%thread,3;
     and.b32 %source,%thread,0xfffffffc;
     shl.b32 %source,%source,2;
     mad.lo.u32 %source,%j,2,%source;
+"#,
+    );
+    if wide {
+        // The caller selects only whole 16-token packets. The final
+        // packet at 3952 is padding in every channel. Skip all four
+        // loads, but join the warp reductions and the block barrier.
+        s.push_str("    setp.ge.u32 %p,%source,%n;\n    @%p bra V_WIDE_PAD;\n");
+    }
+    s.push_str(
+        r#"
     mad.lo.u32 %r,%bh,%n,%source;
     mad.lo.u32 %r,%r,128,%d;
     mad.wide.u32 %ptr,%r,2,%input;
@@ -52,6 +100,17 @@ pub fn ptx() -> String {
     ld.global.v4.b32 {%v4,%v5,%v6,%v7},[%ptr+256];
     ld.global.v4.b32 {%v8,%v9,%v10,%v11},[%ptr+2048];
     ld.global.v4.b32 {%v12,%v13,%v14,%v15},[%ptr+2304];
+"#,
+    );
+    if wide {
+        s.push_str("    bra V_WIDE_JOIN;\nV_WIDE_PAD:\n");
+        for i in 0..16 {
+            writeln!(s, "    mov.u32 %v{i},0;").unwrap();
+        }
+        s.push_str("V_WIDE_JOIN:\n");
+    }
+    s.push_str(
+        r#"
 
     mov.u32 %sm,warp_peaks;
     shr.u32 %warp,%thread,5;
@@ -71,14 +130,33 @@ pub fn ptx() -> String {
             let prev = if j == 0 { "0" } else { "%maximum" };
             writeln!(s, "    max.u32 %maximum,{prev},%a;").unwrap();
         }
-        writeln!(s,"    redux.sync.max.u32 %maximum,%maximum,0xffffffff;\n    @%p st.shared.u32 [%addr+{}],%maximum;",d*32).unwrap();
+        writeln!(s,"    redux.sync.max.u32 %maximum,%maximum,0xffffffff;\n    @%p st.shared.u32 [%addr+{}],%maximum;",d*stride).unwrap();
     }
-    s.push_str(
-        r#"
-    bar.sync 0;
+    s.push_str("    bar.sync 0;\n");
+    if wide {
+        // Every warp reads all valid partials. Spare
+        // lanes duplicate slot zero (max is idempotent). A mask would
+        // miss valid slots for non-power-of-two warp counts.
+        s.push_str(
+            r#"
+    mov.u32 %warp,%ntid.x;
+    shr.u32 %warp,%warp,5;
+    and.b32 %a,%thread,31;
+    setp.lt.u32 %p,%a,%warp;
+    selp.u32 %a,%a,0,%p;
+"#,
+        );
+    } else {
+        s.push_str(
+            r#"
     shr.u32 %a,%n,7;
     sub.u32 %a,%a,1;
     and.b32 %a,%a,%thread;
+"#,
+        );
+    }
+    s.push_str(
+        r#"
     mad.lo.u32 %addr,%a,4,%sm;
     setp.eq.u32 %p,%thread,0;
     rcp.approx.ftz.f32 %inv,%limit;
@@ -102,7 +180,7 @@ pub fn ptx() -> String {
     // represent any contribution. Avoid zero times infinity before E4M3.
     setp.eq.ftz.f32 %zero, %lo, 0f00000000;
     @%zero mov.f32 %factor, 0f00000000;"#,
-            d * 32,
+            d * stride,
             d * 4
         )
         .unwrap();
@@ -131,8 +209,6 @@ pub fn ptx() -> String {
         s.push_str("    mov.b32 %pack,{%pair0,%pair1};\n    st.global.b32 [%output],%pack;\n    add.u64 %output,%output,%step;\n");
     }
     s.push_str("    ret;\n}\n");
-    s.push_str(TAIL);
-    s
 }
 
 const TAIL: &str = r#"
