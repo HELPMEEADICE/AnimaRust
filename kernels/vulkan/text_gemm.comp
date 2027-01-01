@@ -4,7 +4,8 @@ layout(local_size_x=16,local_size_y=16) in;
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
 layout(binding=1,std430) readonly buffer X { float x[]; };
 layout(binding=2,std430) readonly buffer W { float w[]; };
-layout(push_constant) uniform Params { uint m,n,k; };
+layout(binding=3,std430) readonly buffer Bias { float bias[]; };
+layout(push_constant) uniform Params { uint m,n,k,hasBias; };
 shared float lhs[16][17], rhs[64][17];
 void main(){
     uint tx=gl_LocalInvocationID.x, ty=gl_LocalInvocationID.y;
@@ -19,5 +20,8 @@ void main(){
             sum=fma(vec4(lhs[ty][z]),vec4(rhs[tx][z],rhs[tx+16][z],rhs[tx+32][z],rhs[tx+48][z]),sum);
         barrier();
     }
-    if(r<m)for(uint j=0;j<4;j++)if(c+tx+j*16<n)dst[r*n+c+tx+j*16]=sum[j];
+    if(r<m)for(uint j=0;j<4;j++)if(c+tx+j*16<n){
+        uint col=c+tx+j*16;
+        dst[r*n+col]=hasBias!=0 ? sum[j]+bias[col] : sum[j];
+    }
 }

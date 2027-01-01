@@ -8,7 +8,7 @@ version = "0.1.0-dev"
 anima-tensor = { path="../anima-tensor" }
 half = "2"
 anyhow = "1"
-cudarc = { version="0.19.10", default-features=false, features=["std","cublas","nvrtc","cuda-12060","dynamic-loading","f16"] }
+cudarc = { version="0.19.10", default-features=false, features=["std","cublas","cublaslt","nvrtc","cuda-12060","dynamic-loading","f16"] }
 
 
 [build-dependencies]

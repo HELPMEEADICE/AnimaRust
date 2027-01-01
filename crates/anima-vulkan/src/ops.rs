@@ -371,10 +371,19 @@ impl Backend for Vulkan {
             };
         }
         match op {
-            TextGemm { m, n, k } => {
+            TextGemm { m, n, k } | TextBiasGemm { m, n, k } => {
                 launch!(
                     "text_gemm",
-                    [m as u32, n as u32, k as u32, 0, 0, 0, 0, 0],
+                    [
+                        m as u32,
+                        n as u32,
+                        k as u32,
+                        u32::from(matches!(op, TextBiasGemm { .. })),
+                        0,
+                        0,
+                        0,
+                        0
+                    ],
                     [n.div_ceil(64) as u32, m.div_ceil(16) as u32, 1]
                 );
             }
@@ -719,6 +728,7 @@ impl Backend for Vulkan {
                     } => (7, stride, start, width, 0, 0, 0.),
                     RoundF16 => (9, 0, 0, 0, 0, 0, 0.),
                     TextGemm { .. }
+                    | TextBiasGemm { .. }
                     | HalfAttention { .. }
                     | HalfGelu
                     | HalfGemm { .. }

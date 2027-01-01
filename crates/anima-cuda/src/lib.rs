@@ -7,6 +7,7 @@ mod graph_test;
 mod profile;
 #[cfg(not(anima_embedded_ptx))]
 mod source;
+mod text_projection;
 use anima_tensor::{Backend, Op};
 use anyhow::{Result, bail, ensure};
 use cudarc::{
@@ -78,6 +79,7 @@ pub struct Cuda {
     profile: Option<Box<profile::Profile>>,
     stream: Arc<CudaStream>,
     blas: CudaBlas,
+    text_blas: std::cell::OnceCell<text_projection::TextBlas>,
     module: Arc<CudaModule>,
     sliced: bool,
     compensated: bool,
@@ -133,6 +135,7 @@ impl Cuda {
             profile: profile::Profile::open(&ctx)?,
             stream,
             blas,
+            text_blas: Default::default(),
             module,
             sparse_tail: std::env::var_os("ANIMA_CUDA_DENSE_KV").is_none(),
             compensated: ampere && std::env::var_os("ANIMA_CUDA_SIMT").is_none(),
@@ -575,6 +578,10 @@ impl Backend for Cuda {
                 shared_mem_bytes: 0,
             };
             match op {
+                TextBiasGemm { m, n, k } => {
+                    let _event = self.measure("cublaslt.sgemm_bias", Some(op), 0)?;
+                    self.text_projection(x, input(1)?, input(2)?, &mut out, [m, n, k])?;
+                }
                 TextGemm { m, n, k } => {
                     // SAFETY: validated packed row-major f32 arrays, interpreted
                     // as column-major transposes. Pointer guards and the BLAS

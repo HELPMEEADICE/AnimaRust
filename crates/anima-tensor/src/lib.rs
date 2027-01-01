@@ -43,6 +43,8 @@ pub enum Op {
     },
     /// X and W are both FP32, with FP32 output (Forge text encoder).
     TextGemm { m: usize, n: usize, k: usize },
+    /// FP32 X @ W.T with an FP32 bias of length n in the epilogue.
+    TextBiasGemm { m: usize, n: usize, k: usize },
     /// X[m,k] @ W[n,k].T
     Gemm { m: usize, n: usize, k: usize },
     /// X, GGML blocks as raw pairs of bytes (Q8_0 or K-quants).
@@ -230,6 +232,13 @@ impl Op {
             })
         };
         let (sizes, count) = match *self {
+            TextBiasGemm { m, n, k } => {
+                ensure!(
+                    len == product(&[m, n])?,
+                    "biased matrix output shape mismatch"
+                );
+                ([product(&[m, k])?, product(&[n, k])?, n], 3)
+            }
             TextGemm { m, n, k } | HalfGemm { m, n, k } | Gemm { m, n, k } => {
                 ensure!(len == product(&[m, n])?, "matrix output shape mismatch");
                 ([product(&[m, k])?, product(&[n, k])?, 0], 2)

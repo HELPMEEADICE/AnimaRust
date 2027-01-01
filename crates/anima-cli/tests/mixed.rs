@@ -102,10 +102,23 @@ fn matrices<B: Backend>(gpu: &B) -> Result<()> {
         let a = gpu.upload(&x)?;
         let b = gpu.upload(&w)?;
         let y = gpu.run(Op::TextGemm { m, n, k }, &[&a, &b], m * n)?;
+        let bias = wave(n, 105);
+        let op = Op::TextBiasGemm { m, n, k };
+        ensure!(
+            op.validate(&[(m * k, false), (n * k, false), (n - 1, false)], m * n)
+                .is_err(),
+            "truncated bias accepted"
+        );
+        let by = gpu.run(op, &[&a, &b, &gpu.upload(&bias)?], m * n)?;
+        let by = gpu.read(&by, m * n)?;
         for (i, actual) in gpu.read(&y, m * n)?.into_iter().enumerate() {
             let dot = (0..k)
                 .map(|j| f64::from(x[i / n * k + j]) * f64::from(w[i % n * k + j]))
                 .sum::<f64>();
+            ensure!(
+                (f64::from(by[i]) - dot - f64::from(bias[i % n])).abs() < 1e-5,
+                "biased FP32 GEMM at {i}"
+            );
             ensure!(
                 (f64::from(actual) - dot).abs() < 1e-5,
                 "FP32 GEMM at {i}: {actual} vs {dot}"

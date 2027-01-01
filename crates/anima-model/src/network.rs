@@ -336,6 +336,7 @@ impl<B: Backend> Network<B> {
         };
         ensure!(x.cols == k, "{name}: expected {k} features, got {}", x.cols);
         let text = name.starts_with("model.") || name.starts_with("llm_adapter.");
+        let mut biased = false;
         let result = if let Some(w) = self.merged.get(&name) {
             self.gemm(x, w, n)?
         } else if let Some(ty) = src.ggml(&name) {
@@ -388,7 +389,19 @@ impl<B: Backend> Network<B> {
                 let floats = stored.to_f32_vec();
                 self.gpu.upload(&floats)
             })?;
-            self.op(Op::TextGemm { m: x.rows, n, k }, &[&x.data, &w], x.rows, n)?
+            let bias = format!("{prefix}.bias");
+            if src.shape(&bias).is_some() {
+                let b = self.vector(&bias, n)?;
+                biased = true;
+                self.op(
+                    Op::TextBiasGemm { m: x.rows, n, k },
+                    &[&x.data, &w, &b],
+                    x.rows,
+                    n,
+                )?
+            } else {
+                self.op(Op::TextGemm { m: x.rows, n, k }, &[&x.data, &w], x.rows, n)?
+            }
         } else {
             let w = self.cached(&name, || {
                 if self.cpu_offload {
@@ -417,7 +430,11 @@ impl<B: Backend> Network<B> {
                 self.gemm(x, &w, n)?
             }
         };
-        let mut y = self.bias(result, prefix)?;
+        let mut y = if biased {
+            result
+        } else {
+            self.bias(result, prefix)?
+        };
         if let Some(layers) = self.adapters.get(&name) {
             for l in layers {
                 let delta = self.gemm(&self.gemm(x, &l.down, l.rank)?, &l.up, n)?;
