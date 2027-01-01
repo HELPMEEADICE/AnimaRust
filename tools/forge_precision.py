@@ -22,6 +22,145 @@ def write(path, payload):
     path.write_text(json.dumps(payload, default=str, ensure_ascii=False, indent=2) + "\n", "utf-8")
 
 
+class BlockInputs:
+    """Observe one complete first-step CFG batch without reconstructing intermediates."""
+
+    stages = ("self_attn", "cross_attn", "mlp")
+    block = "dit.blocks.0"
+
+    def __init__(self, diag):
+        if sys.byteorder != "little":
+            raise ValueError("--block-inputs requires little-endian raw tensors")
+        self.root = diag / "block"
+        self.root.mkdir()
+        self.active = False
+        self.pending = None
+        self.values = {}
+        self.inputs = {"dit.x_embedder": "x_embedder.in", "dit.t_embedder.1": "t_embedder.1.in"}
+        self.outputs = {"dit": "dit.out", self.block: "block0"}
+        for path in ("x_embedder.proj.0", "x_embedder", "t_embedder.0", "t_embedder.1.linear_1",
+                     "t_embedder.1.activation", "t_embedder.1.linear_2", "t_embedding_norm"):
+            self.outputs["dit." + path] = path
+        for stage in self.stages:
+            norm = self.block + ".layer_norm_" + stage
+            self.inputs[norm] = stage + ".residual"
+            self.outputs[norm] = stage + ".norm"
+            self.outputs[self.block + "." + stage] = stage + ".out"
+            for index in range(3):
+                path = f"{self.block}.adaln_modulation_{stage}.{index}"
+                self.outputs[path] = f"{stage}.modulation.{index}"
+            if stage == "mlp":
+                self.inputs[self.block + ".mlp.layer1"] = "mlp.layer1.in"
+                for layer in ("layer1", "activation", "layer2"):
+                    self.outputs[self.block + ".mlp." + layer] = "mlp." + layer
+            else:
+                for layer in ("q_proj", "k_proj", "v_proj", "output_proj"):
+                    name = stage + "." + layer
+                    self.inputs[self.block + "." + name] = name + ".in"
+                    self.outputs[self.block + "." + name] = name
+        # Self Q and K use a fused RMS/RoPE call, bypassing the norm modules.
+        # Their actual returned values come from the existing compute_qkv tap.
+        for key in "qkv":
+            self.outputs[f"{self.block}.cross_attn.{key}_norm"] = "cross_attn." + key
+
+    def retain(self, name, tensor):
+        if name in self.values:
+            raise ValueError(f"Duplicate block tensor {name}")
+        if tensor.shape[0] != (1 if name == "rope_emb" else 2):
+            raise ValueError(f"Unexpected batch for {name}: {tensor.shape}")
+        # Only keep references during sampling. In this Forge path all observed
+        # modulation, gate and residual operations are out-of-place.
+        self.values[name] = tensor
+
+    def begin(self, branch, args, kwargs):
+        if sorted(branch) != [0, 1] or self.values:
+            raise ValueError("--block-inputs requires a single merged first-step CFG batch")
+        self.cfg = list(branch)
+        self.active = True
+        for i, key in enumerate(("x", "timesteps", "context")):
+            self.retain(("latent", "t", "context")[i], args[i] if i < len(args) else kwargs[key])
+
+    def enter(self, path, args, kwargs):
+        if path == self.block:
+            self.retain("global", kwargs["adaln_lora_B_T_3D"])
+            self.retain("rope_emb", kwargs["rope_emb_L_1_1_D"])
+        if path in self.inputs:
+            self.retain(self.inputs[path], args[0])
+
+    def leave(self, path, result):
+        if path in self.outputs:
+            self.retain(self.outputs[path], result)
+        if path == "dit":
+            self.active = False
+        # Match each functional operation to the module just completed.
+        # This disambiguates Ada and gate addcmul even for a single token.
+        for stage in self.stages:
+            if path == self.block + ".adaln_modulation_" + stage:
+                self.pending = stage, "modulation"
+            elif path == self.block + ".layer_norm_" + stage:
+                self.pending = stage, "scale"
+            elif path == self.block + "." + stage:
+                self.pending = stage, "gate"
+
+    def dispatch(self, op, args, result):
+        if self.pending is None:
+            return
+        stage, kind = self.pending
+        if op == "aten.add.Tensor" and kind == "modulation":
+            self.retain(stage + ".modulation", result)
+        elif op == "aten.add.Tensor" and kind == "scale":
+            self.retain(stage + ".scale", args[0])
+            self.pending = stage, "ada"
+            return
+        elif op == "aten.addcmul.default" and kind == "ada":
+            self.retain(stage + ".shift", args[0])
+            self.retain(stage + ".scale_plus_one", args[2])
+            self.retain(stage + ".ada", result)
+        elif op == "aten.addcmul.default" and kind == "gate":
+            self.retain(stage + ".gate", args[1])
+            self.retain(stage + ".after_gate", result)
+        else:
+            return
+        self.pending = None
+
+    def finish(self, report):
+        import numpy as np
+        import torch
+
+        required = {"latent", "context", "t", "global", "rope_emb", "self_attn.q",
+                    "self_attn.k", "self_attn.v", *self.inputs.values(), *self.outputs.values()}
+        for stage in self.stages:
+            required.update(stage + "." + name for name in
+                            ("modulation", "shift", "scale", "scale_plus_one", "ada", "gate", "after_gate"))
+        if self.active or self.pending or set(self.values) != required:
+            raise ValueError(f"Incomplete first-step block capture: {required ^ set(self.values)}")
+        tensors = {}
+        for name, x in self.values.items():
+            if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+                raise ValueError(f"Unexpected block dtype for {name}: {x.dtype}")
+            cpu = x.detach().cpu().contiguous()
+            if not np.isfinite(cpu.float().numpy()).all():
+                raise ValueError(f"Non-finite first-step block tensor {name}")
+            data = cpu.view(torch.uint8).numpy().tobytes()
+            with (self.root / (name + ".bin")).open("xb") as f:
+                f.write(data)
+            tensors[name] = dict(dtype=str(x.dtype).removeprefix("torch."), shape=list(x.shape),
+                                 source_stride=list(x.stride()), bytes=len(data),
+                                 sha256=hashlib.sha256(data).hexdigest())
+        for left, right in (("self_attn.after_gate", "cross_attn.residual"),
+                            ("cross_attn.after_gate", "mlp.residual"), ("mlp.after_gate", "block0"),
+                            ("global", "t_embedder.1.linear_2")):
+            if tensors[left]["sha256"] != tensors[right]["sha256"]:
+                raise ValueError(f"Discontinuous block capture: {left} and {right}")
+        manifest = dict(step=1, cfg=self.cfg, profile=report["profile"], attention=report["attention"]["dit"],
+                        storage="little-endian contiguous, original dtype", tensors=tensors)
+        data = (json.dumps(manifest, indent=2) + "\n").encode()
+        with (self.root / "manifest.json").open("xb") as f:
+            f.write(data)
+        self.values.clear()
+        return dict(manifest="diag/block/manifest.json", sha256=hashlib.sha256(data).hexdigest())
+
+
 def load(forge, out, profile, files=FILES):
     start = time.perf_counter()
     root = Path.cwd()
@@ -114,6 +253,7 @@ def worker(a):
     layers, calls, kernels = {}, Counter(), {}
     step, branch, prefix = 0, [], ""
     stack = []
+    block_inputs = BlockInputs(diag) if a.block_inputs else None
     sage = None
     if a.sage:
         from backend import attention
@@ -175,6 +315,8 @@ def worker(a):
             result = func(*args, **(kwargs or {}))
             if sage and sage.active is not None:
                 sage.dispatch(str(func), args, result)
+            if block_inputs and block_inputs.active and stack and stack[-1] == block_inputs.block:
+                block_inputs.dispatch(str(func), args, result)
             if a.dispatch and (step <= 1 or step >= a.steps):
                 op = str(func)
                 if any(w in op for w in ("mm.", "addmm", "linear.", "conv2d", "conv3d", "layer_norm", "rms_norm", "convolution",
@@ -284,6 +426,8 @@ def worker(a):
         nonlocal step, branch
         branch = kwargs["transformer_options"]["cond_or_uncond"]
         batches.append(list(branch))
+        if block_inputs and len(batches) == 1:
+            block_inputs.begin(branch, args, kwargs)
         t = args[1] if len(args) > 1 else kwargs["timesteps"]
         times.append(t.tolist())
         if 0 in branch:
@@ -305,6 +449,8 @@ def worker(a):
             i = branch.index(0)
             save("rope", result[0][i:i + 1])
             for key, t in zip("qkv", result):
+                if block_inputs and block_inputs.active:
+                    block_inputs.retain("self_attn." + key, t)
                 save(key, t[i:i + 1], extra=True)
         return result
 
@@ -313,6 +459,8 @@ def worker(a):
     def observe_layer(path):
         def enter(m, args, kwargs):
             stack.append(path)
+            if block_inputs and block_inputs.active:
+                block_inputs.enter(path, args, kwargs)
             if path not in layers:
                 w = getattr(m, "weight", None)
                 layers[path] = dict(type=type(m).__qualname__, inputs=describe(args),
@@ -339,6 +487,8 @@ def worker(a):
             layers[path].setdefault("outputs", describe(result))
             if stack.pop() != path:
                 raise RuntimeError(path)
+            if block_inputs and block_inputs.active:
+                block_inputs.leave(path, result)
             if path.startswith("dit.") and step == 1 and 0 in branch:
                 i = branch.index(0)
                 if path.startswith("dit.blocks.") and path.count(".") == 2:
@@ -405,7 +555,7 @@ def worker(a):
         p.sampler_noise_scheduler_override = uniform
     shared.state.begin()
     try:
-        with (Calls() if a.dispatch or sage else nullcontext(),
+        with (Calls() if a.dispatch or sage or block_inputs else nullcontext(),
               sage.hook(attention, sage_scope) if sage else nullcontext()):
             result = processing.process_images(p)
     finally:
@@ -420,6 +570,8 @@ def worker(a):
     write(diag / "tensors.json", dict(shapes=extras, dtypes=dtypes))
     if sage:
         report["sage"] = sage.finish()
+    if block_inputs:
+        report["block_inputs"] = block_inputs.finish(report)
     if loras and not merged:
         raise RuntimeError("LoRA configured but no merged weight was observed")
     expected = {"noise", "pred", "neg_pred", "attn", "rope", "vae", "rgb"}
@@ -477,6 +629,8 @@ def main():
     parser.add_argument("--shift", type=float, default=1.0)
     parser.add_argument("--dispatch", action="store_true")
     parser.add_argument("--sage", action="store_true", help="Capture first self/cross SM89 SageAttention tensors")
+    parser.add_argument("--block-inputs", action="store_true",
+                        help="Capture both merged CFG branches at first-step DiT block 0 in native dtypes")
     parser.add_argument("--kernels", action="store_true")
     parser.add_argument("--serial", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -484,6 +638,8 @@ def main():
     a = parser.parse_args()
     if a.sage and (a.profile != "default" or not sys.dont_write_bytecode):
         parser.error("--sage requires python -I -B and --profile default")
+    if a.block_inputs and (a.serial or not sys.flags.isolated or not sys.dont_write_bytecode):
+        parser.error("--block-inputs requires python -I -B and merged CFG without --serial")
     if not math.isfinite(a.shift) or a.shift <= 0:
         parser.error("Shift must be positive and finite")
     a.forge, a.out = a.forge.resolve(), a.out.resolve()
@@ -497,6 +653,8 @@ def main():
     args = [item for key in ("model", "profile", "prompt", "negative", "seed", "width", "height", "steps", "shift")
             for item in ("--" + key, str(getattr(a, key)))]
     args += ["--" + key for key in ("dispatch", "kernels", "serial", "sage") if getattr(a, key)]
+    if a.block_inputs:
+        args.append("--block-inputs")
     for item in a.lora:
         path, strength = item.rsplit(":", 1)
         path = Path(path).resolve()
