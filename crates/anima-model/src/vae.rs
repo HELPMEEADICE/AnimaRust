@@ -15,6 +15,21 @@ const STD: [f32; 16] = [
 ];
 
 impl<B: Backend> Network<B> {
+    fn vae_residual(&self, x: &Mat<B>, y: &Mat<B>) -> Result<Mat<B>> {
+        if !self.plan.mixed_vae {
+            return self.add(x, y);
+        }
+        ensure!(
+            x.cols == y.cols && x.rows == y.rows,
+            "invalid VAE residual shape"
+        );
+        self.op(
+            Op::HalfAdd { width: x.len() },
+            &[&x.data, &y.data],
+            x.rows,
+            x.cols,
+        )
+    }
     fn conv(&self, x: &Mat<B>, p: &str, (h, w): (usize, usize), factor: usize) -> Result<Mat<B>> {
         let name = format!("{p}.weight");
         let vae = self.decoder();
@@ -50,7 +65,24 @@ impl<B: Backend> Network<B> {
             }
             self.gpu.weight(&buf)
         })?;
-        let finish = |y| self.rounded(self.bias(y, p)?, self.plan.mixed_vae);
+        let finish = |y: Mat<B>| {
+            if !self.plan.mixed_vae {
+                return self.bias(y, p);
+            }
+            // cuDNN returns a rounded FP16 convolution before the separate
+            // FP16 bias addition. Fuse the passes but keep both boundaries.
+            let bias = format!("{p}.bias");
+            if vae.shape(&bias).is_none() {
+                return self.unary(Op::RoundF16, &y);
+            }
+            let b = self.vector(&bias, y.cols)?;
+            self.op(
+                Op::HalfAdd { width: y.cols },
+                &[&y.data, &b],
+                y.rows,
+                y.cols,
+            )
+        };
         if r == 1 {
             return finish(self.gemm(x, &kernel, n)?);
         }
@@ -120,12 +152,11 @@ impl<B: Backend> Network<B> {
         let a = self.conv(&a, &format!("{p}.residual.2"), hw, 1)?;
         let a = self.act(&a, &format!("{p}.residual.3"))?;
         let a = self.conv(&a, &format!("{p}.residual.6"), hw, 1)?;
-        let result = if a.cols == x.cols {
-            self.add(&a, x)
+        if a.cols == x.cols {
+            self.vae_residual(&a, x)
         } else {
-            self.add(&a, &self.conv(x, &format!("{p}.shortcut"), hw, 1)?)
-        }?;
-        self.rounded(result, self.plan.mixed_vae)
+            self.vae_residual(&a, &self.conv(x, &format!("{p}.shortcut"), hw, 1)?)
+        }
     }
     fn spatial_attention(&self, x: &Mat<B>, hw: (usize, usize)) -> Result<Mat<B>> {
         self.gpu.profile_label("vae.attention");
@@ -158,10 +189,7 @@ impl<B: Backend> Network<B> {
             x.rows,
             x.cols,
         )?;
-        self.rounded(
-            self.add(x, &self.conv(&a, "decoder.middle.1.proj", hw, 1)?)?,
-            self.plan.mixed_vae,
-        )
+        self.vae_residual(x, &self.conv(&a, "decoder.middle.1.proj", hw, 1)?)
     }
     pub fn decode(&self, z: &[f32], mut h: usize, mut w: usize) -> Result<Vec<f32>> {
         self.gpu.profile_label("vae.input");

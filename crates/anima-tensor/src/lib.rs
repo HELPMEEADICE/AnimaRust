@@ -21,6 +21,9 @@ pub struct Capabilities {
 pub enum Op {
     /// Round to IEEE binary16, widen to f32 without changing the rounded value.
     RoundF16,
+    /// Convert both operands to binary16, broadcast the second operand,
+    /// add and round the result back to binary16, stored as f32.
+    HalfAdd { width: usize },
     /// Round input, compute exact GELU, return packed FP16.
     HalfGelu,
     /// X and W packed FP16, FP32 accumulation and output.
@@ -273,6 +276,13 @@ impl Op {
                 );
                 ([product(&[m, k])?, product(&[n, k])? / 2, n], 3)
             }
+            HalfAdd { width } => {
+                ensure!(
+                    width > 0 && len.is_multiple_of(width),
+                    "invalid FP16 broadcast"
+                );
+                ([len, width, 0], 2)
+            }
             Add { width, alpha } => {
                 ensure!(
                     width > 0 && len.is_multiple_of(width) && alpha.is_finite(),
@@ -465,6 +475,18 @@ mod tests {
             }
             .validate(&[], 256)
             .is_err()
+        );
+        for width in [0, 3, usize::MAX] {
+            assert!(
+                Op::HalfAdd { width }
+                    .validate(&[(8, false), (width, false)], 8)
+                    .is_err()
+            );
+        }
+        assert!(
+            Op::HalfAdd { width: 4 }
+                .validate(&[(8, false), (3, false)], 8)
+                .is_err()
         );
         assert!(Op::HalfGelu.validate(&[(5, false)], 5).is_err());
         let batched = |batch| Op::HalfAttention {

@@ -36,6 +36,20 @@ fn rounding<B: Backend>(gpu: &B) -> Result<()> {
     for (&x, y) in values.iter().zip(gpu.read(&result, values.len())?) {
         assert_eq!(round(x).to_bits(), y.to_bits(), "rounding {x}");
     }
+    let values = wave(3 * 193, 179);
+    let x = gpu.upload(&values)?;
+    for width in [3, values.len()] {
+        let bias = wave(width, 911);
+        let b = gpu.upload(&bias)?;
+        let out = gpu.run(Op::HalfAdd { width }, &[&x, &b], values.len())?;
+        for (i, y) in gpu.read(&out, values.len())?.into_iter().enumerate() {
+            assert_eq!(
+                round(round(values[i]) + round(bias[i % width])),
+                y,
+                "half add {i}"
+            );
+        }
+    }
     Ok(())
 }
 

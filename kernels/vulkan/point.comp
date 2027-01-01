@@ -59,6 +59,7 @@ void main() {
     }
 #else
     switch(op) {
+        case 10: dst[i]=half_round(half_round(x[i])+half_round(y[i%a])); break;
         case 9: dst[i]=half_round(x[i]); break;
         case 0: dst[i]=x[i]+alpha*y[i%a]; break;
         case 1: {

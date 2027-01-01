@@ -629,6 +629,20 @@ impl Backend for Cuda {
                         n as i32,
                     )?;
                 }
+                HalfAdd { width } => {
+                    let fun = self.module.load_function("half_add")?;
+                    let _event = self.measure("half_add", Some(op), 0)?;
+                    // SAFETY: validated f32 arrays of len, width, len on this
+                    // device, nonzero divisor. The launch guards both indices.
+                    // The engine stream orders reads, writes and deferred frees.
+                    s.launch_builder(&fun)
+                        .arg(x)
+                        .arg(input(1)?)
+                        .arg(&mut out)
+                        .arg(&(len as u32))
+                        .arg(&(width as u32))
+                        .launch(LaunchConfig::for_num_elems(len as u32))?;
+                }
                 RoundF16 => {
                     let fun = self.module.load_function("round_half")?;
                     let _event = self.measure("round_half", Some(op), 0)?;

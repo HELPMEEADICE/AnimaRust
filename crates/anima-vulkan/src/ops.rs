@@ -731,6 +731,7 @@ impl Backend for Vulkan {
                         start,
                         width,
                     } => (7, stride, start, width, 0, 0, 0.),
+                    HalfAdd { width } => (10, width, 0, 0, 0, 0, 0.),
                     RoundF16 => (9, 0, 0, 0, 0, 0, 0.),
                     TextGemm { .. }
                     | TextBiasGemm { .. }

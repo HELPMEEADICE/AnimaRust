@@ -2,6 +2,13 @@ extern "C" __global__ void round_half(const float *x,float *y,unsigned len) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<len)y[i]=half_round(x[i]);
 }
+extern "C" __global__ void half_add(const float *x,const float *bias,float *y,unsigned len,unsigned width) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<len) {
+        unsigned j=width==len ? i : i%width;
+        y[i]=half_round(half_round(x[i])+half_round(bias[j]));
+    }
+}
 extern "C" __global__ void packed_gelu(const float *x,unsigned short *y,unsigned len) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=len)return;
