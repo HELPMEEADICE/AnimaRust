@@ -1,0 +1,58 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#pragma use_vulkan_memory_model
+
+// Mixed DiT modulation only. One subgroup covers 16 output channels.
+// The host validates M=2 and (N,K)=(256,2048) or (6144,256).
+layout(local_size_x=32) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer X { vec4 x[]; };
+layout(binding=2,std430) readonly buffer W { uvec4 weights[]; };
+layout(push_constant) uniform Params { uint n, k; };
+#define A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define B coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define C coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+
+// At each K step store the two independent 16-wide rows consecutively.
+// A 16x16 load also reads the next seven steps as unused rows. Append
+// 14 rows (28 uvec4) so even the final load is entirely initialized.
+shared uvec4 lhs[128*4+28];
+uvec4 pack8(uint base) {
+    vec4 a=x[base], b=x[base+1];
+    return uvec4(packHalf2x16(a.xy),packHalf2x16(a.zw),
+                 packHalf2x16(b.xy),packHalf2x16(b.zw));
+}
+
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    for(uint i=lane;i<k/8;i+=32) {
+        uint p=(i/2)*4+i%2;
+        lhs[p]=pack8(2*i);
+        lhs[p+2]=pack8(k/4+2*i);
+    }
+    if(lane<28) lhs[k/4+lane]=uvec4(0);
+    barrier();
+
+    uint col=gl_WorkGroupID.x*16, stride=k/8;
+    C acc=C(0.0);
+    // Both K lengths contain whole groups of eight 16-channel fragments.
+    // Issue independent B loads first, preserving cooperative.comp's exact
+    // ascending K order and never reducing across subgroups or split tiles.
+    for(uint t=0;t<k/16;t+=8) {
+        B w[8];
+        [[unroll]] for(uint j=0;j<8;j++) {
+            coopMatLoad(w[j],weights,col*stride+(t+j)*2,stride,gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        [[unroll]] for(uint j=0;j<8;j++) {
+            A a;
+            coopMatLoad(a,lhs,(t+j)*4,2,gl_CooperativeMatrixLayoutRowMajor);
+            acc=coopMatMulAdd(a,w[j],acc);
+        }
+    }
+    // The host reserves 16 physical rows and exposes only the first two.
+    coopMatStore(acc,dst,col,n,gl_CooperativeMatrixLayoutRowMajor);
+}

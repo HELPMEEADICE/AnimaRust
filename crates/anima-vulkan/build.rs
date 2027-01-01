@@ -52,6 +52,7 @@ fn main() {
         "gemv",
         "cooperative",
         "cooperative128",
+        "mod2",
         "gelu128",
         "patch68",
         "attention",

@@ -170,3 +170,8 @@ A37 (`92b769a`) 深入原生 Sage 分支，`ANIMA_PROFILE` 支持按步拆分自
 基于同一 `v49.exe` 在 RTX 4080 SUPER 上只切换 `ANIMA_VK_FUSED_GELU`。标准版 512²、DPM++ 2M Normal、12 步、CFG 4、CPU 种子、显式 FP16、高显存。第二张的 Vulkan 时间戳中，336 次投影与 336 次 GELU 分别用时 212.11 和 51.49 ms。融合为 336 次 `gelu128` 后用时 213.60 ms。其他投影也出现波动，设备区间总和从 1374.83 增至 1393.12 ms。原始记录为 `artifacts/mp/profile-sage-vk49-{off,on}.json`，文件名沿用测试目录前缀，实际后端为 Vulkan。
 
 另在关闭时间戳后分进程执行，每次首图后预热三张，记录十张。[四轮热运行中位数](benchmark/vulkan-gelu-a49.csv)按关、开、开、关为 1612.370、1557.843、1580.718、1653.714 ms，两对分别缩短 54.53、73.00 ms，四轮首图 PNG 相同。分配池计入的峰值未变。原始结果为 `artifacts/mp/large/bench-sage-vk49abba-*`。设备限定和逐位验证见 [Vulkan](vulkan.md)。没有用这组 FP16 时间与 Forge 默认 BF16 相除。
+## A52 Vulkan 双行调制
+
+据 `artifacts/mp/profile-sage-vk52-mod2-{0,1}.json` 中的 Vulkan 时间戳，标准 512² 双分支 12 步的第二张图，DiT 的两种调制矩阵乘各调用 1,008 次。第一种从 58.672 降至 14.457 ms，第二种从 16.046 降至 9.222 ms。输出层另有 12 次同尺寸投影。开关仅作用于两个混合矩阵形状，其他投影保持原内核。
+
+[第一轮整图](benchmark/vulkan-mod2-a52.csv)仍使用标准 FP16、高显存、512²、DPM++ 2M、CFG 4、Shift 1、12 步，每进程首图后预热三次再计十次。关、开、开、关中位耗时为 1555.059、1607.088、1525.407 和 1573.486 ms。四份首图 PNG 哈希相同。两对结果方向不同。池中可复用分配大小改变，跟踪常驻增加 0.3125 MiB。首轮不支持默认开启。参考 [Vulkan 算子验证](vulkan.md)。

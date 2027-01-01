@@ -25,6 +25,85 @@ fn gelu128_shape(m: usize, n: usize, k: usize) -> bool {
     matches!(m, 512 | 768 | 1024 | 1536 | 2048) && (n, k) == (8192, 2048)
 }
 
+fn mod2_shape(m: usize, n: usize, k: usize) -> bool {
+    m == 2 && matches!((n, k), (256, 2048) | (6144, 256))
+}
+
+#[test]
+fn mod2_only_accepts_batched_modulation_shapes() {
+    assert!(mod2_shape(2, 256, 2048));
+    assert!(mod2_shape(2, 6144, 256));
+    for (m, n, k) in [
+        (1, 256, 2048),
+        (3, 6144, 256),
+        (2, 256, 256),
+        (2, 6144, 2048),
+        (2, 4096, 256),
+        (2, 2048, 2048),
+    ] {
+        assert!(!mod2_shape(m, n, k));
+    }
+}
+
+#[test]
+#[ignore = "requires ANIMA_VK_MOD2=1 and NVIDIA Vulkan cooperative matrices"]
+fn mod2_matches_cooperative_bits() -> Result<()> {
+    if std::env::var_os("ANIMA_VK_MOD2").is_none_or(|v| v != "1") {
+        eprintln!("SKIP mod2: set ANIMA_VK_MOD2=1 to test the experimental shader");
+        return Ok(());
+    }
+    let gpu = Vulkan::with_precision(0, false)?;
+    ensure!(
+        gpu.device.mod2,
+        "requested mod2 unavailable on {}",
+        gpu.device.name
+    );
+    let signal = |i: usize| {
+        let v = (i as u32).wrapping_mul(0x9e37_79b9);
+        let v = (v ^ (v >> 16)).wrapping_mul(0x85eb_ca6b);
+        (v as i32 >> 16) as f32 / 32768.
+    };
+    for (n, k) in [(256, 2048), (6144, 256)] {
+        // The two rows in normal CFG have identical time inputs. Distinct
+        // rows and endpoint selectors expose row aliasing and tail mistakes.
+        let mut input = (0..2 * k).map(signal).collect::<Vec<_>>();
+        input[0] = 1.;
+        input[k] = -2.;
+        input[k - 1] = -0.5;
+        input[2 * k - 1] = 0.25;
+        let mut weights = (0..n * k)
+            .map(|i| f16::from_f32(signal(i + 71)))
+            .collect::<Vec<_>>();
+        weights[..2 * k].fill(f16::ZERO);
+        weights[0] = f16::ONE;
+        weights[2 * k - 1] = f16::ONE;
+        let x = gpu.upload(&input)?;
+        let w = gpu.weight(&weights)?;
+        let args = [&x, &w];
+        let baseline = gpu.run(Op::Gemm { m: 2, n, k }, &args, 2 * n)?;
+        let candidate = gpu.run(Op::MixedGemm { m: 2, n, k }, &args, 2 * n)?;
+        // The two kernels reserve different physical row counts. Refuse to
+        // pass if both dispatches silently selected the generic pipeline.
+        ensure!(baseline.0.data.size == 64 * n as u64 * 4);
+        ensure!(candidate.0.data.size == 16 * n as u64 * 4);
+        let expected = gpu.read(&baseline, 2 * n)?;
+        let actual = gpu.read(&candidate, 2 * n)?;
+        assert_eq!(&actual[..2], &[1., -0.5]);
+        assert_eq!(&actual[n..n + 2], &[-2., 0.25]);
+        for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "mod2 N={n} K={k} at ({}, {})",
+                i / n,
+                i % n
+            );
+        }
+        eprintln!("mod2 N={n} K={k}: {} FP32 words matched", actual.len());
+    }
+    Ok(())
+}
+
 #[test]
 fn gelu128_requires_complete_dit_expansion_tiles() {
     for m in [512, 768, 1024, 1536, 2048] {
@@ -337,7 +416,9 @@ impl Backend for Vulkan {
             } else {
                 "packed FP16, FP32 accumulation"
             },
-            gemm: if self.device.gemm128 {
+            gemm: if self.device.mod2 {
+                "FP16 cooperative 128x128 on aligned dense GEMM / experimental mod2 for mixed [2,256,2048] and [2,6144,256] / FP32 accumulation"
+            } else if self.device.gemm128 {
                 "FP16 cooperative 128x128 on aligned dense GEMM / FP32 accumulation"
             } else if coop {
                 "FP16 cooperative 16x16x16 / generic FP32 accumulation"
@@ -557,6 +638,26 @@ impl Backend for Vulkan {
             inputs.push((buf.0.len, buf.0.kind == Kind::Half));
         }
         op.validate(&inputs, len)?;
+        if let MixedGemm { m, n, k } = op
+            && self.device.mod2
+            && mod2_shape(m, n, k)
+        {
+            // These two unsplit shapes have exactly two logical rows and
+            // N/16 complete tiles. A subgroup stores one 16x16 fragment,
+            // including 14 unused rows kept outside the logical result.
+            let out = self
+                .pool
+                .get_padded(&self.device, len, Kind::Float, 16 * n)?;
+            self.queue.borrow_mut().dispatch(
+                "mod2",
+                include_bytes!(concat!(env!("OUT_DIR"), "/mod2.spv")),
+                &[&out.0.data, &args[0].0.data, &args[1].0.data],
+                &[n as u32, k as u32, 0, 0, 0, 0, 0, 0],
+                [(n / 16) as u32, 1, 1],
+                Some(op),
+            )?;
+            return Ok(out);
+        }
         // The mixed output projection has its own split-K schedule. Keep it
         // independent from precise QKV and from quantized weights.
         let mixed_dense = matches!(op, MixedGemm { .. });

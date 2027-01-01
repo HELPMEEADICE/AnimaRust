@@ -146,6 +146,7 @@ pub(crate) struct Device {
     pub wide_subgroup32: bool,
     pub cooperative: bool,
     pub gemm128: bool,
+    pub mod2: bool,
     pub fused_gelu: bool,
     pub shuffle: bool,
     pub stream_attention: bool,
@@ -241,6 +242,13 @@ impl Device {
             && props.limits.max_compute_shared_memory_size >= 2 * 128 * 5 * 16
             && props.vendor_id == 0x10de
             && std::env::var_os("ANIMA_VULKAN_GEMM128").is_none_or(|v| v != "0");
+        // Use the existing NVIDIA mixed path gate. One 32-lane subgroup
+        // needs 8,640 shared bytes and the same FP16 x FP16 -> FP32 MMA.
+        let request_mod2 = std::env::var_os("ANIMA_VK_MOD2").is_some_and(|v| v == "1");
+        let mod2 = gemm128 && request_mod2;
+        if request_mod2 {
+            eprintln!("Vulkan ANIMA_VK_MOD2=1: enabled={mod2}, gemm128={gemm128}");
+        }
         // GELU converts the final FP32 fragment into a 16x16 FP16
         // accumulator for storage. The MMA instructions still use FP32.
         // Default only on the measured RTX 4080 SUPER. Other NVIDIA
@@ -289,6 +297,7 @@ impl Device {
             wide_subgroup32: subgroup32 && props.vendor_id != 0x8086,
             cooperative,
             gemm128,
+            mod2,
             fused_gelu,
             // The zero-stride cooperative broadcast is validated on NVIDIA.
             // Other vendors retain the shared-memory implementation.
