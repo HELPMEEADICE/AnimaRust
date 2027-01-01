@@ -109,6 +109,38 @@ fn packed<B: Backend>(gpu: &B) -> Result<()> {
     Ok(())
 }
 
+fn gemm_gelu<B: Backend>(gpu: &B) -> Result<()> {
+    // The first size forces the portable fallback. The second exercises
+    // the full Anima projection with a nontrivial FP16 rounding boundary.
+    for (m, n, k) in [(17, 64, 32), (512, 8192, 2048)] {
+        let mut x = vec![0f32; m * k];
+        let mut w = vec![f16::ZERO; n * k];
+        for (i, row) in x.chunks_exact_mut(k).enumerate() {
+            row[0] = (i % 97) as f32 / 16. - 3. + 1. / 32768.;
+            row[k / 2] = (i % 17) as f32 / 64.;
+            row[k - 1] = 1. / 2048.;
+        }
+        for (j, row) in w.chunks_exact_mut(k).enumerate() {
+            row[0] = f16::from_f32((j % 7) as f32 / 4. - 0.75);
+            row[k / 2] = f16::from_f32((j % 31) as f32 / 16. - 1.);
+            row[k - 1] = if j % 2 == 0 { f16::ONE } else { -f16::ONE };
+        }
+        let a = gpu.upload(&x)?;
+        let b = gpu.weight(&w)?;
+        let op = Op::GemmGelu { m, n, k };
+        let packed = gpu.run(op, &[&a, &b], m * n)?;
+        let y = gpu.run(Op::Gemm { m, n, k }, &[&a, &b], m * n)?;
+        let separate = gpu.run(Op::HalfGelu, &[&y], m * n)?;
+        // Flatten into 64-wide rows to avoid an 8192 x 8192 identity.
+        let actual = unpack(gpu, &packed, m * n / 64, 64)?;
+        let expected = unpack(gpu, &separate, m * n / 64, 64)?;
+        for (i, (&got, want)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(got.to_bits(), want.to_bits(), "{op:?} at {i}");
+        }
+    }
+    Ok(())
+}
+
 fn matrices<B: Backend>(gpu: &B) -> Result<()> {
     for (m, n, k) in [(17, 67, 33), (65, 64, 96)] {
         let x = wave(m * k, 134);
@@ -476,6 +508,7 @@ fn exercise<B: Backend>(gpu: B) -> Result<()> {
     rounding(&gpu)?;
     packed(&gpu)?;
     matrices(&gpu)?;
+    gemm_gelu(&gpu)?;
     text_rotary(&gpu)?;
     half_rotary(&gpu)?;
     modulation(&gpu)?;

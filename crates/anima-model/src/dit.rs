@@ -156,12 +156,13 @@ impl<B: Backend> Network<B> {
                         }
                         _ => {
                             self.gpu.profile_label("dit.mlp");
-                            let first = self.linear(&y, &format!("{p}.layer1"))?;
+                            let first = format!("{p}.layer1");
                             let second = format!("{p}.layer2");
                             let act = if self.packed_mlp(&second) {
-                                self.unary(Op::HalfGelu, &first)?
+                                self.packed_gelu(&y, &first)?
                             } else {
-                                self.unary(Op::Gelu, &self.rounded(first, mixed)?)?
+                                let projected = self.linear(&y, &first)?;
+                                self.unary(Op::Gelu, &self.rounded(projected, mixed)?)?
                             };
                             self.linear(&act, &second)?
                         }

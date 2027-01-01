@@ -4,6 +4,7 @@ mod attention;
 mod ggml;
 #[cfg(test)]
 mod graph_test;
+mod mlp;
 mod profile;
 #[cfg(not(anima_embedded_ptx))]
 mod source;
@@ -79,6 +80,8 @@ pub struct Cuda {
     profile: Option<Box<profile::Profile>>,
     stream: Arc<CudaStream>,
     blas: CudaBlas,
+    mlp_blas: std::cell::OnceCell<CudaBlas>,
+    compact_mlp: bool,
     lt_blas: std::cell::OnceCell<text_projection::LtBlas>,
     module: Arc<CudaModule>,
     sliced: bool,
@@ -115,7 +118,8 @@ impl Cuda {
         // Keep event tracking enabled, including for pinned host transfers.
         let stream = ctx.new_stream()?;
         let blas = CudaBlas::new(stream.clone())?;
-        let ampere = ctx.compute_capability()?.0 >= 8;
+        let sm = ctx.compute_capability()?;
+        let ampere = sm.0 >= 8;
         #[cfg(anima_embedded_ptx)]
         let ptx = Ptx::from_src(if ampere {
             include_str!(concat!(env!("OUT_DIR"), "/compute_80.ptx"))
@@ -135,6 +139,9 @@ impl Cuda {
             profile: profile::Profile::open(&ctx)?,
             stream,
             blas,
+            mlp_blas: Default::default(),
+            compact_mlp: ampere
+                && std::env::var_os("ANIMA_CUDA_MLP16").map_or(sm == (8, 9), |v| v == "1"),
             lt_blas: Default::default(),
             module,
             sparse_tail: std::env::var_os("ANIMA_CUDA_DENSE_KV").is_none(),
@@ -279,7 +286,11 @@ impl Backend for Cuda {
             native_bf16: false,
             gemm: "cuBLAS GemmEx FP16 x FP16 -> FP32",
             dense_text: "cuBLAS SGEMM and cuBLASLt FP32 bias epilogue (1 MiB)",
-            packed_mlp: "cuBLASLt FP16 x FP16 -> FP32 (zero workspace on M>=1024 N=2048 K=8192), GemmEx otherwise",
+            packed_mlp: if self.compact_mlp {
+                "MLP1 dense eligible M: GemmEx FP16 x FP16, strict FP32 reduction -> FP16 + in-place erf GELU, FP32 output otherwise. MLP2 cuBLASLt FP16 x FP16 -> FP32 (zero workspace on M>=1024 N=2048 K=8192), GemmEx otherwise"
+            } else {
+                "cuBLASLt FP16 x FP16 -> FP32 (zero workspace on M>=1024 N=2048 K=8192), GemmEx otherwise"
+            },
             attention: if mma {
                 "compensated TF32"
             } else if self.sliced {
@@ -505,6 +516,16 @@ impl Backend for Cuda {
             self.check(b)?;
         }
         op.validate(&args.iter().map(|b| b.data.spec()).collect::<Vec<_>>(), len)?;
+        if let GemmGelu { m, n, k } = op {
+            if !self.compact_mlp || !mlp::supported(m, n, k) {
+                let y = self.run(Gemm { m, n, k }, args, len)?;
+                return self.run(HalfGelu, &[&y], len);
+            }
+            let Data::Half(w) = &args[1].data else {
+                bail!("expected half weights")
+            };
+            return self.gemm_gelu(args[0].float()?, w, [m, n, k]);
+        }
         // SAFETY: Op::validate bounded every index to i32. Packed pairs have
         // even channel counts and naturally aligned CUDA allocations. Inputs
         // are kept alive on the only stream through launch. RAII frees each

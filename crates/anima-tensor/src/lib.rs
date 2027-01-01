@@ -28,6 +28,9 @@ pub enum Op {
     HalfAdd { width: usize },
     /// Round input, compute exact GELU, return packed FP16.
     HalfGelu,
+    /// FP32 X rounded to FP16, packed FP16 W, FP32 accumulation.
+    /// Round X @ W.T to FP16 before exact GELU, then return packed FP16.
+    GemmGelu { m: usize, n: usize, k: usize },
     /// X and W packed FP16, FP32 accumulation and output.
     HalfGemm { m: usize, n: usize, k: usize },
     /// Equal-head noncausal tiled SDPA with low precision multiplicands.
@@ -244,8 +247,14 @@ impl Op {
                 );
                 ([product(&[m, k])?, product(&[n, k])?, n], 3)
             }
-            TextGemm { m, n, k } | HalfGemm { m, n, k } | Gemm { m, n, k } => {
+            TextGemm { m, n, k }
+            | HalfGemm { m, n, k }
+            | GemmGelu { m, n, k }
+            | Gemm { m, n, k } => {
                 ensure!(len == product(&[m, n])?, "matrix output shape mismatch");
+                if matches!(self, GemmGelu { .. }) {
+                    ensure!(len.is_multiple_of(2), "packed GELU needs complete pairs");
+                }
                 ([product(&[m, k])?, product(&[n, k])?, 0], 2)
             }
             Ggml { m, n, k, ty } => {
@@ -413,7 +422,11 @@ impl Op {
                         == (matches!(self, HalfGemm { .. })
                             || matches!(
                                 self,
-                                Gemm { .. } | Int8 { .. } | Fp8 { .. } | Ggml { .. }
+                                Gemm { .. }
+                                    | GemmGelu { .. }
+                                    | Int8 { .. }
+                                    | Fp8 { .. }
+                                    | Ggml { .. }
                             ) && i == 1),
                 "operand {i} size/type mismatch for {self:?}, expected at least {} elements, got {size}",
                 sizes[i]
@@ -446,6 +459,34 @@ mod tests {
             op.validate(&[(512, false), (128, true), (256, false)], 512)
                 .is_err()
         );
+    }
+    #[test]
+    fn gemm_gelu_bounds() {
+        let op = Op::GemmGelu { m: 2, n: 3, k: 4 };
+        let valid = [(8, false), (12, true)];
+        assert!(op.validate(&valid, 6).is_ok());
+        assert!(op.validate(&valid, 4).is_err());
+        assert!(op.validate(&valid[..1], 6).is_err());
+        for bad in [
+            [(8, true), (12, true)],
+            [(8, false), (12, false)],
+            [(7, false), (12, true)],
+            [(8, false), (11, true)],
+        ] {
+            assert!(op.validate(&bad, 6).is_err());
+        }
+        assert!(
+            Op::GemmGelu { m: 1, n: 3, k: 4 }
+                .validate(&valid, 3)
+                .is_err()
+        );
+        for k in [0, i32::MAX as usize, usize::MAX] {
+            assert!(
+                Op::GemmGelu { m: 2, n: 3, k }
+                    .validate(&[(usize::MAX, false), (usize::MAX, true)], 6)
+                    .is_err()
+            );
+        }
     }
     #[test]
     fn mixed_bounds() {

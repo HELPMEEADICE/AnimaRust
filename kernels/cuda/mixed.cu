@@ -9,11 +9,23 @@ extern "C" __global__ void half_add(const float *x,const float *bias,float *y,un
         y[i]=half_round(half_round(x[i])+half_round(bias[j]));
     }
 }
+__device__ __forceinline__ unsigned short gelu_bits(float v) {
+    return half_bits(.5f*v*(1.f+erff(v*.7071067811865475f)));
+}
 extern "C" __global__ void packed_gelu(const float *x,unsigned short *y,unsigned len) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=len)return;
-    float v=half_round(x[i]);
-    y[i]=half_bits(.5f*v*(1.f+erff(v*.7071067811865475f)));
+    if(i<len)y[i]=gelu_bits(half_round(x[i]));
+}
+// The GEMM epilogue already rounded each accumulator once. Each thread
+// exclusively owns one aligned pair of halves through the in-place update.
+extern "C" __global__ void gelu_inplace(unsigned *words,unsigned count) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count)return;
+    unsigned bits=words[i];
+    float a,b;
+    asm("cvt.f32.f16 %0,%1;" : "=f"(a) : "h"((unsigned short)bits));
+    asm("cvt.f32.f16 %0,%1;" : "=f"(b) : "h"((unsigned short)(bits>>16)));
+    words[i]=unsigned(gelu_bits(a))|(unsigned(gelu_bits(b))<<16);
 }
 extern "C" __global__ void packed_col(const float *x,unsigned *y,unsigned pairs,
         int h,int w,int c,int factor,int offset) {

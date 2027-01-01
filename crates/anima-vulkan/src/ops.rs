@@ -363,6 +363,12 @@ impl Backend for Vulkan {
             inputs.push((buf.0.len, buf.0.kind == Kind::Half));
         }
         op.validate(&inputs, len)?;
+        if let GemmGelu { m, n, k } = op {
+            // Preserve the cooperative/SIMT dispatch and the explicit FP16
+            // rounding point in the existing packed GELU shader.
+            let y = self.run(Gemm { m, n, k }, args, len)?;
+            return self.run(HalfGelu, &[&y], len);
+        }
         if let RmsRope { heads, dim } | HalfRmsRope { heads, dim } = op
             && !self.device.shuffle
         {
@@ -847,6 +853,7 @@ impl Backend for Vulkan {
                     | TextBiasGemm { .. }
                     | HalfAttention { .. }
                     | HalfGelu
+                    | GemmGelu { .. }
                     | HalfGemm { .. }
                     | HalfIm2Col { .. }
                     | Gemm { .. }

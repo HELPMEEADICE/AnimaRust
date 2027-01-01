@@ -337,6 +337,12 @@ impl<B: Backend> Network<B> {
         })
     }
     pub fn linear(&self, x: &Mat<B>, prefix: &str) -> Result<Mat<B>> {
+        self.project(x, prefix, false)
+    }
+    pub fn packed_gelu(&self, x: &Mat<B>, prefix: &str) -> Result<Mat<B>> {
+        self.project(x, prefix, true)
+    }
+    fn project(&self, x: &Mat<B>, prefix: &str, activate: bool) -> Result<Mat<B>> {
         let name = format!("{prefix}.weight");
         let src = self.source(&name);
         let &[n, k] = src
@@ -362,7 +368,21 @@ impl<B: Backend> Network<B> {
             }
             self.op(Op::TextGemm { m: x.rows, n, k }, &[&x.data, w], x.rows, n)
         };
+        // Bias and online LoRA deltas must be applied before the only
+        // round to FP16. Merged dense weights have already absorbed deltas.
+        let compact = activate
+            && self.plan.mixed_dit
+            && self.plan.packed
+            && !self.plan.quantized
+            && prefix.ends_with(".mlp.layer1")
+            && (n, k) == (8192, 2048)
+            && !self.adapters.contains_key(&name)
+            && src.shape(&format!("{prefix}.bias")).is_none();
+        let gelu = |w: &B::Buf| self.op(Op::GemmGelu { m: x.rows, n, k }, &[&x.data, w], x.rows, n);
         let result = if let Some(w) = self.merged.get(&name) {
+            if compact {
+                return gelu(w);
+            }
             if text && self.plan.float_text {
                 project_text(w, &mut biased)?
             } else if self.packed_mlp(prefix) {
@@ -443,6 +463,9 @@ impl<B: Backend> Network<B> {
                     self.gpu.weight(&scratch)
                 }
             })?;
+            if compact {
+                return gelu(&w);
+            }
             if self.packed_mlp(prefix) {
                 self.op(Op::HalfGemm { m: x.rows, n, k }, &[&x.data, &w], x.rows, n)?
             } else {
@@ -467,6 +490,9 @@ impl<B: Backend> Network<B> {
                     n,
                 )?;
             }
+        }
+        if activate {
+            return self.unary(Op::HalfGelu, &y);
         }
         self.rounded(
             y,
