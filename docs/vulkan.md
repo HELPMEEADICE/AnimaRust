@@ -147,3 +147,5 @@ A55 在通过能力检查的 RTX 4080 SUPER 上默认启用双行调制。其他
 用 `ANIMA_VK_ROUND_GEMM=1` 让协作矩阵 128×128 shader 在完成 FP32 累加后对寄存器里的结果逐个调用同一 half_round，再按 FP32 写回。只允许形状 2048³、无偏置、无待加增量、稠密混合 DiT 的注意力投影。普通投影、未命中形状、不支持该特性的设备和 Precise 保留原路径。开启后日志和 JSON 报告能力，实际调用次数以时间戳为准。
 
 实卡 `round128_matches_separate_fp32_bits` 覆盖舍入中点、正负零、次正规数、溢出边界和密集归约，4,194,304 个 FP32 结果与两次 dispatch 逐位一致。日志在 `artifacts/mp/vkround-unit-a54.log`。独立自由采样 `artifacts/mp/large/vkround-a54` 覆盖标准和 2.9B DPM++ 2M 及长提示两种求解器。232 项达标，224 项和全部 48 步 latent 逐字节相同，232 项误差与 A50 一致。详见[整图性能](performance-optimization.md)。
+A57 同时启用双行调制和 round128，在 `artifacts/mp/large/vkround-a57` 逐一确认四份 CLI 报告包含两个内核。232 项达标、224 项逐字节一致，48 步 latent 全部逐字节一致。整份指标 CSV 与单独启用 round128 的 A54 相同，各行也与 A50 对应样例一致。
+A58 起仅在 RTX 4080 SUPER（10de:2702）的混合投影上默认启用 round128。可用 `ANIMA_VK_ROUND_GEMM=0` 保留独立舍入。其他具备相同协作矩阵能力的 NVIDIA 设备仍需显式选择。两轮配对数据见[性能记录](performance-optimization.md)。

@@ -257,9 +257,14 @@ impl Device {
         }
         // This variant rounds the accumulator in registers and stores
         // widened FP32 values. It needs no FP16 accumulator store support.
-        let request_round = std::env::var_os("ANIMA_VK_ROUND_GEMM").is_some_and(|v| v == "1");
-        let round_gemm = gemm128 && request_round;
-        if request_round {
+        // The measured default is specific to RTX 4080 SUPER. Other
+        // supported NVIDIA devices retain a capability-checked opt-in.
+        let request_round = std::env::var_os("ANIMA_VK_ROUND_GEMM");
+        let round_gemm = gemm128
+            && request_round
+                .as_ref()
+                .map_or(props.device_id == 0x2702, |v| v == "1");
+        if request_round.is_some_and(|v| v == "1") {
             eprintln!("Vulkan ANIMA_VK_ROUND_GEMM=1: enabled={round_gemm}, gemm128={gemm128}");
         }
         // GELU converts the final FP32 fragment into a 16x16 FP16

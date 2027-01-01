@@ -105,13 +105,13 @@ fn mod2_matches_cooperative_bits() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires ANIMA_VK_ROUND_GEMM=1 and NVIDIA Vulkan cooperative matrices"]
+#[ignore = "requires NVIDIA cooperative matrices, opt in with ANIMA_VK_ROUND_GEMM=1 outside 0x2702"]
 fn round128_matches_separate_fp32_bits() -> Result<()> {
-    if std::env::var_os("ANIMA_VK_ROUND_GEMM").is_none_or(|v| v != "1") {
-        eprintln!("SKIP round128: set ANIMA_VK_ROUND_GEMM=1 to test the experimental shader");
+    let gpu = Vulkan::with_precision(0, false)?;
+    if !gpu.device.round_gemm && std::env::var_os("ANIMA_VK_ROUND_GEMM").is_none_or(|v| v != "1") {
+        eprintln!("SKIP round128: not enabled on {}", gpu.device.name);
         return Ok(());
     }
-    let gpu = Vulkan::with_precision(0, false)?;
     let [m, n, k] = [2048usize; 3];
     let signal = |i: usize| {
         let v = (i as u32).wrapping_mul(0x9e37_79b9);
@@ -496,9 +496,9 @@ impl Backend for Vulkan {
                 "packed FP16, FP32 accumulation"
             },
             gemm: if self.device.round_gemm && self.device.mod2 {
-                "FP16 cooperative 128x128 on aligned dense GEMM / mod2 for mixed [2,256,2048] and [2,6144,256] / experimental round128 for dense 2048^3 / FP32 accumulation"
+                "FP16 cooperative 128x128 on aligned dense GEMM / mod2 for mixed [2,256,2048] and [2,6144,256] / round128 for dense 2048^3 / FP32 accumulation"
             } else if self.device.round_gemm {
-                "FP16 cooperative 128x128 on aligned dense GEMM / experimental round128 for dense 2048^3 / FP32 accumulation"
+                "FP16 cooperative 128x128 on aligned dense GEMM / round128 for dense 2048^3 / FP32 accumulation"
             } else if self.device.mod2 {
                 "FP16 cooperative 128x128 on aligned dense GEMM / mod2 for mixed [2,256,2048] and [2,6144,256] / FP32 accumulation"
             } else if self.device.gemm128 {
