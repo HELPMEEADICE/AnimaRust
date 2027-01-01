@@ -189,6 +189,9 @@ impl<B: Backend> Network<B> {
         self.adapters = adapters;
         Ok(())
     }
+    pub fn has_lora(&self) -> bool {
+        !self.adapters.is_empty() || !self.merged.is_empty()
+    }
     pub fn clear_cache(&self) {
         self.cache.borrow_mut().clear();
     }

@@ -28,7 +28,7 @@ pub enum Attention {
     Auto,
     Fp16,
     Reference,
-    /// Experimental SM89 BF16 pipeline. This is never selected implicitly.
+    /// Require the SM89 BF16 pipeline even when Auto would otherwise fall back.
     Sage,
 }
 impl FromStr for Attention {
@@ -65,6 +65,8 @@ pub struct Plan {
     pub source_text_weights: bool,
     pub half_attention: bool,
     pub sage: bool,
+    /// Automatic selection is resolved against the model and the request.
+    pub auto_fallback: Option<&'static str>,
     pub allow_cfg_batch: bool,
     pub packed: bool,
     pub quantized: bool,
@@ -122,6 +124,7 @@ impl PrecisionPolicy {
             mixed_vae,
             half_attention,
             sage,
+            auto_fallback: None,
             allow_cfg_batch: sage || (half_attention && !self.serial_cfg),
             float_text: text == Precision::Auto,
             source_text_weights: self.source_text_weights || sage,
@@ -146,14 +149,14 @@ impl Plan {
                 "cross_kv": "per-request INT8 K, FP8 V and FP32 scales, invalidated before each conditioning upload",
                 "gemm_plan": "TN, first heuristic, 32 MiB per session, beta=0 full overwrite",
                 "attention": "SageAttention 2 SM89, per-thread INT8 QK, E4M3FN PV with FP16 tile and FP32 accumulation",
-                "vae": "BF16 tiled im2col and cuBLASLt, FP32 accumulation (no split-K), BF16 bias and residual",
+                "vae": "BF16 implicit MMA stem, tiled im2col and cuBLASLt (no split-K), FP32 accumulation and RGB FMA, BF16 bias and residual",
                 "vae_attention": "BF16 Tensor Core SDPA, FP32 online softmax and accumulation",
                 "residual": "bf16", "normalization": "fp32 reduction, bf16 output",
                 "sampler": "fp32", "cfg": "two batched branches", "resolution": [512, 512],
                 "condition_rows": 512, "quantized": false, "quantization": null,
                 "fallback": null, "packed_mlp_kernel": null, "packed_gelu_col": false,
                 "memory_accounting": "Backend tracked live and peak plus current Sage resident bytes. Includes both persistent Lt workspaces. Excludes transient Sage activations and kernel allocation peaks.",
-                "differences": "Experimental 28-block BF16 pipeline. VAE convolution and SDPA reduction order can differ from Forge."
+                "differences": "SM89 BF16, 28 blocks. Convolution and SDPA equivalence verified only for the tested driver, weights, shapes and requests."
             });
         }
         serde_json::json!({
@@ -173,7 +176,7 @@ impl Plan {
             "sage":false, "accelerated_bf16":false, "native_bf16_available":c.native_bf16,
             "vae_attention":"fp32",
             "text_projection":if self.float_text {"fp32 dense; quantized matrices and online adapter deltas use FP16 products"} else {"fp16 products"},
-            "fallback":(self.mixed_dit && !self.half_attention).then_some(if c.half_attention {"requested reference attention"} else {"device lacks enabled FP16 SDPA"}),
+            "fallback":self.auto_fallback.or_else(|| (self.mixed_dit && !self.half_attention).then_some(if c.half_attention {"requested reference attention"} else {"device lacks enabled FP16 SDPA"})),
             "quantization":self.quantized.then_some("packed storage, FP16 products, FP32 accumulation"),
             "differences":if self.mixed_dit {
                 "Forge FP16 / PyTorch comparison profile. No SageAttention INT8/FP8. FP32 VAE attention and inter-op storage. Numerical differences possible."
@@ -186,7 +189,7 @@ impl Plan {
 mod tests {
     use super::*;
     #[test]
-    fn sage_is_explicit_and_requires_the_complete_profile() {
+    fn requesting_sage_requires_the_complete_profile() {
         let caps = Capabilities {
             native_bf16: true,
             half_attention: true,

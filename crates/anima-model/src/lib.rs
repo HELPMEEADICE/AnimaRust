@@ -109,7 +109,17 @@ pub struct AdapterReport {
     pub unmatched: Vec<String>,
     pub errors: Vec<String>,
 }
+/// The two plans share only immutable source mappings. The active plan
+/// owns all device weights, conditioning and request-specific K/V buffers.
+struct AdaptiveSage {
+    base: Plan,
+    mixed: Plan,
+    model: PathBuf,
+    vae: PathBuf,
+}
+
 pub struct Engine<B: Backend> {
+    adaptive: Option<AdaptiveSage>,
     // Drop backend-specific resources before releasing their owning backend.
     sage: Option<Box<dyn SagePipeline>>,
     net: Network<B>,
@@ -162,6 +172,50 @@ impl<B: Backend> Engine<B> {
         };
         net.cpu_offload = memory == Memory::CpuOffload;
         net.stream = matches!(memory, Memory::Low | Memory::CpuOffload);
+        let adaptive = if policy.mode == Precision::Auto
+            && policy.attention == Attention::Auto
+            && policy.dit.unwrap_or_default() == Precision::Auto
+            && policy.text.unwrap_or_default() == Precision::Auto
+            && policy.vae.unwrap_or_default() == Precision::Auto
+        {
+            let reason = if !net.plan.caps.native_bf16 {
+                Some("SM89 Sage unavailable on this backend or device")
+            } else if policy.serial_cfg {
+                Some("Sage requires batched CFG")
+            } else if memory != Memory::High {
+                Some("Sage requires high memory mode")
+            } else if net.dit.blocks("blocks.") != 28
+                || net.plan.quantized
+                || net.te().is_quantized()
+                || net.decoder().is_quantized()
+                || ![&net.dit, net.te(), net.decoder()].into_iter().all(|w| {
+                    w.names()
+                        .all(|key| matches!(w.bf16_bytes(key), Ok(Some(_))))
+                })
+                || net.dit.names().any(unsupported_sage_bias)
+            {
+                Some("Sage requires the standard dense BF16 components")
+            } else {
+                None
+            };
+            net.plan.auto_fallback = reason;
+            if reason.is_some() {
+                None
+            } else {
+                Some(AdaptiveSage {
+                    base: net.plan,
+                    mixed: PrecisionPolicy {
+                        attention: Attention::Sage,
+                        ..policy
+                    }
+                    .resolve(net.plan.caps, false)?,
+                    model: model.canonicalize()?,
+                    vae: vae.unwrap_or(model).canonicalize()?,
+                })
+            }
+        } else {
+            None
+        };
         let sage = if net.plan.sage {
             ensure!(
                 memory == Memory::High,
@@ -177,25 +231,15 @@ impl<B: Backend> Engine<B> {
                 !net.te().is_quantized() && !net.decoder().is_quantized(),
                 "SageAttention does not support quantized components"
             );
-            for key in net.dit.names().filter(|s| s.ends_with(".bias")) {
-                ensure!(
-                    ![
-                        "blocks.",
-                        "x_embedder.",
-                        "t_embedder.",
-                        "t_embedding_norm.",
-                        "final_layer."
-                    ]
-                    .iter()
-                    .any(|prefix| key.starts_with(prefix)),
-                    "SageAttention does not implement DiT bias {key}"
-                );
+            if let Some(key) = net.dit.names().find(|s| unsupported_sage_bias(s)) {
+                anyhow::bail!("SageAttention does not implement DiT bias {key}");
             }
             Some(net.gpu.sage_pipeline(model, vae.unwrap_or(model))?)
         } else {
             None
         };
         Ok(Self {
+            adaptive,
             sage,
             net,
             tokenizers: Tokenizers::new()?,
@@ -203,14 +247,74 @@ impl<B: Backend> Engine<B> {
             conditions: Vec::new(),
         })
     }
+    /// Resolve the actual per-request plan before benchmarking or logging.
+    /// Generation also does this automatically, including after adapter changes.
+    pub fn prepare_precision(&mut self, req: &Request) -> Result<Plan> {
+        if self.adaptive.is_some() {
+            let reason = if self.net.has_lora() {
+                Some("Sage does not support adapters")
+            } else if (req.width, req.height) != (512, 512) {
+                Some("Sage requires a 512x512 request")
+            } else if req.cfg == 1. {
+                Some("Sage requires two CFG branches")
+            } else if req.sampler == Sampler::DpmSde {
+                Some("Sage DPM SDE is not validated")
+            } else if !self.short_condition(&req.prompt)? || !self.short_condition(&req.negative)? {
+                Some("Sage requires at most 512 T5 tokens per branch")
+            } else {
+                None
+            };
+            self.select_sage(reason);
+        }
+        Ok(self.net.plan)
+    }
+    fn short_condition(&self, prompt: &str) -> Result<bool> {
+        if let Some((_, cond)) = self.conditions.iter().find(|(p, _)| p == prompt) {
+            return Ok(cond.rows == 512);
+        }
+        Ok(self.tokenizers.encode(prompt)?.t5.len() <= 512)
+    }
+    fn select_sage(&mut self, reason: Option<&'static str>) {
+        let Some(choice) = &self.adaptive else { return };
+        if reason.is_none() == self.sage.is_some() {
+            self.net.plan.auto_fallback = reason;
+            return;
+        }
+        // Source BF16 widening and FP16-mediated text projection use different
+        // weight representations. Invalidate both caches on either transition.
+        self.conditions.clear();
+        self.net.clear_cache();
+        if let Some(reason) = reason {
+            self.sage = None;
+            self.net.plan = choice.base;
+            self.net.plan.auto_fallback = Some(reason);
+        } else {
+            match self.net.gpu.sage_pipeline(&choice.model, &choice.vae) {
+                Ok(pipeline) => {
+                    self.sage = Some(pipeline);
+                    self.net.plan = choice.mixed;
+                }
+                Err(error) => {
+                    // Only initialization can fall back. Never retry a failed
+                    // forward pass at another precision or mix its outputs.
+                    eprintln!("CUDA Sage initialization failed, retaining FP16 Auto: {error:#}");
+                    self.net.plan = choice.base;
+                    self.net.plan.auto_fallback = Some("Sage initialization failed");
+                    self.adaptive = None;
+                }
+            }
+        }
+    }
+    /// Returns the last resolved plan. Call prepare_precision before the first
+    /// request to inspect automatic selection without running inference.
     pub fn precision(&self) -> Plan {
         self.net.plan
     }
     pub fn memory_mode(&self) -> Memory {
         self.memory
     }
-    /// Tracked live and high-water bytes. The experimental Sage numbers
-    /// add current resident storage to both, excluding temporary workspaces.
+    /// Tracked live and high-water bytes plus current Sage residency, including
+    /// both Lt workspaces. Temporary Sage activations are not counted.
     pub fn memory(&self) -> (u64, u64) {
         let (live, peak) = self.net.gpu.memory();
         let resident = self.sage.as_deref().map_or(0, SagePipeline::resident_bytes);
@@ -233,7 +337,7 @@ impl<B: Backend> Engine<B> {
         merge: bool,
     ) -> Result<Vec<AdapterReport>> {
         ensure!(
-            self.sage.is_none() || adapters.is_empty(),
+            self.sage.is_none() || self.adaptive.is_some() || adapters.is_empty(),
             "SageAttention does not support LoRA"
         );
         let mut reports = vec![];
@@ -262,7 +366,18 @@ impl<B: Backend> Engine<B> {
             });
             loaded.push(l);
         }
-        self.net.set_loras(loaded, merge)?;
+        // A failed switch leaves the old adapters and precision untouched.
+        // Build the proposed deltas under the fallback weight policy.
+        let previous = self.net.plan;
+        if let Some(choice) = &self.adaptive {
+            self.net.plan = choice.base;
+        }
+        let result = self.net.set_loras(loaded, merge);
+        self.net.plan = previous;
+        result?;
+        if self.net.has_lora() {
+            self.select_sage(Some("Sage does not support adapters"));
+        }
         self.conditions.clear();
         Ok(reports)
     }
@@ -301,6 +416,10 @@ impl<B: Backend> Engine<B> {
         negative: &str,
         trace: Option<&Path>,
     ) -> Result<[Vec<f32>; 2]> {
+        if self.adaptive.is_some() && !self.net.has_lora() {
+            let short = self.short_condition(prompt)? && self.short_condition(negative)?;
+            self.select_sage((!short).then_some("Sage requires at most 512 T5 tokens per branch"));
+        }
         if self.sage.is_some() {
             check_sage_trace(trace)?;
         }
@@ -356,6 +475,11 @@ impl<B: Backend> Engine<B> {
                 && z.iter().all(|v| v.is_finite()),
             "invalid VAE input"
         );
+        if self.adaptive.is_some() && !self.net.has_lora() {
+            self.select_sage(
+                ((width, height) != (512, 512)).then_some("Sage requires a 512x512 request"),
+            );
+        }
         self.net.gpu.profile_label("image.begin");
         let result = self.decode_image(z, width, height);
         self.net.gpu.profile_label("image.end");
@@ -391,6 +515,7 @@ impl<B: Backend> Engine<B> {
                 && req.shift > 0.,
             "invalid steps, CFG or shift"
         );
+        self.prepare_precision(req)?;
         if self.sage.is_some() {
             check_sage_trace(req.trace.as_deref())?;
             ensure!(
@@ -593,6 +718,19 @@ impl<B: Backend> Engine<B> {
             },
         })
     }
+}
+
+fn unsupported_sage_bias(key: &str) -> bool {
+    key.ends_with(".bias")
+        && [
+            "blocks.",
+            "x_embedder.",
+            "t_embedder.",
+            "t_embedding_norm.",
+            "final_layer.",
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
 }
 
 // The shared text path writes before the native DiT checks create_new.

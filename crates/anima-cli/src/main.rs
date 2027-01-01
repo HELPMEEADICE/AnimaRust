@@ -48,7 +48,7 @@ struct Options {
     vae: Option<PathBuf>,
     #[arg(long,default_value=if cfg!(feature="cuda") {"cuda"} else {"vulkan"})]
     backend: String,
-    /// auto = mixed Forge FP16 profile, precise = regression, fast = throughput.
+    /// auto = device and request dependent mixed precision, precise = regression, fast = throughput.
     #[arg(long,conflicts_with_all=["vulkan_precise","vulkan_fast"])]
     precision: Option<Precision>,
     #[arg(long)]
@@ -60,8 +60,8 @@ struct Options {
     source_text_weights: bool,
     #[arg(long)]
     vae_precision: Option<Precision>,
-    /// DiT attention (auto, fp16, reference, or experimental sage).
-    /// Sage selects the SM89 BF16 pipeline, 512x512, high memory and batched CFG.
+    /// DiT attention (auto, fp16, reference, or sage).
+    /// Auto prefers Sage on supported SM89 BF16 models with 512x512 batched CFG and high memory.
     #[arg(long, default_value = "auto")]
     attention: Attention,
     /// Execute positive and negative conditions serially even when both fit.
@@ -187,11 +187,6 @@ fn run<B: Backend>(
         policy,
     )?;
     let model_open_s = open.elapsed().as_secs_f64();
-    let mut precision = engine.precision().report();
-    if opt.vulkan_fast {
-        precision["mode"] = json!("legacy-vulkan-fast");
-    }
-    eprintln!("{device_name} precision: {precision}");
     let load = start.elapsed().as_secs_f64();
     let (prompt, loras) = adapters(opt)?;
     let switch = Instant::now();
@@ -231,6 +226,14 @@ fn run<B: Backend>(
         noise,
         trace: opt.dump.clone(),
     };
+    let prepare = Instant::now();
+    let mut precision = engine.prepare_precision(&req)?.report();
+    if opt.vulkan_fast {
+        precision["mode"] = json!("legacy-vulkan-fast");
+    }
+    eprintln!("{device_name} precision: {precision}");
+    let precision_init_s = prepare.elapsed().as_secs_f64();
+    let load = load + precision_init_s;
     if validate && req.trace.is_none() {
         req.trace = Some("validation".into());
     }
@@ -330,7 +333,7 @@ fn run<B: Backend>(
         println!(
             "{}",
             json!({"precision":precision,"cfg_batch":s.cfg_batch,"device_name":device_name,"memory":format!("{:?}",engine.memory_mode()),
-                "started_unix_ns":started_unix_ns,"gpu_init_s":gpu_init_s,"model_open_s":model_open_s,
+                "started_unix_ns":started_unix_ns,"gpu_init_s":gpu_init_s,"precision_init_s":precision_init_s,"model_open_s":model_open_s,
                 "steps_s":steps_s,"inference_s":inference_s,"png_s":png_s,"backend":opt.backend,"vulkan_precise":opt.vulkan_precise,"seed":req.seed,"load_s":load,"lora_s":switch,"text_s":s.text.as_secs_f64(),"denoise_s":s.denoise.as_secs_f64(),"vae_s":s.decode.as_secs_f64(),"image_s":now.elapsed().as_secs_f64(),"elapsed_s":start.elapsed().as_secs_f64(),"it_s":opt.steps as f64/s.denoise.as_secs_f64(),"live_mib":s.live as f64/1048576.,"peak_mib":s.peak as f64/1048576.})
         );
     }
