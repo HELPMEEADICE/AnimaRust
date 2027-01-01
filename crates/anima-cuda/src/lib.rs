@@ -79,7 +79,7 @@ pub struct Cuda {
     profile: Option<Box<profile::Profile>>,
     stream: Arc<CudaStream>,
     blas: CudaBlas,
-    text_blas: std::cell::OnceCell<text_projection::TextBlas>,
+    lt_blas: std::cell::OnceCell<text_projection::LtBlas>,
     module: Arc<CudaModule>,
     sliced: bool,
     compensated: bool,
@@ -135,7 +135,7 @@ impl Cuda {
             profile: profile::Profile::open(&ctx)?,
             stream,
             blas,
-            text_blas: Default::default(),
+            lt_blas: Default::default(),
             module,
             sparse_tail: std::env::var_os("ANIMA_CUDA_DENSE_KV").is_none(),
             compensated: ampere && std::env::var_os("ANIMA_CUDA_SIMT").is_none(),
@@ -514,8 +514,19 @@ impl Backend for Cuda {
                         bail!("expected packed inputs")
                     };
                     let mut out = self.stream_alloc::<f32>(len)?;
-                    let _event = self.measure("cublas.gemm_ex", Some(op), 0)?;
-                    self.gemm_packed(a, b, &mut out, m as i32, n as i32, k as i32)?;
+                    if m >= 1024 && n == 2048 && k == 8192 {
+                        let _event = self.measure("cublaslt.mlp", Some(op), 0)?;
+                        self.lt_projection(
+                            &args[0].data,
+                            &args[1].data,
+                            None,
+                            &mut out,
+                            [m, n, k],
+                        )?;
+                    } else {
+                        let _event = self.measure("cublas.gemm_ex", Some(op), 0)?;
+                        self.gemm_packed(a, b, &mut out, m as i32, n as i32, k as i32)?;
+                    }
                     return Ok(self.track(Data::Float(out)));
                 }
                 HalfGelu | HalfIm2Col { .. } => {
@@ -565,6 +576,11 @@ impl Backend for Cuda {
                 {
                     0
                 }
+                HalfAttention { q, k, dim: 128, .. }
+                    if q == k && k.is_multiple_of(64) && !(k == 512 && self.sparse_tail) =>
+                {
+                    4 * len
+                }
                 Gemm { m, k, .. } => 2 * m * k,
                 Ggml { m, n, k, .. } if m > 1 => 2 * (m + n) * k,
                 Fp8 { m, n, k, .. } => 2 * (m + n) * k,
@@ -580,7 +596,13 @@ impl Backend for Cuda {
             match op {
                 TextBiasGemm { m, n, k } => {
                     let _event = self.measure("cublaslt.sgemm_bias", Some(op), 0)?;
-                    self.text_projection(x, input(1)?, input(2)?, &mut out, [m, n, k])?;
+                    self.lt_projection(
+                        &args[0].data,
+                        &args[1].data,
+                        Some(input(2)?),
+                        &mut out,
+                        [m, n, k],
+                    )?;
                 }
                 TextGemm { m, n, k } => {
                     // SAFETY: validated packed row-major f32 arrays, interpreted

@@ -1,4 +1,4 @@
-//! FP32 text projection with a broadcast bias. The default cudarc FP32
+//! Strict FP32 accumulation for text and large DiT projections. The default cudarc FP32
 //! matmul enables TF32 and gives Ada a 4 MiB workspace. Forge uses strict
 //! FP32 and 1 MiB here. The workspace limit changes the split-K reduction.
 use super::*;
@@ -8,12 +8,12 @@ use std::cell::RefCell;
 const WORKSPACE: usize = 1 << 20;
 const FP32: sys::cudaDataType = sys::cudaDataType_t::CUDA_R_32F;
 
-pub(super) struct TextBlas {
+pub(super) struct LtBlas {
     handle: sys::cublasLtHandle_t,
     scratch: RefCell<CudaSlice<u8>>,
     stream: Arc<CudaStream>,
 }
-impl Drop for TextBlas {
+impl Drop for LtBlas {
     fn drop(&mut self) {
         // SAFETY: single owner of the live handle from create_handle.
         // The engine stream retains the context and aligned scratch until
@@ -47,37 +47,53 @@ impl Drop for Preference {
     }
 }
 impl Cuda {
-    pub(super) fn text_projection(
+    pub(super) fn lt_projection(
         &self,
-        x: &CudaSlice<f32>,
-        w: &CudaSlice<f32>,
-        bias: &CudaSlice<f32>,
+        x: &Data,
+        w: &Data,
+        bias: Option<&CudaSlice<f32>>,
         y: &mut CudaSlice<f32>,
         [m, n, k]: [usize; 3],
     ) -> Result<()> {
-        if self.text_blas.get().is_none() {
+        if self.lt_blas.get().is_none() {
             // SAFETY: only CUDA installation library candidates are probed.
             ensure!(
                 unsafe { sys::is_culib_present() },
-                "cuBLASLt 12 required for biased FP32 text projections"
+                "cuBLASLt 12 required for mixed projections"
             );
             let scratch = RefCell::new(self.stream.alloc_zeros::<u8>(WORKSPACE)?);
             let handle = lt::create_handle()?;
-            let _ = self.text_blas.set(TextBlas {
+            let (live, peak) = self.counter.get();
+            let live = live + WORKSPACE as u64;
+            self.counter.set((live, peak.max(live)));
+            let _ = self.lt_blas.set(LtBlas {
                 handle,
                 scratch,
                 stream: self.stream.clone(),
             });
         }
         let blas = self
-            .text_blas
+            .lt_blas
             .get()
             .ok_or_else(|| anyhow::anyhow!("missing text GEMM handle"))?;
+        // The mixed DiT MLP uses an uninterrupted FP32 accumulator on
+        // large projections. No split-K workspace for that path.
+        let (kind, (xp, _xp), (wp, _wp)) = match (x, w) {
+            (Data::Float(x), Data::Float(w)) if bias.is_some() => {
+                (FP32, x.device_ptr(&self.stream), w.device_ptr(&self.stream))
+            }
+            (Data::Half(x), Data::Half(w)) if bias.is_none() => (
+                sys::cudaDataType_t::CUDA_R_16F,
+                x.device_ptr(&self.stream),
+                w.device_ptr(&self.stream),
+            ),
+            _ => bail!("invalid cuBLASLt projection operands"),
+        };
         let a = Layout(lt::create_matrix_layout(
-            FP32, k as u64, n as u64, k as i64,
+            kind, k as u64, n as u64, k as i64,
         )?);
         let b = Layout(lt::create_matrix_layout(
-            FP32, k as u64, m as u64, k as i64,
+            kind, k as u64, m as u64, k as i64,
         )?);
         let out = Layout(lt::create_matrix_layout(
             FP32, n as u64, m as u64, n as i64,
@@ -89,19 +105,17 @@ impl Cuda {
         let pref = Preference(lt::create_matmul_pref()?);
         let mut scratch = blas.scratch.borrow_mut();
         let (work, _work) = scratch.device_ptr_mut(&self.stream);
-        let (wp, _wp) = w.device_ptr(&self.stream);
-        let (xp, _xp) = x.device_ptr(&self.stream);
-        let (bp, _bp) = bias.device_ptr(&self.stream);
+        let (bp, _bp) = bias.map(|v| v.device_ptr(&self.stream)).unzip();
         let (yp, _yp) = y.device_ptr_mut(&self.stream);
         let transpose = cublasOperation_t::CUBLAS_OP_T;
         let epilogue = sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS;
-        let limit = WORKSPACE as u64;
+        let limit = if bias.is_some() { WORKSPACE as u64 } else { 0 };
         let (alpha, beta) = (1f32, 0f32);
         use sys::cublasLtMatmulDescAttributes_t as Attr;
         use sys::cublasLtMatmulPreferenceAttributes_t as Pref;
         // SAFETY: Op::validate bounds m*k, n*k, n and m*n for X, W, bias
-        // and the unaliased output. All are aligned FP32 CUDA allocations
-        // on this engine. Column-major Y^T[n,m]=W^T @ X has bias length n.
+        // and the unaliased output. X and W have matching aligned f16 or f32 storage
+        // on this engine. Bias and output are aligned FP32. Column-major Y^T[n,m]=W^T @ X has bias length n.
         // Attribute values use the CUDA ABI types and remain live during
         // the calls. Pointer guards order every use (including aligned
         // scratch) on one stream. Only a successful heuristic for these exact
@@ -114,18 +128,20 @@ impl Cuda {
                 (&raw const transpose).cast(),
                 size_of_val(&transpose),
             )?;
-            lt::set_matmul_desc_attribute(
-                desc.0,
-                Attr::CUBLASLT_MATMUL_DESC_EPILOGUE,
-                (&raw const epilogue).cast(),
-                size_of_val(&epilogue),
-            )?;
-            lt::set_matmul_desc_attribute(
-                desc.0,
-                Attr::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
-                (&raw const bp).cast(),
-                size_of_val(&bp),
-            )?;
+            if let Some(bp) = bp {
+                lt::set_matmul_desc_attribute(
+                    desc.0,
+                    Attr::CUBLASLT_MATMUL_DESC_EPILOGUE,
+                    (&raw const epilogue).cast(),
+                    size_of_val(&epilogue),
+                )?;
+                lt::set_matmul_desc_attribute(
+                    desc.0,
+                    Attr::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                    (&raw const bp).cast(),
+                    size_of_val(&bp),
+                )?;
+            }
             lt::set_matmul_pref_attribute(
                 pref.0,
                 Pref::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
@@ -135,8 +151,8 @@ impl Cuda {
             let pick =
                 lt::get_matmul_algo_heuristic(blas.handle, desc.0, a.0, b.0, out.0, out.0, pref.0)?;
             ensure!(
-                pick.workspaceSize <= WORKSPACE,
-                "cuBLASLt text workspace exceeded"
+                pick.workspaceSize <= limit as usize,
+                "cuBLASLt workspace exceeded"
             );
             lt::matmul(
                 blas.handle,
@@ -153,7 +169,7 @@ impl Cuda {
                 out.0,
                 &pick.algo,
                 work as *mut _,
-                WORKSPACE,
+                limit as usize,
                 self.stream.cu_stream().cast(),
             )?;
         }
