@@ -1,6 +1,7 @@
 //! Immutable file-backed tensor catalog. Shapes follow PyTorch order (out, in).
 
 mod convert;
+mod dit;
 mod gguf;
 mod lora;
 mod quant;

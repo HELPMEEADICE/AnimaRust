@@ -268,3 +268,13 @@ A46（`3cef395`）的 CUDA CLI 显式启用 Sage，在相同标准版、512²、
 | `--block-inputs` | [首块检查](../tools/check_block_inputs.py)校验 `diag/block` 的 81 份实际双分支数据和 52 处旧诊断。与 `--sage` 合用时另核验自注意力、交叉注意力的 Q/K/V 和输出 |
 | `--trace-dit` | [轨迹检查](../tools/check_dit_trace.py)逐步验证前一步 latent 的舍入、条件、时间、所有块输出及最终投影解包。标准版 12 步每步 36 份，共 432 份。比历史 Rust 转储每步多 `context` 和 `final_layer` |
 | `--trace-dit --inspect-dit 3:7` | 步号从 1、块号从 0 开始。额外检查该块 81 份数据及与前一块的衔接。[单块重放](../tools/replay_sage_block.py)从指定块读取两分支 Q/K/V 和 `output_proj.in`，核对原始位及源清单哈希。独立 `--sage` 参考提供安装版本和内核参数 |
+## A51 40 层预览版与社区版
+
+本机 Forge 在 512²、12 步、合批 CFG 4、Shift 1、无 LoRA、DPM++ 2M Normal 下实际加载 2.9B preview v1 和 Silvermoon v2329B。两者的 DiT、文本与 VAE 分支各自统计 2,786,883,584、730,713,600 和 126,892,531 个 BF16 参数。运行报告的注意力入口依次为 `attention_sage`、`attention_pytorch` 和 `pytorch_attention_vae`。两个新目录的层钩子与原先 28 层使用相同的 BF16 输入输出边界，Qwen 与语言适配器的 FP32 运算独立于文件存储类型。40 层的额外位置数据由 Forge 重建，不作为参数相乘。
+
+| 文件 | SHA256 | 独立参考 |
+|---|---|---|
+| Anima-2.9B-preview-v1.safetensors | `0b3020d1b906155f7eb30667622723e87160632c8c7a5f1c93bdce685f2a346d` | `bf16-29b-01` |
+| silvermoonmixAnimaEvolved_v2329B_bf16.safetensors | `3ecc8aa43b2a065f69f9499f8874dff27fc8699725b210671c454e97079dfa46` | `bf16-community-01` |
+
+A51 用显式 `--attention sage` 运行。Rust 依照完整的权重目录构造每请求 K/V 缓存和执行层数，`--prediction` 也执行至最后一层。每个模型的固定首步 109 项比位全部一致，独立自由采样各有 67 项逐字节一致，包括 40 层、正负预测、12 步 latent、VAE、RGB。原始记录为 `artifacts/mp/predict-{29b,community}-01.log` 及 `artifacts/mp/large/sage-matrix-a51-40`。未将固定输入用于自由采样。

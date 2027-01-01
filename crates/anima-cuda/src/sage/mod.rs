@@ -570,7 +570,7 @@ pub fn probe(path: &std::ffi::OsStr, option: Option<std::ffi::OsString>) -> Resu
                 &stream,
                 &module,
                 Path::new(path),
-                if x == "--block" { 1 } else { 28 },
+                x == "--block",
                 x == "--prediction",
             );
         }

@@ -21,7 +21,7 @@ struct Block {
     table: CudaSlice<f32>,
     weights: Weights,
     cache: RefCell<HashMap<String, Rc<Buf>>>,
-    cross_kv: [Option<super::PackedKv>; 28],
+    cross_kv: Box<[Option<super::PackedKv>]>,
     validate: bool,
     first: bool,
     step_dir: Option<std::path::PathBuf>,
@@ -589,7 +589,7 @@ pub fn validate(
     stream: &Arc<CudaStream>,
     sage: &Arc<CudaModule>,
     root: &Path,
-    count: usize,
+    first_only: bool,
     predict: bool,
 ) -> Result<()> {
     let fx = Fixture::new(root, Dtype::BF16)?;
@@ -611,6 +611,7 @@ pub fn validate(
         )
     };
     let time = b.unary(t, false)?;
+    let count = if first_only { 1 } else { b.cross_kv.len() };
     for i in 0..count {
         b.index = i;
         x = b.run(x, &time, &global, &context)?;
@@ -640,6 +641,9 @@ fn create(
     capture: Capture,
 ) -> Result<Block> {
     let ops = stream.context().load_module(super::aux_ptx(false)?)?;
+    let depth = weights
+        .dense_bf16_dit_blocks()
+        .context("Sage requires 28 or 40 complete dense BF16 Anima blocks")?;
     Ok(Block {
         stream: stream.clone(),
         capture,
@@ -648,7 +652,7 @@ fn create(
         table: norm::table(stream)?,
         weights,
         cache: RefCell::default(),
-        cross_kv: std::array::from_fn(|_| None),
+        cross_kv: std::iter::repeat_with(|| None).take(depth).collect(),
         validate,
         first: true,
         step_dir: None,
@@ -705,10 +709,7 @@ pub(super) fn open(
         stream.context().compute_capability()? == (8, 9),
         "Sage requires SM89"
     );
-    ensure!(
-        weights.blocks("blocks.") == 28 && !weights.is_quantized(),
-        "Sage requires the standard unquantized Anima model"
-    );
+    ensure!(!weights.is_quantized(), "Sage requires unquantized Anima");
     let sage = stream
         .context()
         .load_module(cudarc::nvrtc::Ptx::from_src(super::generated_ptx()))?;
@@ -729,7 +730,7 @@ pub(super) fn open(
             let (s, b) = v.split_once(':').context("expected step:block")?;
             let pair = (s.parse::<usize>()?, b.parse::<usize>()?);
             ensure!(
-                diagnostic && pair.0 > 0 && pair.1 < 28,
+                diagnostic && pair.0 > 0 && pair.1 < block.cross_kv.len(),
                 "invalid step:block"
             );
             Ok(pair)
@@ -796,7 +797,7 @@ impl anima_tensor::SagePipeline for Pipeline {
         }
         let (mut state, tn, global) = b.embeds(&batch, t)?;
         let time = b.unary(tn, false)?;
-        for i in 0..28 {
+        for i in 0..b.cross_kv.len() {
             b.index = i;
             state = b.run(state, &time, &global, context)?;
         }

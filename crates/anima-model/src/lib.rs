@@ -191,9 +191,10 @@ impl<B: Backend> Engine<B> {
             matches!(memory, Memory::Low | Memory::CpuOffload),
         )?;
         net.plan = policy.resolve(net.gpu.capabilities(), net.dit.is_quantized())?;
+        let depth = net.dit.blocks("blocks.");
+        net.plan.dit_blocks = Some(depth);
         let memory = if memory == Memory::Auto {
             let gib = 1u64 << 30;
-            let depth = net.dit.blocks("blocks.");
             let target = u64::from(net.plan.float_text)
                 + match depth {
                     28 => 7,
@@ -222,7 +223,7 @@ impl<B: Backend> Engine<B> {
                 Some("Sage requires batched CFG")
             } else if memory != Memory::High {
                 Some("Sage requires high memory mode")
-            } else if net.dit.blocks("blocks.") != 28
+            } else if net.dit.dense_bf16_dit_blocks() != Some(28)
                 || net.plan.quantized
                 || net.te().is_quantized()
                 || net.decoder().is_quantized()
@@ -242,11 +243,14 @@ impl<B: Backend> Engine<B> {
             } else {
                 Some(AdaptiveSage {
                     base: net.plan,
-                    mixed: PrecisionPolicy {
-                        attention: Attention::Sage,
-                        ..policy
-                    }
-                    .resolve(net.plan.caps, false)?,
+                    mixed: Plan {
+                        dit_blocks: Some(depth),
+                        ..PrecisionPolicy {
+                            attention: Attention::Sage,
+                            ..policy
+                        }
+                        .resolve(net.plan.caps, false)?
+                    },
                     prepared: None,
                 })
             }
@@ -259,10 +263,10 @@ impl<B: Backend> Engine<B> {
                 "SageAttention requires high memory mode"
             );
             ensure!(
-                net.dit.blocks("blocks.") == 28
+                net.dit.dense_bf16_dit_blocks().is_some()
                     && net.dit.bf16_bytes("x_embedder.proj.1.weight")?.is_some()
                     && net.decoder().bf16_bytes("conv2.weight")?.is_some(),
-                "SageAttention requires the standard 28-block BF16 model and BF16 VAE"
+                "SageAttention requires 28 or 40 complete BF16 Anima blocks and a BF16 VAE"
             );
             ensure!(
                 !net.te().is_quantized() && !net.decoder().is_quantized(),

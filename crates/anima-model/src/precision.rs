@@ -65,6 +65,8 @@ pub struct Plan {
     pub source_text_weights: bool,
     pub half_attention: bool,
     pub sage: bool,
+    /// Populated after inspecting the model, independent of the file name.
+    pub dit_blocks: Option<usize>,
     /// Automatic selection is resolved against the model and the request.
     pub auto_fallback: Option<&'static str>,
     pub allow_cfg_batch: bool,
@@ -119,6 +121,7 @@ impl PrecisionPolicy {
             Attention::Reference | Attention::Sage => false,
         };
         Ok(Plan {
+            dit_blocks: None,
             mode: self.mode,
             mixed_dit,
             mixed_vae,
@@ -141,7 +144,7 @@ impl Plan {
         if self.sage {
             return serde_json::json!({
                 "mode": "auto", "sage": true, "experimental": true,
-                "dit": "bf16", "accelerated_bf16": true,
+                "dit": "bf16", "dit_blocks": self.dit_blocks, "accelerated_bf16": true,
                 "text": "fp32-dense", "source_text_weights": true,
                 "dense_text_weights": "source to FP32", "dense_text_kernel": c.dense_text,
                 "text_projection": "fp32 dense",
@@ -156,11 +159,12 @@ impl Plan {
                 "condition_rows": 512, "quantized": false, "quantization": null,
                 "fallback": null, "packed_mlp_kernel": null, "packed_gelu_col": false,
                 "memory_accounting": "Backend tracked live and peak plus current Sage resident bytes. Includes both persistent Lt workspaces. Excludes transient Sage activations and kernel allocation peaks.",
-                "differences": "SM89 BF16, 28 blocks. Convolution and SDPA equivalence verified only for the tested driver, weights, shapes and requests."
+                "differences": "SM89 BF16. Convolution and SDPA equivalence verified only for the tested driver, weights, shapes and requests."
             });
         }
         serde_json::json!({
             "mode":format!("{:?}",self.mode).to_ascii_lowercase(),
+            "dit_blocks": self.dit_blocks,
             "dit":if self.mixed_dit {"fp16"} else {"fp16-products-fp32-activations"},
             "text":if self.float_text {"fp32-dense"} else {"fp16-products-fp32-activations"},
             "source_text_weights":self.source_text_weights,
