@@ -1,0 +1,433 @@
+"""Capture Forge process_images at its native rounding boundaries in an isolated worker."""
+
+import argparse
+from collections import Counter
+from contextlib import nullcontext
+from functools import wraps
+import hashlib
+import inspect
+import json
+import math
+from pathlib import Path
+import sys
+import time
+
+# -I deliberately excludes the script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from forge_bench import FLAGS, FILES, NEGATIVE, PROMPT, SOLVERS, guard, isolate
+from forge_lora import apply_loras
+
+
+def write(path, payload):
+    path.write_text(json.dumps(payload, default=str, ensure_ascii=False, indent=2) + "\n", "utf-8")
+
+
+def load(forge, out, profile, files=FILES):
+    start = time.perf_counter()
+    root = Path.cwd()
+    if root.parent != out or not root.name.startswith("tmp") or root.is_relative_to(forge.parent):
+        raise RuntimeError("Worker must run inside an isolated copy")
+    guard(forge)
+    sys.path.insert(0, str(root))
+    flags = FLAGS if profile == "fp16" else [f for f in FLAGS if not f.startswith(("--fp16-", "--use-"))]
+    sys.argv = ["webui.py", "--data-dir", str(root), *flags]
+    import webui  # noqa: F401  use unmodified initialization
+    import torch
+    from modules import processing, sd_models, shared
+    from modules_forge.main_entry import refresh_model_loading_parameters
+    from backend import attention
+    from backend.nn.llm import llama
+
+    mm = torch.backends.cuda.matmul
+    if profile == "fp16":
+        mm.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        mm.allow_fp16_reduced_precision_reduction = False
+    elif profile != "default":
+        raise ValueError(profile)
+    paths = [forge / "models" / f for f in files]
+    checkpoint, encoder, vae = map(str, paths)
+    info = sd_models.CheckpointInfo(checkpoint)
+    info.register()
+    shared.opts.data.update(sd_model_checkpoint=info.title, forge_additional_modules=[encoder, vae],
+                            live_previews_enable=False, randn_source="CPU", return_grid=False)
+    refresh_model_loading_parameters()
+    torch.cuda.synchronize()
+    init = time.perf_counter()
+    torch.cuda.reset_peak_memory_stats()
+    processing.manage_model_and_prompt_cache(processing.StableDiffusionProcessingTxt2Img())
+    model = shared.sd_model
+    torch.cuda.synchronize()
+    loaded = time.perf_counter()
+    components = dict(dit=model.forge_objects.unet.model.diffusion_model,
+                      text=model.forge_objects.clip.cond_stage_model,
+                      vae=model.forge_objects.vae.first_stage_model)
+    precision = {}
+    for name, component in components.items():
+        counts = Counter()
+        for p in component.parameters():
+            counts[str(p.dtype)] += p.numel()
+        precision[name] = dict(counts)
+    metadata = dict(
+        gpu=torch.cuda.get_device_name(), sm=torch.cuda.get_device_capability(),
+        torch=str(torch.__version__), python=sys.version, cuda=torch.version.cuda,
+        engine=type(model).__name__, rng=shared.opts.randn_source, profile=profile,
+        flags=flags, models=list(map(str, paths)), initialize_seconds=init - start,
+        load_seconds=loaded - init, precision=precision,
+        allow_tf32=mm.allow_tf32, cudnn_allow_tf32=torch.backends.cudnn.allow_tf32,
+        allow_fp16_accumulation=mm.allow_fp16_accumulation,
+        allow_fp16_reduced_precision_reduction=mm.allow_fp16_reduced_precision_reduction,
+        allow_bf16_reduced_precision_reduction=mm.allow_bf16_reduced_precision_reduction,
+        allow_fp16_bf16_reduction_math_sdp=torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed(),
+        attention=dict(dit=attention.attention_function.__name__,
+                       qwen=llama.attention_function.__name__,
+                       vae=attention.attention_function_vae.__name__),
+    )
+    return model, components, metadata
+
+
+def worker(a):
+    model, components, report = load(a.forge, a.out, a.profile, (a.model, *FILES[1:]))
+    import numpy as np
+    import torch
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from modules import processing, shared
+    from backend.nn.llm import llama
+    from backend.patcher import base as patcher
+    from backend.args import dynamic_args
+    import k_diffusion.sampling as sampling
+
+    out = a.out
+    diag = out / "diag"
+    diag.mkdir()
+    write(out / "environment.json", report)
+    print(report)
+    shapes, extras, dtypes = {}, {}, {}
+    layers, calls, kernels = {}, Counter(), {}
+    step, branch, prefix = 0, [], ""
+    stack = []
+    merged = Counter()
+    loras = [(str(Path(name).resolve()), float(scale)) for name, scale in
+             (s.rsplit(":", 1) for s in a.lora)]
+    if loras:
+        apply_loras(a.forge, model, loras)
+        report["online_lora"] = dynamic_args.online_lora
+        merge = patcher.merge_lora_to_weight
+
+        @wraps(merge)
+        def observe_merge(patches, weight, key, computation_dtype=torch.float32):
+            stack.append("lora")
+            try:
+                updated = merge(patches, weight, key, computation_dtype=computation_dtype)
+            finally:
+                stack.pop()
+            merged[f"{weight.dtype} + {computation_dtype} -> {updated.dtype}"] += 1
+            return updated
+
+        patcher.merge_lora_to_weight = observe_merge
+    te = model.text_processing_engine_qwen
+    dit = components["dit"]
+    vae = components["vae"]
+    sampler_name, scheduler, fn = SOLVERS[a.solver]
+    fn = fn or "sample_euler"
+    grid, times, batches = [], [], []
+
+    def save(name, x, *, extra=False):
+        catalog = extras if extra else shapes
+        if name in catalog:
+            return
+        data = x.detach().float().cpu().contiguous().numpy().astype("<f4", copy=False)
+        if not np.isfinite(data).all():
+            raise ValueError(f"Non-finite {name}")
+        catalog[name] = list(data.shape)
+        dtypes[name] = str(x.dtype)
+        data.tofile((diag if extra else out) / (name + ".bin"))
+
+    def describe(x):
+        if torch.is_tensor(x):
+            return [str(x.dtype).removeprefix("torch."), *x.shape]
+        if isinstance(x, dict):
+            return {k: describe(v) for k, v in x.items() if torch.is_tensor(v)}
+        if isinstance(x, (tuple, list)):
+            return [describe(t) for t in x if torch.is_tensor(t)]
+        return None
+
+    class Calls(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if step <= 1 or step >= a.steps:
+                op = str(func)
+                if any(w in op for w in ("mm.", "addmm", "linear.", "conv2d", "conv3d", "layer_norm", "rms_norm", "convolution",
+                                         "attention", "softmax", "silu", "gelu", "addcmul", "rope",
+                                         "int8", "fp8", "quant", "scaled_mm", "int_mm",
+                                         "rsqrt", "vector_norm", "mean.", "add.", "mul.", "sub.", "div.")):
+                    path = stack[-1] if stack else "outside"
+                    calls[(path, op, json.dumps(describe(args)), json.dumps(describe(result)))] += 1
+            return result
+
+    original_cond = model.get_learned_conditioning
+
+    @wraps(original_cond)
+    def condition(prompt, *args, **kwargs):
+        nonlocal prefix
+        prefix = "neg_" if prompt.is_negative_prompt else ""
+        result = original_cond(prompt, *args, **kwargs)
+        save(prefix + "cond", result[0])
+        return result
+
+    model.get_learned_conditioning = condition
+    tokenize = te.qwen_tokenizer.tokenize_with_weights
+
+    @wraps(tokenize)
+    def qtokens(*args, **kwargs):
+        result = tokenize(*args, **kwargs)
+        save(prefix + "qwen_ids", torch.tensor([[pair[0] for pair in result[0]]]))
+        return result
+
+    te.qwen_tokenizer.tokenize_with_weights = qtokens
+    preprocess = te._preprocess
+
+    @wraps(preprocess)
+    def observe_text(text, ids, weights):
+        save(prefix + "text", text)
+        save(prefix + "t5_ids", ids)
+        save(prefix + "weights", weights, extra=True)
+        return preprocess(text, ids, weights)
+
+    te._preprocess = observe_text
+    qwen_attention = llama.attention_function
+
+    @wraps(qwen_attention)
+    def qwen(q, k, v, *args, **kwargs):
+        for key, t in zip("qkv", (q, k, v)):
+            save(prefix + "qwen." + key, t.transpose(1, 2), extra=True)
+        r = qwen_attention(q, k, v, *args, **kwargs)
+        save(prefix + "qwen.sdpa", r, extra=True)
+        return r
+
+    llama.attention_function = qwen
+    original = getattr(sampling, fn)
+
+    @wraps(original)
+    def sample(net, x, sigmas, *args, **kwargs):
+        save("noise", x)
+        grid.extend(sigmas.tolist())
+        # The RF ancestral wrapper forwards its callback positionally.
+        bound = inspect.signature(original).bind(net, x, sigmas, *args, **kwargs)
+        callback = bound.arguments.get("callback")
+        if a.solver == "euler-a":
+            noise_sampler = bound.arguments.get("noise_sampler") or sampling.default_noise_sampler(x)
+
+            def increment(*args, **kwargs):
+                value = noise_sampler(*args, **kwargs)
+                save(f"increment{step}", value, extra=True)
+                return value
+
+            bound.arguments["noise_sampler"] = increment
+
+        def observe(info):
+            i = info["i"]
+            if i:
+                save(f"step{i}", info["x"])
+            if not i:
+                save("denoised", info["denoised"], extra=True)
+            if callback:
+                return callback(info)
+
+        bound.arguments["callback"] = observe
+        y = original(*bound.args, **bound.kwargs)
+        save(f"step{a.steps}", y)
+        return y
+
+    setattr(sampling, fn, sample)
+
+    def before_dit(m, args, kwargs):
+        nonlocal step, branch
+        branch = kwargs["transformer_options"]["cond_or_uncond"]
+        batches.append(list(branch))
+        t = args[1] if len(args) > 1 else kwargs["timesteps"]
+        times.append(t.tolist())
+        if 0 in branch:
+            step += 1
+
+    dit.register_forward_pre_hook(before_dit, with_kwargs=True)
+
+    def after_dit(m, args, output):
+        for i, kind in enumerate(branch):
+            save("neg_pred" if kind else "pred", output[i:i + 1])
+
+    dit.register_forward_hook(after_dit)
+    attn = dit.blocks[0].self_attn
+    qkv = attn.compute_qkv
+
+    def capture_qkv(*args, **kwargs):
+        result = qkv(*args, **kwargs)
+        if step == 1 and 0 in branch:
+            i = branch.index(0)
+            save("rope", result[0][i:i + 1])
+            for key, t in zip("qkv", result):
+                save(key, t[i:i + 1], extra=True)
+        return result
+
+    attn.compute_qkv = capture_qkv
+
+    def observe_layer(path):
+        def enter(m, args, kwargs):
+            stack.append(path)
+            if path not in layers:
+                w = getattr(m, "weight", None)
+                layers[path] = dict(type=type(m).__qualname__, inputs=describe(args),
+                                    kwargs=describe(kwargs), weight=describe(w))
+                if hasattr(w, "_qdata"):
+                    layers[path].update(packed=describe(w._qdata), layout=str(w._layout_cls))
+                if getattr(w, "gguf_cls", None) is not None:
+                    layers[path]["gguf"] = w.gguf_cls.__name__
+            if path.startswith("dit.blocks.0.") and step == 1 and 0 in branch:
+                if path.endswith(("self_attn.q_proj", "self_attn.output_proj", "cross_attn.q_proj", "mlp.layer1")):
+                    i = branch.index(0)
+                    save(path + ".in", args[0][i:i + 1], extra=True)
+            if path == "vae.conv2":
+                save("vae.input", args[0], extra=True)
+            if path in ("text.qwen3_06b.model.layers.0.self_attn.q_proj", "text.qwen3_06b.llm_adapter.blocks.0.self_attn.q_proj"):
+                save(prefix + path + ".in", args[0], extra=True)
+                save(prefix + path + ".weight", m.weight, extra=True)
+
+        def leave(m, args, result):
+            layers[path].setdefault("outputs", describe(result))
+            if stack.pop() != path:
+                raise RuntimeError(path)
+            if path.startswith("dit.") and step == 1 and 0 in branch:
+                i = branch.index(0)
+                if path.startswith("dit.blocks.") and path.count(".") == 2:
+                    save("block" + path.split(".")[-1], result[i:i + 1])
+                elif path == "dit.blocks.0.self_attn":
+                    save("attn", result[i:i + 1])
+                if torch.is_tensor(result) and path.startswith(("dit.blocks.0.", "dit.t_", "dit.x_embedder",
+                                                                "dit.final_layer")):
+                    save(path, result[i:i + 1], extra=True)
+            if path.startswith(("text.qwen3_06b.model.layers.0", "text.qwen3_06b.llm_adapter.blocks.0",
+                                "text.qwen3_06b.model.embed_tokens", "text.qwen3_06b.llm_adapter.embed")):
+                t = result[0] if isinstance(result, tuple) else result
+                if torch.is_tensor(t):
+                    save(prefix + path, t, extra=True)
+            if path == "vae.decoder":
+                save("vae", result[0][0, :, 0].permute(1, 2, 0))
+
+        return enter, leave
+
+    for label, component in components.items():
+        for name, m in component.named_modules():
+            path = f"{label}.{name}".rstrip(".")
+            enter, leave = observe_layer(path)
+            m.register_forward_pre_hook(enter, with_kwargs=True)
+            m.register_forward_hook(leave)
+
+    def capture_profile(label, func):
+        @wraps(func)
+        def profiled(*args, **kwargs):
+            if label in kernels:
+                return func(*args, **kwargs)
+            activity = torch.profiler.ProfilerActivity.CUDA
+            with torch.profiler.profile(activities=[activity]) as prof:
+                result = func(*args, **kwargs)
+            kernels[label] = dict(Counter(e.name for e in prof.events() if e.device_type.name == "CUDA"))
+            write(diag / "kernels.json", kernels)
+            return result
+        return profiled
+
+    if a.kernels:
+        for key, m in dict(qwen=components["text"].qwen3_06b.model.layers[0],
+                           adapter=components["text"].qwen3_06b.llm_adapter.blocks[0],
+                           dit=dit.blocks[0], vae=vae.decoder).items():
+            m.forward = capture_profile(key, m.forward)
+    shared.opts.data["batch_cond_uncond"] = not a.serial
+    p = processing.StableDiffusionProcessingTxt2Img(
+        prompt=a.prompt, negative_prompt=a.negative, sampler_name=sampler_name, scheduler=scheduler,
+        seed=a.seed, steps=a.steps, width=a.width, height=a.height, cfg_scale=4.0, distilled_cfg_scale=1.,
+        batch_size=1, n_iter=1, do_not_save_samples=True, do_not_save_grid=True,
+    )
+    if a.solver == "euler":
+        p.sampler_noise_scheduler_override = lambda n: torch.arange(n, -1, -1, dtype=torch.float32) / n
+    shared.state.begin()
+    try:
+        with Calls() if a.dispatch else nullcontext():
+            result = processing.process_images(p)
+    finally:
+        p.close()
+        shared.state.end()
+    image = result.images[0].convert("RGB")
+    image.save(out / "result.png")
+    save("rgb", torch.from_numpy(np.array(image)))
+    write(diag / "layers.json", layers)
+    write(diag / "calls.json", [dict(path=p, op=o, inputs=json.loads(i), outputs=json.loads(y), count=n)
+                                for (p, o, i, y), n in calls.items()])
+    write(diag / "tensors.json", dict(shapes=extras, dtypes=dtypes))
+    if loras and not merged:
+        raise RuntimeError("LoRA configured but no merged weight was observed")
+    expected = {"noise", "pred", "neg_pred", "attn", "rope", "vae", "rgb"}
+    expected.update(tag + name for name in ("text", "qwen_ids", "t5_ids", "cond") for tag in ("", "neg_"))
+    expected.update(f"block{i}" for i in range(len(dit.blocks)))
+    expected.update(f"step{i+1}" for i in range(a.steps))
+    if set(shapes) != expected:
+        raise RuntimeError(f"Trace mismatch: {set(shapes) ^ expected}")
+    if (step != a.steps or len(grid) != a.steps + 1 or result.seed != a.seed or result.cfg_scale != 4.
+            or model.forge_objects.unet.model.predictor.shift != 1. or image.size != (a.width, a.height)):
+        raise RuntimeError("Unexpected generation parameters")
+    params = dict(forge=a.forge, model=report["models"][0], text_encoder=report["models"][1],
+                  vae=report["models"][2], prompt=a.prompt, negative=a.negative, lora=a.lora, seed=a.seed,
+                  cfg=4., shift=1., width=a.width, height=a.height, steps=a.steps, rng="cpu", sampler=a.solver,
+                  scheduler="uniform" if a.solver == "euler" else scheduler.lower(), profile=a.profile)
+    sources = {f: hashlib.sha256((a.forge / f).read_bytes()).hexdigest() for f in (
+        "backend/nn/anima.py", "backend/nn/llm/llama.py", "backend/nn/wan_vae.py",
+        "backend/text_processing/anima_engine.py", "backend/attention.py", "backend/operations.py",
+        "backend/memory_management.py", "backend/sampling/sampling_function.py",
+        "modules_forge/packages/k_diffusion/sampling.py", "backend/modules/k_model.py")}
+    report.update(args=params, sources=sources, sigmas=grid, timesteps=times, cfg_batches=batches,
+                  sampler_function=fn, infotext=result.infotexts[0], shapes=shapes, lora_merges=dict(merged),
+                  rgb_sha256=hashlib.sha256(image.tobytes()).hexdigest())
+    write(out / "manifest.json", report)
+    write(Path("results.json"), report)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--forge", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--lora", action="append", default=[], metavar="PATH:WEIGHT")
+    parser.add_argument("--solver", choices=SOLVERS, default="dpmpp-2m")
+    parser.add_argument("--profile", choices=("default", "fp16"), default="default")
+    parser.add_argument("--prompt", default=PROMPT)
+    parser.add_argument("--negative", default=NEGATIVE)
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--width", type=int, default=512)
+    parser.add_argument("--height", type=int, default=512)
+    parser.add_argument("--steps", type=int, default=12)
+    parser.add_argument("--dispatch", action="store_true")
+    parser.add_argument("--kernels", action="store_true")
+    parser.add_argument("--serial", action="store_true")
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--count", type=int, choices=[1], default=1, help=argparse.SUPPRESS)
+    a = parser.parse_args()
+    a.forge, a.out = a.forge.resolve(), a.out.resolve()
+    a.model = (a.model or a.forge / "models" / FILES[0]).resolve()
+    if a.worker:
+        return worker(a)
+    if a.out.exists() or a.out.is_relative_to(a.forge.parent):
+        parser.error("Use a fresh directory outside Forge")
+    if min(a.width, a.height, a.steps) < 1 or a.width % 16 or a.height % 16:
+        parser.error("Positive steps and image dimensions divisible by 16 required")
+    args = [item for key in ("model", "profile", "prompt", "negative", "seed", "width", "height", "steps")
+            for item in ("--" + key, str(getattr(a, key)))]
+    args += ["--" + key for key in ("dispatch", "kernels", "serial") if getattr(a, key)]
+    for item in a.lora:
+        path, strength = item.rsplit(":", 1)
+        path = Path(path).resolve()
+        if not path.is_file() or path.suffix.lower() != ".safetensors" or not math.isfinite(float(strength)):
+            parser.error("LoRA requires a local SafeTensors file and a finite strength")
+        args += ["--lora", f"{path}:{strength}"]
+    isolate(a.forge, a.out, 1, False, a.solver, worker_script=__file__, extra_args=args)
+
+
+if __name__ == "__main__":
+    main()

@@ -39,7 +39,7 @@ FLAGS = [
 ]
 
 
-def isolate(forge, out, count, split, solver):
+def isolate(forge, out, count, split, solver, *, worker_script=None, extra_args=(), runner=subprocess.run):
     if out.is_relative_to(forge.parent):
         raise ValueError("Use a separate benchmark directory outside the Forge installation")
     out.mkdir(parents=True, exist_ok=True)
@@ -76,7 +76,7 @@ def isolate(forge, out, count, split, solver):
             "-I",
             "-B",
             "-u",
-            str(Path(__file__).resolve()),
+            str(Path(worker_script or __file__).resolve()),
             "--forge",
             str(forge),
             "--out",
@@ -89,8 +89,9 @@ def isolate(forge, out, count, split, solver):
         ]
         if split:
             command.append("--split-cfg")
+        command.extend(extra_args)
         start = time.perf_counter()
-        subprocess.run(command, cwd=tmp, env=env, check=True)
+        runner(command, cwd=tmp, env=env, check=True)
         elapsed = time.perf_counter() - start
         report = json.loads((root / "results.json").read_text("utf-8"))
         report["process_seconds"] = elapsed
