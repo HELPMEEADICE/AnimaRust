@@ -4,6 +4,9 @@
 
 ### 混合精度开发版
 
+- 修复混合文本和 DiT 适配器切换时的重叠上传，以及离线秩 8 合并的 FP32 分段归约。CUDA 和 Vulkan 在 476 个目标的真实文件上通过两组共 110 项验收。
+- 默认 Vulkan 在 10de:2702 的稠密混合 2048³ 投影上融合末端 FP16 舍入。CUDA 和 Forge 基准增加按请求配对、逐图 RGB 校验和实际缓存命中记录。
+
 - CUDA SM89 的 BF16 Sage 支持在标准版及 2.9B 上离线合并 DiT 投影 LoRA。CLI 报告有序适配器、强度、合并方式和生效矩阵数。四组单、双 LoRA 的 244 个节点逐字节一致，见[合并测量](docs/forge-precision.md)。
 - 显式 FP16 在 CUDA、Vulkan 上新增四种大分辨率自由采样验证。Vulkan 对实测 RTX 4080 SUPER 默认使用双行调制，投影舍入有独立开关。CUDA DiT 和 Wan 共用一份同流 Lt 工作区。
 

@@ -414,6 +414,16 @@ def worker(a):
                         detail.dispatch(str(func), args, result)
             if a.dispatch and (step <= 1 or step >= a.steps):
                 op = str(func)
+                if a.trace_text and stack and stack[-1] == "lora" and op == "aten.mm.default":
+                    left, right = args
+                    key = f"{left.shape[0]}-{left.shape[1]}-{right.shape[1]}"
+                    samples = report.setdefault("lora_mm", {})
+                    if key not in samples:
+                        # Sample original operands and the unscaled FP32 result
+                        # without substituting data anywhere in the forward pass.
+                        samples[key] = dict(device=str(result.device), tensors={
+                            item: raw_tensor(diag, f"merge-{key}-{item}", tensor)
+                            for item, tensor in (("up", left), ("down", right), ("mm", result))})
                 if any(w in op for w in ("mm.", "addmm", "linear.", "conv2d", "conv3d", "layer_norm", "rms_norm", "convolution",
                                          "attention", "softmax", "silu", "gelu", "addcmul", "rope",
                                          "int8", "fp8", "quant", "scaled_mm", "int_mm",
@@ -580,6 +590,9 @@ def worker(a):
                 w = getattr(m, "weight", None)
                 layers[path] = dict(type=type(m).__qualname__, inputs=describe(args),
                                     kwargs=describe(kwargs), weight=describe(w))
+                if (a.trace_text and path.startswith("text.qwen3_06b.model.layers.")
+                        and path.endswith("_proj") and torch.is_tensor(w)):
+                    report.setdefault("text_weights", {})[path] = raw_tensor(diag, path + ".native", w)
                 if (loras and a.block_inputs and path.startswith("dit.blocks.0.")
                         and path.endswith(("_proj", "mlp.layer1", "mlp.layer2"))):
                     # Observe the actual weights after all patches and the final cast.
@@ -619,7 +632,7 @@ def worker(a):
                 if torch.is_tensor(result) and path.startswith(("dit.blocks.0.", "dit.t_", "dit.x_embedder",
                                                                 "dit.final_layer")):
                     save(path, result[i:i + 1], extra=True)
-            if path.startswith(("text.qwen3_06b.model.layers.0", "text.qwen3_06b.llm_adapter.blocks.0",
+            if (a.trace_text and path.startswith("text.qwen3_06b.model.layers.")) or path.startswith(("text.qwen3_06b.model.layers.0", "text.qwen3_06b.llm_adapter.blocks.0",
                                 "text.qwen3_06b.model.embed_tokens", "text.qwen3_06b.llm_adapter.embed")):
                 t = result[0] if isinstance(result, tuple) else result
                 if torch.is_tensor(t):
@@ -754,6 +767,7 @@ def main():
     parser.add_argument("--shift", type=float, default=1.0)
     parser.add_argument("--dispatch", action="store_true")
     parser.add_argument("--sage", action="store_true", help="Capture first self/cross SM89 SageAttention tensors")
+    parser.add_argument("--trace-text", action="store_true", help="Capture every Qwen layer and final projection weights")
     parser.add_argument("--block-inputs", action="store_true",
                         help="Capture both merged CFG branches at first-step DiT block 0 in native dtypes")
     parser.add_argument("--trace-dit", action="store_true", help="Save both CFG branches at every step and block")
@@ -788,6 +802,8 @@ def main():
     args += ["--" + key for key in ("dispatch", "kernels", "serial", "sage") if getattr(a, key)]
     if a.block_inputs:
         args.append("--block-inputs")
+    if a.trace_text:
+        args.append("--trace-text")
     if a.trace_dit:
         args.append("--trace-dit")
         for s, i in a.inspect_dit:

@@ -14,6 +14,24 @@ struct Factors<'a> {
     scale: f32,
 }
 
+// SM89 Torch FP32 mm splits these rank-eight products into three
+// contiguous K ranges. The independent probe in tools/lora_reduction.py
+// checks the unscaled products, before two low-precision rounding points.
+fn split_rank8(n: usize, k: usize, rank: usize) -> bool {
+    rank == 8 && matches!((n, k), (2048, 1024) | (1024, 2048))
+}
+
+fn rank8_row(row: &mut [f32], up: &[f32], down: &[f32]) {
+    let k = row.len();
+    let d: [&[f32]; 8] = std::array::from_fn(|i| &down[i * k..(i + 1) * k]);
+    for (j, out) in row.iter_mut().enumerate() {
+        let a = up[0] * d[0][j] + up[1] * d[1][j] + up[2] * d[2][j];
+        let b = up[3] * d[3][j] + up[4] * d[4][j] + up[5] * d[5][j];
+        let c = up[6] * d[6][j] + up[7] * d[7][j];
+        *out = (a + b) + c;
+    }
+}
+
 /// Precise preserves its original per-rank accumulation into the base.
 /// Mixed follows Forge's offline merge with one FP16 delta per adapter.
 pub(crate) fn merge(base: &[f16], layers: &[Layer], mixed: bool) -> Result<Vec<f16>> {
@@ -92,6 +110,10 @@ pub(crate) fn merge(base: &[f16], layers: &[Layer], mixed: bool) -> Result<Vec<f
                 }
                 for (i, row) in acc.chunks_exact_mut(k).enumerate() {
                     let origin = (start / k + i) * f.rank;
+                    if mixed && split_rank8(n, k, f.rank) {
+                        rank8_row(row, &f.up[origin..origin + 8], &f.down);
+                        continue;
+                    }
                     for (&a, b) in f.up[origin..origin + f.rank]
                         .iter()
                         .zip(f.down.chunks_exact(k))
@@ -127,6 +149,35 @@ pub(crate) fn merge(base: &[f16], layers: &[Layer], mixed: bool) -> Result<Vec<f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rank8_reduction_preserves_each_measured_group() {
+        for (n, k) in [(2048, 1024), (1024, 2048)] {
+            assert!(split_rank8(n, k, 8));
+            assert!(!split_rank8(n, k, 32));
+        }
+        for (n, k) in [
+            (1024, 1024),
+            (2048, 2048),
+            (3072, 1024),
+            (1024, 3072),
+            (2048, 8192),
+            (8192, 2048),
+        ] {
+            assert!(!split_rank8(n, k, 8));
+        }
+        let large = 2f32.powi(27);
+        for (terms, expected) in [
+            ([large, 0., 0., -large, 1., 0., 0., 0.], 0.),
+            ([large, 0., 0., -large, 0., 0., 1., 0.], 1.),
+            ([0., 0., 1., 0., 0., 0., large, -large], 1.),
+            ([large, -large, 1., 0., 0., 0., 0., 0.], 1.),
+        ] {
+            let mut row = [f32::NAN];
+            rank8_row(&mut row, &[1.; 8], &terms);
+            assert_eq!(row, [expected]);
+        }
+    }
 
     fn pair(scale: f32) -> Layer {
         Layer {
@@ -292,6 +343,39 @@ mod tests {
     fn native_projection() -> Result<()> {
         use anima_loader::{Weights, load_lora};
         use std::path::PathBuf;
+        if let Some(dir) = std::env::var_os("ANIMA_RANK8_TRACE") {
+            let dir = PathBuf::from(dir);
+            for (n, k) in [(1024, 2048), (2048, 1024)] {
+                let read = |key: &str, size: usize| -> Result<Vec<f32>> {
+                    let data = std::fs::read(dir.join(format!("merge-{n}-8-{k}-{key}.bin")))?;
+                    ensure!(data.len() == 4 * size);
+                    Ok(data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b))
+                        .collect())
+                };
+                let up = read("up", n * 8)?;
+                let down = read("down", 8 * k)?;
+                let expected = read("mm", n * k)?;
+                let mut row = vec![0.; k];
+                for i in 0..n {
+                    rank8_row(&mut row, &up[i * 8..i * 8 + 8], &down);
+                    for (j, value) in row.iter().enumerate() {
+                        assert_eq!(
+                            value.to_bits(),
+                            expected[i * k + j].to_bits(),
+                            "mm {n}x{k} at {i},{j}"
+                        );
+                    }
+                }
+                eprintln!(
+                    "rank 8: {} FP32 products bitwise identical for {n}x{k}",
+                    n * k
+                );
+            }
+        }
         if let Some(dirs) = std::env::var_os("ANIMA_MERGE_REFERENCES") {
             for dir in std::env::split_paths(&dirs) {
                 check_merged_block(&dir)?;

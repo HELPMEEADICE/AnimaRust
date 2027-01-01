@@ -43,3 +43,10 @@ cargo build --release --manifest-path tools/text_lora/Cargo.toml --target-dir ta
 ## 独立工具维护
 
 A59 将独立工具接到新 `LoraMode::Online`，避免主工作区测试遗漏路径引用的接口变化。该工具有自己的 Cargo 工作区，单独执行 `cargo test --release --manifest-path tools/text_lora/Cargo.toml --no-run` 和 `cargo build --release --manifest-path tools/text_lora/Cargo.toml`。仅引入网络的一部分，独立构建会报告未使用的投影和缓存入口。双端的 base、active、zero 三次文本回归实测通过，报告 `artifacts/mp/large/qwen-oracle-01/report.json`。两端清理空闲池后都从 1,084,700,672 字节升至 1,094,793,216 字节，再恢复到原值。
+## A61 文本与 DiT 联合合并
+
+同一份秩 8、BF16 的 476 目标 LoRA，强度 0.8。独立显式 FP16 参考 `artifacts/mp/large/fp16-textmix-01`，两次增加诊断记录的采集分别为 `fp16-textmix-probe-02`、`fp16-textmix-probe-03`。保持原始种子、标准 512²、DPM++ 2M / Normal、CFG 4、Shift 1、12 步。两端完整出图后按原阈值逐节点对比。
+
+- A59 双端第 11、12 步 latent 相对 RMSE 分别 0.030721、0.030654，未达标。失败数据在 `E:/AnimaRust-artifacts/2027-01-01-textmix-v59-lock`。另在 `textmix-v58`、`textmix-v59` 用 Auto 做的两次实验还有一条验证器错误，因显式 FP16 检查禁止 fallback 字段。原始错误全部保留。
+- A61 修复[秩 8 归约](forge-precision.md)后，`E:/AnimaRust-artifacts/2027-01-01-textmix-v61-lock` 的 CUDA、Vulkan 每组 55 项全部达标，分别 53 项逐字节一致，首次非零差异均为 VAE。RGB PSNR 为 65.177、65.195 dB，SSIM 分别为 0.999895 和 0.999896。另在 `artifacts/mp/large/diag-mix-a61` 单独检查每层 Qwen 的 Q、K、V 和输出，28 层均与第三次参考逐位一致。
+- CUDA Auto 采用带原因的 FP16 回退，`artifacts/mp/large/diag-auto-a61` 单独通过原生 validate，目录中 65 份二进制转储与显式 FP16 的 CUDA 逐字节一致。含文本的离线 LoRA 不自动进入 BF16 Sage。实卡热切换验证见[内存策略](architecture.md)。

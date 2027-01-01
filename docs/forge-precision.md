@@ -292,3 +292,12 @@ A51 用显式 `--attention sage` 运行。Rust 依照完整的权重目录构造
 独立算子对照可在 `tools/test-hardware.ps1` 的环境下用 `ANIMA_MERGE_REFERENCES` 提供一个或多个绝对采集路径（Windows 用分号分隔），运行 `cargo test --release -p anima-model --lib merge::tests::native_projection -- --ignored --nocapture`。每组 62,914,560 个 BF16 值，共 251,658,240 个值逐位一致。日志为 `artifacts/mp/fixed-bf16-*-a56.log`。
 
 v56 CUDA Auto 自由采样使用独立 CPU 种子 1234、512²、DPM++ 2M Normal、12 步、CFG 4、Shift 1。四组 55、55、67、67 个节点全部逐字节一致，包括 48 步 latent。日志 `artifacts/mp/lora-sage-a56.log`，完整轨迹 `E:/AnimaRust-artifacts/2027-01-01-lora-sage-a56`。单次离线合并计时为 3.212、4.293、4.675、6.493 秒，独立采集只代表一次冷加载，不能当作热切换时间。在线 LoRA、文本或适配器分支、量化、低显存不使用这套 Sage 合并规则。
+## A61 秩 8 离线合并的两种归约
+
+真实 BF16 LoRA 同时覆盖 280 个 DiT 和 196 个 Qwen 矩阵。用标准模型、强度 0.8、512² 湖景、种子 1234、合批 CFG 4、Shift 1、DPM++ 2M Normal 12 步采集独立显式 FP16 参考。按顺序累加八个乘积时，Qwen 的 440,401,920 个临时 FP16 权重中只有四个不同，但两端第 11、12 步 latent 均超限。相同提示去掉 LoRA 后文本和去噪轨迹逐字节一致。
+
+在隔离参考上加入 `--trace-text --dispatch` 导出全部 Qwen 投影、各层输出、每种形状首个 FP32 mm 的两个输入与未缩放结果。原始参考 `artifacts/mp/large/fp16-textmix-01` 与两次诊断采集 `fp16-textmix-probe-02`、`fp16-textmix-probe-03` 的常规 55 个节点全部逐字节一致。首次投影偏差位于零基第 8 层 q_proj 第 717 列，18 个词元中有 14 个相差至多 2.38419e-7。对应权重 [717,921] 从参考的 0.00026416778564453125 变成 0.0002644062042236328。分组结果刚好跨越 FP16 舍入边界。
+
+用 [独立矩阵探针](../tools/lora_reduction.py) 在相同 GPU、Torch 版本与 TF32 关闭条件下测试每个 K 位置三元组。放入两个相反的大数和 1，改变 1 的位置，先合并两个大数才能保留 1。以此恢复加法次序，再将原始输入按该顺序重算，逐位比较真实 FP32 乘积。按 M、K、N 计，只有 2048×8×1024 和 1024×8×2048 需要连续三项、三项、两项分别求和，再将三个部分从左至右相加。另六种实测形状按原顺序累加。不能只根据最终 FP16 权重判断分组。
+
+[八组乘积](benchmark/lora-rank8-a61.csv)共 49,283,072 个 FP32 元素，原顺序在两个特殊形状分别差 10,660 和 11,927 个。调整后重放全部相同，原始结果在 `artifacts/mp/lora-tree-01.json`。设 `ANIMA_RANK8_TRACE` 为第三次采集的 diag 绝对目录，再运行 `merge::tests::native_projection`，Rust 独立固定输入验证两种形状的 4,194,304 个结果逐位一致。应用范围仅为混合离线合并的这两个秩 8 形状。Precise 及在线低秩增量不改变。
