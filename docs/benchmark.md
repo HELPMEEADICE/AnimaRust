@@ -117,3 +117,18 @@ Vulkan 独立构建按相同的 256²、4 步和 seed 序列连续生成了 100 
 | 三合一 Turbo GGUF 加 0.35 LoRA，8 步 CFG 1 | 2493.1 | 3790.6 |
 
 标准版 FP8 相对 BF16 在两端各少约 1497 MiB。FP8 常驻设备的矩阵保留原字节和行缩放。CUDA 按矩阵临时解码并执行 cuBLAS，Vulkan 在 GPU 分块计算内转换。两者使用 FP16 乘数、FP32 累加。该轮有并行测试，因此未将运行时间作为吞吐量样本。
+## SM89 BF16 与 SageAttention2
+
+`artifacts/mp/large/sage-bench-02` 实际对照 Forge 默认设置与 A35 CUDA 显式 Sage。RTX 4080 SUPER，驱动 621.14，标准版、512²、12 步 DPM++ 2M Normal，CFG 4，shift 1，条件合批，标准小屋提示，CPU 种子 1234 起，连续请求自动递增。校验权重哈希、14 份随机流、sigma 网格及两侧实际配置。两个程序交替运行，三次独立冷启动，第三次首张之后预热 3 张再取 10 张。单独保存全图的 A35 运行不计入时间。
+
+| 热推理（秒） | 均值 | 中位 | P90 | P95 | 总体标准差 | 最小 | 最大 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| forge | 0.854503 | 0.855654 | 0.870258 | 0.875128 | 0.014176 | 0.826278 | 0.879998 |
+| cuda | 0.858050 | 0.857537 | 0.866685 | 0.866940 | 0.005540 | 0.850705 | 0.867195 |
+进程启动至首个 PNG 的中位数为 Forge 13.373 s、CUDA 6.412 s。热去噪中位数 819.02 / 820.51 ms，热解码 23.80 / 31.59 ms，热文本 0.073 / 3.83 ms。连续进程观测的整卡显存峰值 6812 / 7440 MiB，进程 RSS 峰值约 5728 / 5634 MiB，GPU 最高温度 67.09 / 67.14 °C，最高频率均为 2805 MHz。OS 页缓存可能已热。驱动占用包括桌面，内部分配统计口径不同。A35 CLI 对工作区的说明已在 `442a0f3` 更正。
+
+`strict_comparison=false`。Forge 使用 process_images 到最终同步的墙钟，Rust 计 Engine.generate。阶段时间分别用 CUDA 事件与墙钟，提示缓存、内存分配和 VAE 归约不同。这组中位数相差约 0.22%，不能据此断言领先。[各项统计](benchmark/sage-a35-summary.csv)、[逐图](benchmark/sage-a35-images.csv)、[逐步](benchmark/sage-a35-steps.csv)、[单独 PNG 复测](benchmark/sage-images-a35.csv)。原始 JSON 和 GPU 采样保留在本地。
+
+```powershell
+& $py -I -B tools/precision_bench.py --forge $forge --exe $exe --inputs target/release/examples/benchmark_inputs.exe --out $newDir --engines forge cuda --attention sage --forge-precision default --precision auto --memory high
+```
