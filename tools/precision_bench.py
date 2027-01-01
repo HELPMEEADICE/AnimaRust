@@ -207,8 +207,20 @@ def check_sage_config(c, *, automatic=False):
     if (c["memory"] not in (("high", "auto") if automatic else ("high",)) or c["precision"] != "auto"
             or any(c[k + "_precision"] not in (None, "auto") for k in ("dit", "text", "vae"))):
         raise ValueError("Sage requires High memory and Auto precision for every component")
-    if (c["width"], c["height"]) != (512, 512) or cfg_batch(c) != 2 or c["lora"]:
-        raise ValueError("Sage requires 512x512, batched CFG with CFG > 1, and no LoRA")
+    if cfg_batch(c) != 2 or c["lora"]:
+        raise ValueError("Sage requires batched CFG with CFG > 1 and no LoRA")
+    if c.get("paired_large"):
+        from sage_matrix import LARGE_RESOLUTIONS
+
+        if (not c.get("paired_requests") or (c["width"], c["height"]) not in LARGE_RESOLUTIONS
+                or c["attention"] not in ("sage", "auto") or c["memory"] != "high"
+                or (c["solver"], c["steps"], c["cfg"], c["shift"]) != ("dpmpp-2m", 12, 4., 1.)
+                or (c["prompt"], c["negative"], c["seed"]) != (PROMPT, NEGATIVE, 1234)):
+            raise ValueError("--paired-large requires --paired-requests, --attention sage or auto, High memory, "
+                             "a supported large resolution, the default prompts, seed 1234, 12-step DPM++ 2M "
+                             "Normal, CFG 4 and shift 1")
+    elif (c["width"], c["height"]) != (512, 512):
+        raise ValueError("Sage requires 512x512 outside --paired-large")
 
 
 def check_sage_forge(report):
@@ -260,13 +272,23 @@ def check_native_route(c, backend, plan, jobs):
         raise ValueError(f"Invalid {backend} Sage flag")
     if requested == "fp16":
         check_fp16_native(plan)
-    if requested == "sage" or plan.get("sage"):
+    if requested == "sage" or plan.get("sage") or c.get("paired_large"):
         if backend != "cuda" or c["gpu"].get("compute_cap") != "8.9":
             raise ValueError("Sage requires CUDA on an NVIDIA SM89 GPU")
         if requested not in (None, "auto", "sage"):
             raise ValueError(f"Unexpected Sage pipeline for --attention {requested}")
         check_sage_config(c, automatic=requested != "sage")
-        check_sage_native(plan, jobs)
+        if c.get("paired_large"):
+            # Share the full-network validator without relaxing the original
+            # 512x512 check. Even Auto must actually select large SM89 Sage.
+            from sage_matrix import check_cli
+
+            for job in jobs:
+                if job.get("precision") != plan:
+                    raise ValueError("Unexpected large CLI precision plan")
+                check_cli(job, dict(args=c, gpu=c["gpu"]["name"]), 28, large=True)
+        else:
+            check_sage_native(plan, jobs)
     elif (plan.get("accelerated_bf16") or plan.get("dit") == "bf16"
           or "SageAttention" in (plan.get("attention") or "")):
         raise ValueError("Native components indicate Sage without a confirmed Sage route")
@@ -489,7 +511,8 @@ def pixel_checks(c, processes):
 
 def check_request_config(c):
     check_sage_config(c, automatic=True)
-    if (set(c["engines"]) != {"forge", "cuda"} or c["attention"] not in (None, "auto")
+    attention = ("sage", "auto") if c.get("paired_large") else (None, "auto")
+    if (set(c["engines"]) != {"forge", "cuda"} or c["attention"] not in attention
             or c["solver"] not in ("dpmpp-2m", "euler", "euler-a") or c["steps"] not in (12, 20, 28)
             or c["cfg"] != 4 or c["shift"] != 1
             or c["noise"] or c["rng"] != "CPU" or not c["inputs"] or c["forge_results"]
@@ -498,6 +521,18 @@ def check_request_config(c):
         raise ValueError("--paired-requests needs fresh Forge and CUDA Auto, distinct prompts, CPU RNG, "
                          "--inputs, 12/20/28 steps with DPM++ 2M, Euler or Euler A, CFG 4, shift 1, "
                          "no injection, smoke or PNG capture")
+
+
+def large_reference(c):
+    """Pin the standard 28-block files and the first RGB independently of both timed workers."""
+    from trace_sage_vae import LARGE_DIGESTS, LARGE_WEIGHTS
+
+    if tuple(c["sha256"][f] for f in c["files"]) != LARGE_WEIGHTS:
+        raise ValueError("--paired-large requires the locked standard DiT, Qwen3 and Wan VAE weights")
+    digest = LARGE_DIGESTS[(c["width"], c["height"])].get("rgb.bin")
+    if not isinstance(digest, str) or len(digest) != 64:
+        raise ValueError("Missing independent Forge reference RGB digest")
+    return digest
 
 
 def request_records(c, out, processes, errors, grid_sha256):
@@ -557,8 +592,9 @@ def request_records(c, out, processes, errors, grid_sha256):
     # Compare against the checkpoint rather than accepting any supported pair
     # of depths. CUDA can precede Forge in the rotated launch order.
     depth = next(iter(depths)) if len(depths) == 1 else None
-    if depth not in (28, 40) or any(p["precision"].get("dit_blocks") != depth
-                                    for p in processes if p["engine"] == "cuda"):
+    allowed = (28,) if c.get("paired_large") else (28, 40)
+    if depth not in allowed or any(p["precision"].get("dit_blocks") != depth
+                                   for p in processes if p["engine"] == "cuda"):
         errors.append("CUDA DiT depth does not match a single 28- or 40-block BF16 checkpoint")
     return records, commands, depth
 
@@ -588,6 +624,12 @@ def request_report(c, out, processes, checks, inputs):
         if sha256(Path(name)) != digest:
             errors.append(f"Changed benchmark input: {name}")
     records, commands, depth = request_records(c, out, processes, errors, inputs.get("sigmas_sha256"))
+    reference = None
+    if c.get("paired_large"):
+        check_request_config(c)
+        reference = large_reference(c)
+        if reference != c["first_forge_rgb_f32_sha256"]:
+            errors.append("Large reference changed during the run")
     for launch in range(1, c["cold"] + 1):
         count = 1 if launch < c["cold"] else 1 + c["warmup"] + c["hot"]
         for i in range(count):
@@ -624,6 +666,10 @@ def request_report(c, out, processes, checks, inputs):
                     digest = row[engine + "_rgb_sha256"] = hashlib.sha256(data).hexdigest()
                     if (not i and digest != first) or (engine == "forge" and digest != job["rgb_sha256"]):
                         problems.append(f"{engine} RGB differs from the recorded image")
+                    if reference and not i:
+                        # forge_precision stores rgb.bin as little-endian HWC FP32.
+                        if hashlib.sha256(rgb[engine].astype("<f4")).hexdigest() != reference:
+                            problems.append(f"{engine} first RGB differs from the independent large Forge capture")
                 except (OSError, ValueError) as exc:
                     problems.append(f"{engine} RGB unavailable: {exc}")
             values, outside = {}, []
@@ -654,6 +700,11 @@ def request_report(c, out, processes, checks, inputs):
                       "steps. Forge recomputes them. Matching RGB does not establish full-layer equivalence.",
                       "Native sampler grid and noise were replayed outside timing. Stage and step clocks still differ.",
                   ])
+    if reference:
+        result.update(paired_large=True, resolution=[c["width"], c["height"]], attention=c["attention"],
+                      first_forge_rgb_f32_sha256=reference)
+        result["caveats"].append("Only seed 1234 is also checked against an independent Forge capture. "
+                                 "All seeds require exact RGB agreement between the timed workers.")
     if not errors:
         hot = [r for r in pairs if r["phase"] == "hot"]
         result["hot"] = {engine: statistics_row([r[engine + "_request_rgb_s"] for r in hot])
@@ -668,6 +719,8 @@ def configure(args):
     if out.is_relative_to(forge.parent) or out.exists():
         raise ValueError("Use a new directory outside the Forge installation")
     sage = args.attention == "sage"
+    if getattr(args, "paired_large", False) and not getattr(args, "paired_requests", False):
+        raise ValueError("--paired-large requires --paired-requests")
     if args.memory is None:
         args.memory = "high" if sage else "auto"
     if args.engines is None:
@@ -728,6 +781,8 @@ def configure(args):
         c["noise"] = str(args.noise.resolve())
         paths.append(c["noise"])
     c.update(system=platform.platform(), python=sys.version, sha256={p: sha256(Path(p)) for p in paths})
+    if c.get("paired_large"):
+        c["first_forge_rgb_f32_sha256"] = large_reference(c)
     return c
 
 
@@ -765,6 +820,9 @@ def main():
     parser.add_argument("--paired-requests", action="store_true", default=argparse.SUPPRESS,
                         help="Compare warm prepared requests through host RGB return. Requires --inputs, "
                              "28/40-block SM89 Sage, 12/20/28 steps and a CLI with --benchmark-rgb-dir.")
+    parser.add_argument("--paired-large", action="store_true", default=argparse.SUPPRESS,
+                        help="Separate --paired-requests profile for 768x768, 1024x1024, 832x1216 or 1216x832. "
+                             "Use the standard 28-block model, --attention sage or auto and --memory high.")
     args = parser.parse_args()
     c = configure(args)
     if not shutil.which("nvidia-smi"):

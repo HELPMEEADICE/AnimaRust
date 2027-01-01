@@ -1,6 +1,7 @@
 """CPU-only checks for paired benchmark accounting and read-only reuse."""
 from argparse import Namespace
 from collections import Counter
+from contextlib import ExitStack
 import hashlib
 import json
 import math
@@ -286,6 +287,50 @@ class SageTests(unittest.TestCase):
             with self.subTest(attention=choice):
                 self.run_pair(choice)
 
+    def test_paired_large_requires_explicit_scope_and_real_standard_sage(self):
+        import trace_sage_vae as pins
+
+        c = dict(paired_requests=True, paired_large=True, engines=["forge", "cuda"],
+                 forge_precision="default", precision="auto", dit_precision=None, text_precision=None,
+                 vae_precision=None, memory="high", width=768, height=768, serial_cfg=False, cfg=4, lora=[],
+                 attention="sage", steps=12, solver="dpmpp-2m", shift=1, noise=None, rng="CPU", inputs="inputs",
+                 forge_results=None, prompt=bench.PROMPT, negative=bench.NEGATIVE, seed=1234, smoke=False,
+                 save_images=False, gpu=dict(name="Test", compute_cap="8.9"), files=list(self.components),
+                 sha256=dict(zip(self.components, pins.LARGE_WEIGHTS)))
+        for w, h in ((768, 768), (1024, 1024), (832, 1216), (1216, 832)):
+            for mode in ("sage", "auto"):
+                settings = dict(c, width=w, height=h, attention=mode)
+                bench.check_request_config(settings)
+                self.assertEqual(bench.large_reference(settings), pins.LARGE_DIGESTS[w, h]["rgb.bin"])
+                plan = dict(self.plan, dit_blocks=28, resolution=[w, h])
+                job = dict(backend="cuda", memory="High", precision=plan, seed=1234, device_name="Test",
+                           cfg_batch=2, steps_s=[.1] * 12)
+                bench.check_native_route(settings, "cuda", plan, [job])
+                with self.assertRaisesRegex(ValueError, "512x512"):
+                    bench.check_request_config(dict(settings, paired_large=False))
+                for change in (dict(dit_blocks=40), dict(resolution=[512, 512]), dict(fallback="other"),
+                               dict(dit="fp16", sage=False, accelerated_bf16=False, attention="FP16")):
+                    bad = dict(plan, **change)
+                    with self.subTest(mode=mode, change=change), self.assertRaises(ValueError):
+                        bench.check_native_route(settings, "cuda", bad, [dict(job, precision=bad)])
+                with self.assertRaises(ValueError):
+                    bench.check_native_route(settings, "cuda", plan, [job, dict(job, memory="Low")])
+        for bad in (dict(paired_requests=False), dict(width=512, height=512), dict(height=1024),
+                    dict(attention=None), dict(attention="fp16"), dict(memory="auto"), dict(solver="euler"),
+                    dict(steps=20), dict(steps=28), dict(cfg=1), dict(shift=2.), dict(lora=["a:1"]),
+                    dict(prompt="changed"), dict(negative="changed"), dict(seed=1235), dict(serial_cfg=True),
+                    dict(rng="NV"), dict(noise="noise.bin"), dict(forge_precision="fp16"), dict(smoke=True)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.check_request_config(c | bad)
+        for key in self.components:
+            with patch.dict(c["sha256"], {key: "0"*64}), self.assertRaisesRegex(ValueError, "locked"):
+                bench.large_reference(c)
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["bench", "--paired-large", "--out", str(Path(tmp)/"new"),
+                    "--forge", str(Path(tmp)/"install"/"private")]
+            with patch.object(sys, "argv", args), self.assertRaisesRegex(ValueError, "--paired-requests"):
+                bench.main()
+
     def test_prepared_request_pairing_and_failure_retention(self):
         import sage_matrix as sage
 
@@ -301,11 +346,14 @@ class SageTests(unittest.TestCase):
             with (self.subTest(depth=depth, solver=solver, steps=steps),
                   patch.object(sage, "bf16_shapes", side_effect=lambda p: shapes[Path(p).name])):
                 self.run_pair("auto", paired=True, solver=solver, steps=steps)
+                if depth == 28:
+                    with patch.dict(self.plan, resolution=[768, 768]):
+                        self.run_pair("sage", paired=True)
 
     def run_pair(self, choice, paired=False, solver="dpmpp-2m", steps=12):
         from PIL import Image
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as fixture:
             root = Path(tmp).resolve()
             fake = root / "fake"
             fake.write_bytes(b"fixture")
@@ -321,9 +369,19 @@ class SageTests(unittest.TestCase):
             noise = {i: [hashlib.sha256(f"{i}-{n}".encode()).hexdigest() for n in range(draws)]
                      for i in range(1234, 1248)}
             gpu = dict(name="Test", uuid="id", driver_version="v1", compute_cap="8.9")
-            image = Image.new("RGB", (512, 512))
+            size = tuple(self.plan["resolution"])
+            large = size != (512, 512)
+            image = Image.new("RGB", size)
             image.putpixel((3, 4), (255, 255, 255))
             digest = hashlib.sha256(image.tobytes()).hexdigest()
+            if large:
+                import numpy as np
+                import trace_sage_vae as pins
+
+                expected = hashlib.sha256(np.asarray(image, dtype="<f4")).hexdigest()
+                hashes = tuple(bench.sha256(Path(f)) for f in files)
+                fixture.enter_context(patch.object(pins, "LARGE_WEIGHTS", hashes))
+                fixture.enter_context(patch.dict(pins.LARGE_DIGESTS, {size: {"rgb.bin": expected}}))
             launches = []
 
             def records(folder, engine, count):
@@ -366,8 +424,9 @@ class SageTests(unittest.TestCase):
                     bench.write(folder / "launch.json", dict(argv=command))
                 if choice:
                     self.assertEqual(command[command.index("--attention") + 1], choice)
-                memory = "high" if choice == "sage" else "auto"
+                memory = "high" if choice == "sage" or large else "auto"
                 for flag, value in dict(memory=memory, precision="auto", backend="cuda",
+                                        width=str(size[0]), height=str(size[1]),
                                         sampler=solver, steps=str(steps), scheduler=scheduler).items():
                     self.assertEqual(command[command.index("--" + flag) + 1], value)
                 jobs = records(folder, "cuda", int(command[command.index("--batch-size") + 1]))
@@ -386,6 +445,9 @@ class SageTests(unittest.TestCase):
                 argv.extend(["--attention", choice])
             if paired:
                 argv.append("--paired-requests")
+                if large:
+                    argv.extend(["--paired-large", "--width", str(size[0]), "--height", str(size[1]),
+                                 "--memory", "high"])
             elif choice != "sage":
                 argv.extend(["--engines", "forge", "cuda"])
             inputs = dict(errors=[], sigmas_sha256=grid, noise_sha256=noise)
@@ -402,6 +464,7 @@ class SageTests(unittest.TestCase):
             self.assertFalse(report["strict_comparison"])
             self.assertEqual(report["config"]["engines"], ["forge", "cuda"])
             self.assertEqual(report["config"]["requested_attention"], choice)
+            self.assertEqual("paired_large" in report["config"], large)
             self.assertTrue(report["native_routes"]["cuda"]["sage"])
             self.assertEqual(report["config"]["gpu"]["compute_cap"], "8.9")
             self.assertTrue(any("SageAttention" in line for line in report["caveats"]))
@@ -426,7 +489,21 @@ class SageTests(unittest.TestCase):
                 self.assertEqual(result["hot"]["forge"]["median"], .95)
                 self.assertAlmostEqual(result["cuda_over_forge_median"], .9 / .95)
                 self.assertTrue(all(r["inference_s"] == 1 for r in report["images"]))
-                if solver == "dpmpp-2m":
+                if large:
+                    self.assertEqual(result["first_forge_rgb_f32_sha256"], expected)
+                    self.assertEqual(result["resolution"], list(size))
+                    self.assertEqual(result["attention"], choice)
+                    self.assertTrue(result["paired_large"])
+                    # Two identical timed outputs must still fail a different
+                    # independently captured Forge RGB for the initial seed.
+                    with patch.dict(pins.LARGE_DIGESTS, {size: {"rgb.bin": "0"*64}}):
+                        failed = bench.request_report(report["config"], out, report["processes"],
+                                                      report["first_rgb"], report["inputs"])
+                    self.assertFalse(failed["eligible"])
+                    self.assertNotIn("hot", failed)
+                    self.assertEqual([p["index"] for p in failed["pairs"] if p["errors"]], [0, 0, 0])
+                    self.assertTrue(all(p["rgb_exact"] for p in failed["pairs"]))
+                elif solver == "dpmpp-2m":
                     self.reject_bad_pairs(out, report)
                 elif solver == "euler-a":
                     self.reject_mismatched_inputs(out, report)

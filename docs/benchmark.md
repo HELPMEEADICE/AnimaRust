@@ -149,3 +149,9 @@ Vulkan 独立构建按相同的 256²、4 步和 seed 序列连续生成了 100 
 [首次配对复验](paired-performance.md)的 16 对 RGB 全部逐字节一致。10 张热图的请求中位数为 Forge 864.825 ms、CUDA 752.400 ms。详见[逐张与逐阶段统计](benchmark/sage-requests-a57.csv)。
 
 [A62 的三组复测](paired-performance.md)使用同一份解压的双后端程序。标准版 Euler 20、2.9B Euler A 28、Silvermoon DPM++ 2M 12 在 512² 各测 3 次独立冷启动、3 张预热和 10 张连续热图。共 48 对图像逐字节一致，包含全部 480 对随机抽样。CUDA 热图中位数分别为 Forge 的 88.83%、90.18%、88.13%，连续进程整卡峰值分别高 854、1015、990 MiB。各阶段、样本和哈希见 [A62 CSV](benchmark/sage-requests-a62.csv)。不据此推断其他分辨率、硬件或原生 Vulkan 性能。
+
+## 大图 Sage 配对
+
+在配对命令加 `--paired-large --width 768 --height 768 --memory high --attention auto`。要求标准版 28 层、原始默认提示、首张 seed 1234、12 步 DPM++ 2M Normal、CFG 4、shift 1、无 LoRA、原生 CPU 随机流。仅接受大图参考中锁定的四种尺寸。每次首图 RGB 要额外通过独立 Forge 采样哈希，所有图按序验证随机流、时间网格、实际精度与缓存状态。默认 512² 门槛未变。
+
+A68s 在 `artifacts/mp/nvme/sage-requests-a68s-768x768` 的 16 对请求均逐字节一致。独立冷启动三次的进程至首张 PNG 墙钟中位数分别为 CUDA 7.656 秒、Forge 13.621 秒。各三张预热后十张热图从请求准备完毕至主机 RGB 的中位数分别为 1772.468、1759.071 ms，CUDA / Forge 为 1.00762。去噪各 1691.994、1687.429 ms，VAE 各 69.537、49.522 ms。连续进程整卡峰值 8692、7034 MiB。两边缓存检查和请求边界与 512² 相同，内部管理与显存策略仍有差异。
