@@ -1,0 +1,174 @@
+//! Real SM89 BF16 cache invalidation. Uses the paths in tools/test-hardware.ps1.
+//! Run with cargo test --release -p anima-cli --test sage_cache -- --ignored --nocapture
+#![cfg(feature = "cuda")]
+
+use anima_cuda::Cuda;
+use anima_model::{
+    Attention, Engine, Memory, PrecisionPolicy, Request, Sampler, Scheduler, prompt::Tokenizers,
+};
+use anima_tensor::Backend;
+use anyhow::{Result, bail, ensure};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn open(gpu: Cuda) -> Result<Engine<Cuda>> {
+    let model = PathBuf::from(env::var("ANIMA_MODEL")?);
+    let text = PathBuf::from(env::var("ANIMA_TEXT")?);
+    let vae = PathBuf::from(env::var("ANIMA_VAE")?);
+    let engine = Engine::open_with_precision(
+        gpu,
+        &model,
+        Some(&text),
+        Some(&vae),
+        Memory::High,
+        PrecisionPolicy {
+            attention: Attention::Sage,
+            ..Default::default()
+        },
+    )?;
+    let plan = engine.precision();
+    ensure!(plan.sage && plan.allow_cfg_batch && plan.source_text_weights && !plan.quantized);
+    Ok(engine)
+}
+
+fn draw(engine: &mut Engine<Cuda>, req: &Request) -> Result<(Vec<u8>, u64)> {
+    let image = engine.generate(req, |_, _| true)?;
+    ensure!((image.width, image.height, image.stats.cfg_batch) == (512, 512, 2));
+    ensure!(image.rgb.len() == 512 * 512 * 3);
+    ensure!(image.rgb.iter().any(|&v| v != image.rgb[0]), "flat image");
+    ensure!(image.stats.peak >= image.stats.live && image.stats.live > 0);
+    engine.trim()?;
+    // Tracked resident storage only. This excludes transient Sage allocations.
+    let live = engine.memory().0;
+    ensure!(live > 0 && live <= image.stats.live);
+    Ok((image.rgb, live))
+}
+
+fn rejected<T>(result: Result<T>, reason: &str) -> Result<()> {
+    let Err(error) = result else {
+        bail!("expected rejection containing {reason:?}");
+    };
+    ensure!(
+        error.to_string().contains(reason),
+        "expected {reason:?}, got {error:#}"
+    );
+    Ok(())
+}
+
+fn rejected_inputs(engine: &mut Engine<Cuda>, req: &Request) -> Result<()> {
+    let lora = [(PathBuf::from(env::var("ANIMA_LORA")?), 0.6)];
+    rejected(engine.set_loras(&lora), "does not support LoRA")?;
+    rejected(engine.merge_loras(&lora), "does not support LoRA")?;
+
+    // The first file the shared encoder would write must remain untouched.
+    let dir = env::temp_dir().join(format!(
+        "anima-sage-cache-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    fs::create_dir(&dir)?;
+    let old = dir.join("qwen_ids.bin");
+    fs::File::create_new(&old)?.write_all(b"previous run")?;
+    let traced = Request {
+        trace: Some(dir.clone()),
+        ..req.clone()
+    };
+    let generate = engine.generate(&traced, |_, _| true);
+    let encode = engine.encode_prompts(&req.prompt, &req.negative, Some(&dir));
+    let saved = fs::read(&old)?;
+    fs::remove_file(old)?;
+    fs::remove_dir(dir)?;
+    ensure!(saved == b"previous run", "overwrote an existing Sage trace");
+    rejected(generate, "requires an empty directory")?;
+    rejected(encode, "requires an empty directory")?;
+
+    // Count the T5 end token. Accept a full context and reject one extra row
+    // in either branch rather than silently truncating the condition.
+    let full = ["lake"; 511].join(" ");
+    let long = Request {
+        prompt: format!("{full} lake"),
+        ..req.clone()
+    };
+    let tokens = Tokenizers::new()?;
+    ensure!(tokens.encode(&full)?.t5.len() == 512);
+    ensure!(tokens.encode(&long.prompt)?.t5.len() == 513);
+    for values in engine.encode_prompts(&full, &req.negative, None)? {
+        ensure!(values.len() == 512 * 1024 && values.iter().all(|x| x.is_finite()));
+    }
+    rejected(engine.generate(&long, |_, _| true), "at most 512 T5 tokens")?;
+    rejected(
+        engine.encode_prompts(&req.prompt, &long.prompt, None),
+        "at most 512 T5 tokens",
+    )?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA SM89 and standard BF16 Anima, Qwen, VAE and LoRA paths"]
+fn sage_cache() -> Result<()> {
+    let gpu = Cuda::new(0)?;
+    if !gpu.capabilities().native_bf16 {
+        writeln!(
+            io::stderr(),
+            "SKIP sage_cache: CUDA device 0 lacks SM89 Sage support"
+        )?;
+        return Ok(());
+    }
+    let a = Request {
+        prompt: "a red cabin in a snowy forest, sunrise".into(),
+        negative: "low quality, blurry".into(),
+        seed: 1234,
+        steps: 3,
+        sampler: Sampler::Dpm2m,
+        scheduler: Scheduler::Normal,
+        ..Default::default()
+    };
+    let b = Request {
+        prompt: "a blue sailboat on the ocean, bright sunlight".into(),
+        negative: "snow, trees, mountains".into(),
+        ..a.clone()
+    };
+    let mut engine = open(gpu)?;
+    let first = draw(&mut engine, &a)?;
+    let switched = draw(&mut engine, &b)?;
+    ensure!(switched.0 != first.0, "B reused A's result");
+    ensure!(switched.1 == first.1, "resident bytes changed after B");
+    ensure!(draw(&mut engine, &a)? == first, "A drifted after B");
+
+    // Cancel only after all 28 cross-attention layers have seen B.
+    let mut steps = Vec::new();
+    let cancelled = engine.generate(&b, |done, total| {
+        steps.push((done, total));
+        done == 0
+    });
+    rejected(cancelled, "cancelled")?;
+    ensure!(steps == [(0, b.steps), (1, b.steps)]);
+    engine.trim()?;
+    ensure!(
+        engine.memory().0 <= first.1,
+        "resident bytes grew on cancellation"
+    );
+    ensure!(draw(&mut engine, &a)? == first, "cancelled B affected A");
+
+    rejected_inputs(&mut engine, &a)?;
+    ensure!(
+        draw(&mut engine, &b)? == switched,
+        "failed requests affected B"
+    );
+    drop(engine);
+
+    let mut fresh = open(Cuda::new(0)?)?;
+    ensure!(
+        draw(&mut fresh, &b)? == switched,
+        "B differs from a fresh engine"
+    );
+    println!(
+        "SM89 Sage A/B/A, cancellation and error recovery matched, {} tracked resident bytes",
+        first.1
+    );
+    Ok(())
+}

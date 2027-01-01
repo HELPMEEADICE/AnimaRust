@@ -192,6 +192,7 @@ fn run(
         mode,
         [&q, &k, &v],
         &profile::Capture::default(),
+        None,
     )?;
     if let Some(c) = &mut chain {
         errors += c.finish(module, &output)?;
@@ -206,6 +207,87 @@ fn run(
     Ok(errors)
 }
 
+/// Cross-attention K and V are independent of the step, image and query.
+/// Only Pipeline::prepare can install new conditioning. Its first operation
+/// evicts every entry, including after a cancelled or failed request.
+struct PackedKv {
+    ki: CudaSlice<u8>,
+    vf: CudaSlice<u8>,
+    ks: CudaSlice<f32>,
+    vs: CudaSlice<f32>,
+}
+
+impl PackedKv {
+    fn bytes(&self) -> usize {
+        self.ki.len() + self.vf.len() + (self.ks.len() + self.vs.len()) * 4
+    }
+
+    fn attention(
+        &self,
+        module: &Arc<CudaModule>,
+        q: &CudaSlice<u16>,
+        capture: &profile::Capture,
+    ) -> Result<CudaSlice<u16>> {
+        let stream = q.stream();
+        // Fixed production geometry only, never dispatch this for a probe or a tail.
+        const HEADS: usize = 32;
+        const M: usize = 1024;
+        const N: usize = 512;
+        const C: usize = HEADS * 128;
+        ensure!(
+            q.len() == M * C
+                && self.ki.len() == N * C
+                && self.vf.len() == N * C
+                && self.ks.len() == HEADS * N / 16
+                && self.vs.len() == C
+                && Arc::ptr_eq(stream, self.ki.stream())
+                && Arc::ptr_eq(stream, self.vf.stream())
+                && Arc::ptr_eq(stream, self.ks.stream())
+                && Arc::ptr_eq(stream, self.vs.stream()),
+            "cross attention cache geometry or stream mismatch"
+        );
+        let mut qi = stream.alloc_zeros::<u8>(M * C)?;
+        let mut qs = stream.alloc_zeros::<f32>(HEADS * M / 4)?;
+        let mut y = stream.alloc_zeros::<u16>(M * C)?;
+        let q8 = module.load_function("quant_q")?;
+        let attn = module.load_function("sage_attention")?;
+        // SAFETY: The two full, unpadded HND grids are bounded by the checks
+        // above. All addresses are driver aligned. Only quant_k dereferences
+        // the mean and centered arguments; quant_q uses no K data and its
+        // two unused ABI slots carry the read-only Q address. The five input
+        // arrays are immutable. Disjoint outputs are stream ordered, and
+        // cudarc guards keep all allocations live through their last use.
+        unsafe {
+            let event = capture.begin(stream, "sage.quant_q")?;
+            stream
+                .launch_builder(&q8)
+                .arg(q)
+                .arg(&mut qi)
+                .arg(&mut qs)
+                .arg(q)
+                .arg(q)
+                .arg(&(M as u32))
+                .arg(&(M as u32))
+                .launch(config(M / 4, HEADS, 1, 128))?;
+            drop(event);
+            let _event = capture.begin(stream, "sage.attention")?;
+            stream
+                .launch_builder(&attn)
+                .arg(&qi)
+                .arg(&self.ki)
+                .arg(&self.vf)
+                .arg(&qs)
+                .arg(&self.ks)
+                .arg(&self.vs)
+                .arg(&mut y)
+                .arg(&(N as u32))
+                .arg(&(N as u32))
+                .launch(config(M / 64, HEADS, 1, 128))?;
+        }
+        Ok(y)
+    }
+}
+
 fn execute(
     module: &std::sync::Arc<CudaModule>,
     reference: Option<&Path>,
@@ -213,6 +295,7 @@ fn execute(
     mode: Mode,
     [q, k, v]: [&CudaSlice<u16>; 3],
     capture: &profile::Capture,
+    retain: Option<&mut Option<PackedKv>>,
 ) -> Result<(CudaSlice<u16>, usize)> {
     let Shape {
         batch,
@@ -416,6 +499,9 @@ fn execute(
         }
     }
     let Some(dir) = reference else {
+        if let Some(slot) = retain {
+            *slot = Some(PackedKv { ki, vf, ks, vs });
+        }
         return Ok((output, 0));
     };
     let mut errors = 0;
@@ -568,6 +654,7 @@ mod tests {
                 Mode::Check,
                 [&q, &kv, &kv],
                 &profile::Capture::default(),
+                None,
             )?;
             let words = stream.clone_dtoh(&y)?;
             assert!(

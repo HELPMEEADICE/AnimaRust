@@ -21,6 +21,7 @@ struct Block {
     table: CudaSlice<f32>,
     weights: Weights,
     cache: RefCell<HashMap<String, Rc<Buf>>>,
+    cross_kv: [Option<super::PackedKv>; 28],
     validate: bool,
     first: bool,
     step_dir: Option<std::path::PathBuf>,
@@ -322,56 +323,50 @@ impl Block {
         }
         Ok(y)
     }
-    fn cross(&mut self, x: &Buf, context: &Buf) -> Result<chain::Inputs> {
-        let mut project = |key: &str, length: usize, norm: bool| -> Result<Buf> {
-            let (input, k) = if key == "q" {
-                (x, 2048)
-            } else {
-                (context, 1024)
-            };
-            let name = format!("cross_attn.{key}_proj");
-            let a = self.linear(input, &name, k, 2048)?;
-            self.compare(&name, &a)?;
-            let gamma = if norm {
-                self.weights(&format!("cross_attn.{key}_norm"), &[128])?
-            } else {
-                Rc::new(self.stream.alloc_zeros(128)?)
-            };
-            ensure!(
-                a.len() == 2 * length * 2048 && gamma.len() == 128,
-                "invalid cross projection"
-            );
-            let mut y = self.stream.alloc_zeros(a.len())?;
-            let f = self.ops.load_function("cross_b")?;
-            let _event = self.capture.begin(
-                &self.stream,
-                if norm {
-                    "sage.cross_rms_hnd"
-                } else {
-                    "sage.v_hnd"
-                },
-            )?;
-            // SAFETY: each warp owns one complete row of 128 BF16 channels.
-            // Gamma is a complete 128-vector. NHD to HND is bijective.
-            // Aligned stream-owned allocations do not alias, and cudarc
-            // orders their release after use, including during unwinding.
-            unsafe {
-                self.stream
-                    .launch_builder(&f)
-                    .arg(&a)
-                    .arg(gamma.as_ref())
-                    .arg(&mut y)
-                    .arg(&(length as i32))
-                    .arg(&i32::from(norm))
-                    .launch(config(8 * length, 1, 1, 128))?;
-            }
-            Ok(y)
+    fn cross_project(&mut self, input: &Buf, key: &str) -> Result<Buf> {
+        let (k, length) = if key == "q" {
+            (2048, 1024)
+        } else {
+            (1024, 512)
         };
-        Ok([
-            project("q", 1024, true)?,
-            project("k", 512, true)?,
-            project("v", 512, false)?,
-        ])
+        let norm = key != "v";
+        let name = format!("cross_attn.{key}_proj");
+        let a = self.linear(input, &name, k, 2048)?;
+        self.compare(&name, &a)?;
+        let gamma = if norm {
+            self.weights(&format!("cross_attn.{key}_norm"), &[128])?
+        } else {
+            Rc::new(self.stream.alloc_zeros(128)?)
+        };
+        ensure!(
+            a.len() == 2 * length * 2048 && gamma.len() == 128,
+            "invalid cross projection"
+        );
+        let mut y = self.stream.alloc_zeros(a.len())?;
+        let f = self.ops.load_function("cross_b")?;
+        let _event = self.capture.begin(
+            &self.stream,
+            if norm {
+                "sage.cross_rms_hnd"
+            } else {
+                "sage.v_hnd"
+            },
+        )?;
+        // SAFETY: each warp owns one complete row of 128 BF16 channels.
+        // Gamma is a complete 128-vector. NHD to HND is bijective.
+        // Aligned stream-owned allocations do not alias, and cudarc
+        // orders their release after use, including during unwinding.
+        unsafe {
+            self.stream
+                .launch_builder(&f)
+                .arg(&a)
+                .arg(gamma.as_ref())
+                .arg(&mut y)
+                .arg(&(length as i32))
+                .arg(&i32::from(norm))
+                .launch(config(8 * length, 1, 1, 128))?;
+        }
+        Ok(y)
     }
     fn spatial(&mut self, x: &Buf) -> Result<chain::Inputs> {
         let key = format!("blocks.{}.self_attn.qkv", self.index);
@@ -442,10 +437,21 @@ impl Block {
         } else {
             "sage.cross.projection"
         });
+        let keep = !self.validate && !spatial && self.inspect != Some(self.index);
         let qkv = if spatial {
             self.spatial(x)?
         } else {
-            self.cross(x, context)?
+            let q = self.cross_project(x, "q")?;
+            if keep && let Some(kv) = &self.cross_kv[self.index] {
+                self.capture.stage("sage.cross.attention");
+                let hnd = kv.attention(&self.sage, &q, &self.capture)?;
+                return self.output_projection(hnd, part);
+            }
+            [
+                q,
+                self.cross_project(context, "k")?,
+                self.cross_project(context, "v")?,
+            ]
         };
         let dir = self
             .root
@@ -482,10 +488,9 @@ impl Block {
             Mode::Check,
             qkv.each_ref(),
             &self.capture,
+            keep.then(|| &mut self.cross_kv[self.index]),
         )?;
         self.errors += errors;
-        let nhd = chain::transpose(&self.sage, &hnd, false, &self.capture)?;
-        self.compare(&format!("{part}.output_proj.in"), &nhd)?;
         if spatial && self.first && !self.validate && self.index == 0 {
             self.capture.stage("sage.trace");
             self.save_positive(
@@ -493,6 +498,17 @@ impl Block {
                 &chain::transpose(&self.sage, &qkv[0], false, &self.capture)?,
             )?;
         }
+        self.output_projection(hnd, part)
+    }
+    fn output_projection(&mut self, hnd: Buf, part: &str) -> Result<Buf> {
+        let spatial = part == "self_attn";
+        self.capture.stage(if spatial {
+            "sage.self.attention"
+        } else {
+            "sage.cross.attention"
+        });
+        let nhd = chain::transpose(&self.sage, &hnd, false, &self.capture)?;
+        self.compare(&format!("{part}.output_proj.in"), &nhd)?;
         self.capture.stage(if spatial {
             "sage.self.output"
         } else {
@@ -622,6 +638,7 @@ fn create(
         table: norm::table(stream)?,
         weights,
         cache: RefCell::default(),
+        cross_kv: std::array::from_fn(|_| None),
         validate,
         first: true,
         step_dir: None,
@@ -723,6 +740,7 @@ pub(super) fn open(
 impl anima_tensor::SagePipeline for Pipeline {
     fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()> {
         self.block.capture.stage("sage.condition");
+        self.block.cross_kv.fill_with(|| None);
         self.condition = None;
         self.step = 0;
         ensure!(
@@ -788,7 +806,13 @@ impl anima_tensor::SagePipeline for Pipeline {
         let b = &self.block;
         let weights: usize = b.cache.borrow().values().map(|w| w.len() * 2).sum();
         let context = self.condition.as_ref().map_or(0, |x| x.len() * 2);
-        (weights + context + super::lt::LIMIT + b.table.len() * 4) as u64
+        let kv: usize = b
+            .cross_kv
+            .iter()
+            .flatten()
+            .map(super::PackedKv::bytes)
+            .sum();
+        (weights + context + kv + super::lt::LIMIT + b.table.len() * 4) as u64
             + self.decoder.resident_bytes()
     }
 }
