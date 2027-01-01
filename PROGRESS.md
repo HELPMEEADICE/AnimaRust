@@ -2,6 +2,12 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A50 Windows 开发包
+
+检查点 `checkpoint/a50-release` 对应 `edee27e`。融合 MLP 投影和 GELU 的 Vulkan 内核 `b651c2a` 仅在实测设备与形状上默认启用。共享权重映射和按请求复用编码、解码精度的修复在 `c13c2e0`。构建和验证结果见 [A50 归档](docs/release-a50.md)。首次长提示启动命令把选项拆成字符，未进入测试。原始错误在 `artifacts/mp/precise-a50-long.log`，修正命令后全部四组通过，见 `precise-a50-long-r2.log`。三套自由采样共 2,799 项达标，644 步 latent 逐字节一致。旧版 Vulkan 快速与精确参考的偏差仍单列，不合并计算。
+
+`fa9fb8b` 增加按实际权重核对 28 和 40 层的参考预检。A51 先测显式 Sage，A52 实验 Vulkan M=2 调制，仅在完成独立实测后再决定默认策略。使用 E 盘的 `artifacts/mp/large` 存储解压版、原始轨迹和固定输入。K 盘可用空间不足 2 GiB，后续 debug 构建使用 X 盘。
+
 ## 2027-01-01 A48 基准与 A49 原位写回
 
 写入本节时 HEAD 为 `47ad6f6`，回退点 `checkpoint/pre-sage-inplace`。A48 [四轮基准](docs/sage-performance.md)在 `artifacts/mp/large/sage-bench-04` 至 `07`，首图的十二对 RGB 一致，热图未逐张保存。DPM++ 2M 复测 20 张，Forge / CUDA 的中位耗时为 864.071 / 789.145 ms，整卡峰值为 6920 / 7933 MiB。计时边界、缓存和显存管理仍有差别。A49 固定输入 97 项、62 个算子形状和三条自由采样轨迹通过。[原位写回](docs/performance-optimization.md)的交错计时分别节省 25.43 和 30.66 ms。格式、Clippy、工作区测试和 116 个 Python 开发工具测试通过。

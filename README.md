@@ -8,7 +8,7 @@ Anima 系列的 Rust 原生文生图引擎。当前为 **0.1.0-dev**，提供命
 
 Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的加权提示。CUDA 与 Vulkan 精确模式通过 20 组对照。Vulkan 快速模式在一组长提示 DPM++ 2M 测试中未达到原阈值。需要复现时使用支持精确模式的显卡并指定 `--vulkan-precise`。
 
-[A33 Windows 开发包实测](docs/release-a33.md)覆盖 CUDA、Vulkan 和双端构建。双端包另跑 20 组 Auto 自由采样。A33 是历史基准，包含[原生 SageAttention2 整网](docs/sage-validation.md)的版本还支持下面的独立 BF16 解压检查。
+[A50 Windows 开发包实测](docs/release-a50.md)覆盖 CUDA、Vulkan 和双端构建，包含 [SageAttention2 整网](docs/sage-validation.md)。解压后跑了六组独立检查，双端程序另通过 9 组默认 BF16、20 组显式 FP16 和 20 组 Precise 自由采样。保留 [A33 历史快照](docs/release-a33.md)。
 
 ## 选择精度
 

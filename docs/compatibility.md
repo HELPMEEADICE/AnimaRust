@@ -1,5 +1,7 @@
 # v0.1.0 验收矩阵
 
+[A50 Windows 运行包](release-a50.md)已在 RTX 4080 SUPER 上解压、枚举设备并实测。合计 49 组自由采样的逐节点报告与各自精度的历史基线相同。
+
 ## 区分参考精度
 
 当前为开发版。A47 起，默认 Auto 在符合条件的 CUDA SM89 请求上优先选择与 Forge 缺省配置对应的 BF16 Sage 管线。其他请求沿用各后端的基础计划。以运行 JSON 的 `precision.sage`、`dit`、`attention`、`fallback`、显存模式和 `cfg_batch` 确认实际执行路径。相同的 `--precision auto` 可能对应不同参考，详见[精度映射](forge-precision.md)。

@@ -2,12 +2,14 @@
 
 标准长度与长提示合计 **20 组**，覆盖 1,084 个逐层比较节点。CUDA 和 Vulkan 精确计算的 224 份逐步 latent 均与同精度参考逐字节一致。此结论只适用于本页所列配置。另行核对的 Vulkan 快速模式存在未达标案例。
 
+[A50 解压版复验](release-a50.md)再次跑完全部 20 组。标准和长提示的指标 CSV 均与 A32 一致。精确参考与显式 FP16、默认 BF16 分开保存。
+
 ## 标准长度
 
 RTX 4080 SUPER 上使用原始标准版、独立 Qwen3 和 Qwen Image VAE，CFG 4、shift 3、CPU 随机源，未使用 LoRA。每次只将种子和提示词等正常生成参数传给引擎。使用已生成的 Python 参考做输出比较。CUDA 与 Vulkan 精确模式合计 **16 组全部通过**，分别记录 432 个节点。两端的 176 份去噪 latent 与参考文件逐字节一致。每组 VAE 和 RGB 仍有误差。
 
 - [CUDA 逐节点结果](solver-matrix/cuda.csv)使用 0fba718 对应的单后端 PTX 构建。
-- [Vulkan 精确模式逐节点结果](solver-matrix/vulkan.csv)使用 a006021 对应的双端构建及 `--vulkan-precise`。快速模式使用不同的内积与归约次序，不在这项逐字节认证范围。新版 CLI 对表中两种采样器在设备支持时自动启用精确计算。
+- [Vulkan 精确模式逐节点结果](solver-matrix/vulkan.csv)使用 a006021 对应的双端构建及 `--vulkan-precise`。快速模式使用不同的内积与归约次序，不在这项逐字节认证范围。当时的 CLI 对表中两种采样器在设备支持时自动启用精确计算。当前默认按请求选择 Auto。复验时显式指定 `--precision precise` 或 `--vulkan-precise`。
 - 优化 KV 尾部与分块复用后，以 5cf264e 对应的双后端构建再次运行 `--devices vulkan --exact-steps`。未指定模式开关，CLI 自动选中精确路径。再次生成的 432 行指标 CSV 与前次逐字节相等，SHA256 为 `6e676042638fc69339aaca635d00a6ede11ad8e8ccb19197e3c3e9da44449937`。
 - [原始误差](samplers.md)、[积分器回放](solver-replay.md)、[Vulkan 分组缩放修正前](solver-matrix/vulkan-before.csv)均保留。发布的[验收阈值](../tools/fp16-flow.json)与 CLI 误差判断未变。图像须同时满足 PSNR ≥ 32 dB、SSIM ≥ 0.95。每一步都要求相对 RMSE ≤ 0.02 且余弦相似度 ≥ 0.9998。
 
