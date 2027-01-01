@@ -146,3 +146,4 @@ Vulkan 独立构建按相同的 256²、4 步和 seed 序列连续生成了 100 
 新字段 `request_rgb_s` 从已构造请求进入 process_images 或 Engine::generate 开始，直到主机端 RGB 图像返回。两边的内部调度和采样回调仍有差异。CLI 可通过 `benchmark --benchmark-rgb-dir <新目录>` 在该计时范围外逐张写入从 0 开始编号的 RGB8 文件。首次 PNG 和这些 RGB 文件的磁盘耗时会影响进程总时间，不能与关闭逐张记录时的总时间混算。保留原有 `inference_s`、逐步和阶段数据。
 
 对照要求每个首图正负条件均未命中，后续全部命中。Rust 统计实际返回缓存的调用次数，Forge 记录与上次缓存对象的身份一致性。复核命令、种子、原生随机流、每张 RGB、输入哈希和实际精度。图片通过原阈值且字节相同、所有条件成立才给出配对热汇总。错误和单次数据写入 paired-requests.json 与 CSV。即使检查通过也保留 `strict_comparison=false`。
+[首次配对复验](paired-performance.md)的 16 对 RGB 全部逐字节一致。10 张热图的请求中位数为 Forge 864.825 ms、CUDA 752.400 ms。详见[逐张与逐阶段统计](benchmark/sage-requests-a57.csv)。

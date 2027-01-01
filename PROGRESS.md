@@ -2,6 +2,14 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A56–A57
+
+更新前 Git HEAD `1434ca6`。检查点 `checkpoint/a56-before-sage-lora` 保留引入离线合并之前的实现。A54 独立 Vulkan 写回舍入 `a368f1c`。2.9B 独立基准 `b83c880`，热图 1068.492 对 1200.465 ms，VAE 和显存仍落后。四种较大尺寸显式 FP16 的 440 个节点全部达标，96 步 latent 逐字节一致 `7428c11`。A57 双行调制和舍入组合的四组 Vulkan 轨迹 `artifacts/mp/large/vkround-a57` 与 A54 的 metrics.csv 逐字节相同。
+
+`1434ca6` 新增 SM89 BF16 的 28/40 层稠密 DiT 离线合并，四份真实独立参考、固定算子、244 个自由采样节点均一致，见 [LoRA 测量](docs/forge-precision.md)。Auto 与显式 Sage 都通过 A/B/A、失败保留、卸载、CFG 切换和显存回收检查，见 `artifacts/mp/test-sage-merge-a57.log`。主机内存额外占用按投影总量计算，不能与跟踪的 GPU 常驻相混。
+
+A57 首次逐请求配对 `artifacts/mp/large/sage-requests-01`，标准 512² DPM++ 2M 12 步，三次冷启动、三次预热和十次热图共 16 对 RGB 均逐字节一致。两端冷图 0 命中、预热和热图 2 命中。请求到 CPU RGB 的热中位耗时 Forge 864.825 ms，CUDA 752.400 ms。内部管理与插桩不同，保留 strict_comparison=false。下一步复验加入双行调制后的 Vulkan BAAB，核对增强验证器，再重建 28/40 层独立包。模型、权重、图片、编译缓存和历史失败数据均保留在 Git 外。
+
 ## 2027-01-01 A51–A55
 
 更新前 HEAD `109f637`，A50 归档保持原状。CUDA BF16/Sage 的 40 层循环在 `9e5df00`，自动选择在 `684b8c4`，解压包验收入口在 `89508e3`。2.9B preview v1 与 Silvermoon 各有 DPM++ 12、Euler 20、Euler A 28 步三组，450 个节点和 120 步 latent 全部逐字节一致。标准模型交叉回归 165/165。证据在 `artifacts/mp/large/sage-matrix-a53-{28,40}`。
