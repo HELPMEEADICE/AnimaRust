@@ -114,6 +114,16 @@ def worker(a):
     layers, calls, kernels = {}, Counter(), {}
     step, branch, prefix = 0, [], ""
     stack = []
+    sage = None
+    if a.sage:
+        from backend import attention
+        from probe_sage import SageCapture
+
+        sage = SageCapture(diag, report)
+
+        def sage_scope():
+            return (stack[-1] if stack and step == 1 and 0 in branch else None, branch)
+
     merged = Counter()
     loras = [(str(Path(name).resolve()), float(scale)) for name, scale in
              (s.rsplit(":", 1) for s in a.lora)]
@@ -163,7 +173,9 @@ def worker(a):
     class Calls(TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
             result = func(*args, **(kwargs or {}))
-            if step <= 1 or step >= a.steps:
+            if sage and sage.active is not None:
+                sage.dispatch(str(func), args, result)
+            if a.dispatch and (step <= 1 or step >= a.steps):
                 op = str(func)
                 if any(w in op for w in ("mm.", "addmm", "linear.", "conv2d", "conv3d", "layer_norm", "rms_norm", "convolution",
                                          "attention", "softmax", "silu", "gelu", "addcmul", "rope",
@@ -393,7 +405,8 @@ def worker(a):
         p.sampler_noise_scheduler_override = uniform
     shared.state.begin()
     try:
-        with Calls() if a.dispatch else nullcontext():
+        with (Calls() if a.dispatch or sage else nullcontext(),
+              sage.hook(attention, sage_scope) if sage else nullcontext()):
             result = processing.process_images(p)
     finally:
         p.close()
@@ -405,6 +418,8 @@ def worker(a):
     write(diag / "calls.json", [dict(path=p, op=o, inputs=json.loads(i), outputs=json.loads(y), count=n)
                                 for (p, o, i, y), n in calls.items()])
     write(diag / "tensors.json", dict(shapes=extras, dtypes=dtypes))
+    if sage:
+        report["sage"] = sage.finish()
     if loras and not merged:
         raise RuntimeError("LoRA configured but no merged weight was observed")
     expected = {"noise", "pred", "neg_pred", "attn", "rope", "vae", "rgb"}
@@ -461,11 +476,14 @@ def main():
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--shift", type=float, default=1.0)
     parser.add_argument("--dispatch", action="store_true")
+    parser.add_argument("--sage", action="store_true", help="Capture first self/cross SM89 SageAttention tensors")
     parser.add_argument("--kernels", action="store_true")
     parser.add_argument("--serial", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--count", type=int, choices=[1], default=1, help=argparse.SUPPRESS)
     a = parser.parse_args()
+    if a.sage and (a.profile != "default" or not sys.dont_write_bytecode):
+        parser.error("--sage requires python -I -B and --profile default")
     if not math.isfinite(a.shift) or a.shift <= 0:
         parser.error("Shift must be positive and finite")
     a.forge, a.out = a.forge.resolve(), a.out.resolve()
@@ -478,7 +496,7 @@ def main():
         parser.error("Positive steps and image dimensions divisible by 16 required")
     args = [item for key in ("model", "profile", "prompt", "negative", "seed", "width", "height", "steps", "shift")
             for item in ("--" + key, str(getattr(a, key)))]
-    args += ["--" + key for key in ("dispatch", "kernels", "serial") if getattr(a, key)]
+    args += ["--" + key for key in ("dispatch", "kernels", "serial", "sage") if getattr(a, key)]
     for item in a.lora:
         path, strength = item.rsplit(":", 1)
         path = Path(path).resolve()
