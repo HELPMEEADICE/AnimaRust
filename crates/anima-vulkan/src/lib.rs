@@ -3,6 +3,7 @@ mod memory;
 mod ops;
 mod profile;
 mod queue;
+mod text_reduction;
 use anyhow::{Context, Result, ensure};
 use gpu_allocator::MemoryLocation;
 pub use memory::{Buf, devices};

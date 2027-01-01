@@ -5,23 +5,59 @@ layout(binding=0,std430) writeonly buffer Output { float dst[]; };
 layout(binding=1,std430) readonly buffer X { float x[]; };
 layout(binding=2,std430) readonly buffer W { float w[]; };
 layout(binding=3,std430) readonly buffer Bias { float bias[]; };
-layout(push_constant) uniform Params { uint m,n,k,hasBias; };
-shared float lhs[16][17], rhs[64][17];
+layout(push_constant) uniform Params {
+    uint m,n,k,hasBias,chunk,sliced,biasFirst;
+};
+shared float lhs[16][33], rhs[64][33];
+
+// A sliced SGEMM uses four independent accumulators, interleaving groups
+// of eight products relative to the start of each (possibly unaligned)
+// split. Preserve the FP32 FMA and pairwise reduction order.
+vec4 dot8(uint first, vec4 acc) {
+    uint tx=gl_LocalInvocationID.x, ty=gl_LocalInvocationID.y;
+    precise vec4 part=acc;
+    for(uint z=first;z<first+8;z++)
+        part=fma(vec4(lhs[ty][z]),vec4(rhs[tx][z],rhs[tx+16][z],
+                                        rhs[tx+32][z],rhs[tx+48][z]),part);
+    return part;
+}
+
 void main(){
     uint tx=gl_LocalInvocationID.x, ty=gl_LocalInvocationID.y;
     uint r=gl_WorkGroupID.y*16+ty,c=gl_WorkGroupID.x*64;
-    vec4 sum=vec4(0);
-    for(uint p=0;p<k;p+=16) {
-        lhs[ty][tx]=(r<m&&p+tx<k)?x[r*k+p+tx]:0;
-        for(uint j=ty;j<64;j+=16)
-            rhs[j][tx]=(c+j<n&&p+tx<k)?w[(c+j)*k+p+tx]:0;
-        barrier();
-        for(uint z=0;z<16;z++)
-            sum=fma(vec4(lhs[ty][z]),vec4(rhs[tx][z],rhs[tx+16][z],rhs[tx+32][z],rhs[tx+48][z]),sum);
-        barrier();
+    vec4 b=vec4(0);
+    if(hasBias!=0)for(uint j=0;j<4;j++) {
+        uint col=c+tx+j*16;
+        if(col<n)b[j]=bias[col];
     }
+    precise vec4 sum=biasFirst!=0 ? b : vec4(0);
+    for(uint start=0;start<k;start+=chunk) {
+        uint end=min(k,start+chunk);
+        precise vec4 a0=vec4(0),a1=vec4(0),a2=vec4(0),a3=vec4(0);
+        for(uint p=start;p<end;p+=32) {
+            for(uint z=tx;z<32;z+=16) {
+                lhs[ty][z]=(r<m&&p+z<end)?x[r*k+p+z]:0;
+                for(uint j=ty;j<64;j+=16)
+                    rhs[j][z]=(c+j<n&&p+z<end)?w[(c+j)*k+p+z]:0;
+            }
+            barrier();
+            a0=dot8(0,a0);
+            if(sliced!=0) {
+                a1=dot8(8,a1);
+                a2=dot8(16,a2);
+                a3=dot8(24,a3);
+            } else {
+                a0=dot8(8,a0);
+                a0=dot8(16,a0);
+                a0=dot8(24,a0);
+            }
+            barrier();
+        }
+        sum+=(a0+a1)+(a2+a3);
+    }
+    if(hasBias!=0&&biasFirst==0)sum+=b;
     if(r<m)for(uint j=0;j<4;j++)if(c+tx+j*16<n){
         uint col=c+tx+j*16;
-        dst[r*n+col]=hasBias!=0 ? sum[j]+bias[col] : sum[j];
+        dst[r*n+col]=sum[j];
     }
 }

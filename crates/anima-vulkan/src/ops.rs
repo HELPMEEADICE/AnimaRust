@@ -372,16 +372,21 @@ impl Backend for Vulkan {
         }
         match op {
             TextGemm { m, n, k } | TextBiasGemm { m, n, k } => {
+                // Only mixed dense text uses these two operations. Keep
+                // Precise's half-input GEMM partitioning independent.
+                let bias = matches!(op, TextBiasGemm { .. });
+                let (chunk, sliced, bias_first) =
+                    crate::text_reduction::plan(m, n, k, bias, self.device.shuffle);
                 launch!(
                     "text_gemm",
                     [
                         m as u32,
                         n as u32,
                         k as u32,
-                        u32::from(matches!(op, TextBiasGemm { .. })),
-                        0,
-                        0,
-                        0,
+                        u32::from(bias),
+                        chunk as u32,
+                        u32::from(sliced),
+                        u32::from(bias_first),
                         0
                     ],
                     [n.div_ceil(64) as u32, m.div_ceil(16) as u32, 1]
