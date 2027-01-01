@@ -36,8 +36,128 @@ struct Block<'a> {
 }
 
 impl Block<'_> {
+    fn embeds(&mut self, latent: &[u16], t: f32) -> Result<(Buf, Buf, Buf)> {
+        ensure!(
+            latent.len() == 2 * 65536 && t.is_finite(),
+            "invalid batch of latents"
+        );
+        let mut patches = vec![0u16; 2048 * 68];
+        for (i, patch) in patches.as_chunks_mut::<68>().0.iter_mut().enumerate() {
+            for (j, word) in patch[..64].iter_mut().enumerate() {
+                let row = 2 * (i / 32 % 32) + j / 2 % 2;
+                let col = 2 * (i % 32) + j % 2;
+                *word = latent[(i / 1024 * 16 + j / 4) * 4096 + row * 64 + col];
+            }
+        }
+        let patches = self.stream.clone_htod(&patches)?;
+        self.compare("x_embedder.proj.0", &patches)?;
+        let x = self.linear(&patches, "x_embedder.proj.1", 68, 2048)?;
+        self.compare("x_embedder", &x)?;
+        let f = self.ops.load_function("time_b")?;
+        let norm = self.ops.load_function("time_norm_b")?;
+        let mut raw = self.stream.alloc_zeros::<f32>(4096)?;
+        let mut time = self.stream.alloc_zeros::<u16>(4096)?;
+        let mut normalized = self.stream.alloc_zeros::<u16>(4096)?;
+        let gamma = self.weights("t_embedding_norm", &[2048])?;
+        // SAFETY: the first grid fills two contiguous time vectors with
+        // aligned FP32 and BF16 elements. The second grid reads each with
+        // four synchronized warps. Gamma is a complete 2048-channel vector.
+        // Stream ordering protects every disjoint allocation until last use.
+        unsafe {
+            self.stream
+                .launch_builder(&f)
+                .arg(&t)
+                .arg(&mut raw)
+                .arg(&mut time)
+                .launch(config(16, 1, 1, 256))?;
+            self.stream
+                .launch_builder(&norm)
+                .arg(&time)
+                .arg(&gamma)
+                .arg(&mut normalized)
+                .launch(config(2, 1, 1, 128))?;
+        }
+        if self.index == 0 {
+            self.errors += check(
+                &self.root.join("diag/block"),
+                "t_embedder.0",
+                self.stream
+                    .clone_dtoh(&raw)?
+                    .into_iter()
+                    .map(f32::to_le_bytes),
+            )?;
+        }
+        self.compare("t_embedder.1.in", &time)?;
+        let down = self.linear(&time, "t_embedder.1.linear_1", 2048, 2048)?;
+        self.compare("t_embedder.1.linear_1", &down)?;
+        let a = self.unary(&down, false)?;
+        self.compare("t_embedder.1.activation", &a)?;
+        let global = self.linear(&a, "t_embedder.1.linear_2", 2048, 6144)?;
+        self.compare("t_embedder.1.linear_2", &global)?;
+        self.compare("t_embedding_norm", &normalized)?;
+        Ok((x, normalized, global))
+    }
+
+    fn final_layer(&mut self, x: &Buf, time: &Buf, global: &Buf) -> Result<Vec<u16>> {
+        let down = self.linear(time, "final_layer.adaln_modulation.1", 2048, 256)?;
+        let local = self.linear(&down, "final_layer.adaln_modulation.2", 256, 4096)?;
+        ensure!(
+            x.len() == IMAGE && local.len() == 8192 && global.len() == 12288,
+            "invalid final layer"
+        );
+        let mut m = self.stream.alloc_zeros::<u16>(8192)?;
+        let mut ln = self.stream.alloc_zeros::<u16>(IMAGE)?;
+        let mut y = self.stream.alloc_zeros::<u16>(IMAGE)?;
+        let add = self.ops.load_function("add_b")?;
+        let ada = self.ops.load_function("ada_b")?;
+        // SAFETY: the exact first grid accesses 4096 columns per batch
+        // with a 6144-element stride for global. The normalization launch
+        // owns 2048 rows, reads two full 2048-channel vectors per batch
+        // and synchronizes its shared memory. Buffers are private, aligned
+        // and kept alive by stream ordering until the final projection.
+        unsafe {
+            self.stream
+                .launch_builder(&add)
+                .arg(&local)
+                .arg(global)
+                .arg(&mut m)
+                .arg(&4096i32)
+                .launch(config(32, 1, 1, 256))?;
+            self.stream
+                .launch_builder(&ada)
+                .arg(x)
+                .arg(&m)
+                .arg(&mut ln)
+                .arg(&mut y)
+                .arg(&4096i32)
+                .launch(config(2048, 1, 1, 128))?;
+        }
+        let tokens = self.linear(&y, "final_layer.linear", 2048, 64)?;
+        let packed = self.stream.clone_dtoh(&tokens)?;
+        let mut out = vec![0u16; 2 * 65536];
+        for (i, patch) in packed.as_chunks::<64>().0.iter().enumerate() {
+            for (j, &word) in patch.iter().enumerate() {
+                let row = 2 * (i / 32 % 32) + j / 32;
+                let col = 2 * (i % 32) + j / 16 % 2;
+                out[(i / 1024 * 16 + j % 16) * 4096 + row * 64 + col] = word;
+            }
+        }
+        Ok(out)
+    }
     fn weights(&self, name: &str, shape: &[usize]) -> Result<Buf> {
-        let key = format!("blocks.{}.{name}.weight", self.index);
+        let key = if [
+            "x_embedder.",
+            "t_embedder.",
+            "t_embedding_norm",
+            "final_layer.",
+        ]
+        .iter()
+        .any(|p| name.starts_with(*p))
+        {
+            format!("{name}.weight")
+        } else {
+            format!("blocks.{}.{name}.weight", self.index)
+        };
         let w = &self.fx.weights;
         ensure!(w.shape(&key) == Some(shape), "invalid {key} shape");
         let raw = w.bf16_bytes(&key)?.context("BF16 weights required")?;
@@ -316,14 +436,13 @@ pub fn validate(
     sage: &Arc<CudaModule>,
     root: &Path,
     count: usize,
+    predict: bool,
 ) -> Result<()> {
     let fx = Fixture::new(root, Dtype::BF16)?;
     let dir = root.join("diag/block");
     let read = |name, len| -> Result<Buf> { Ok(stream.clone_htod(&bf(&dir, name, len)?)?) };
     let context = read("context", 1024 * 1024)?;
-    let global = read("global", 12288)?;
-    let t = read("t_embedding_norm", 4096)?;
-    let mut x = read("x_embedder", IMAGE)?;
+
     // SAFETY: only the development host's trusted CUDA toolkit is probed.
     ensure!(
         unsafe { cudarc::nvrtc::sys::is_culib_present() },
@@ -347,10 +466,33 @@ pub fn validate(
         index: 0,
         errors: 0,
     };
+    let (mut x, t, global) = if predict {
+        let latent = bf(&dir, "latent", 2 * 65536)?;
+        let ts = bytes(&dir, "t", 8)?;
+        ensure!(ts[..4] == ts[4..], "time mismatch between CFG branches");
+        b.embeds(&latent, f32::from_le_bytes(ts[..4].try_into()?))?
+    } else {
+        (
+            read("x_embedder", IMAGE)?,
+            read("t_embedding_norm", 4096)?,
+            read("global", 12288)?,
+        )
+    };
     let time = b.unary(&t, false)?;
     for i in 0..count {
         b.index = i;
         x = b.run(x, &time, &global, &context)?;
+    }
+    if predict {
+        let out = b.final_layer(&x, &time, &global)?;
+        b.errors += check(&dir, "dit.out", out.iter().copied().map(u16::to_le_bytes))?;
+        for (branch, name) in out.chunks_exact(65536).zip(["neg_pred", "pred"]) {
+            b.errors += check(
+                root,
+                name,
+                branch.iter().map(|&v| (u32::from(v) << 16).to_le_bytes()),
+            )?;
+        }
     }
     stream.synchronize()?;
     ensure!(b.errors == 0, "{} bit mismatches", b.errors);

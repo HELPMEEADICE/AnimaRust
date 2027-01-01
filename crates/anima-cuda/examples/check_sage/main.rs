@@ -418,13 +418,14 @@ fn main() -> Result<()> {
     ensure!(ctx.compute_capability()? == (8, 9), "probe requires SM89");
     let stream = ctx.default_stream();
     let mode = match std::env::args_os().nth(2) {
-        Some(x) if x == "--block" || x == "--stack" => {
+        Some(x) if x == "--block" || x == "--stack" || x == "--prediction" => {
             let module = ctx.load_module(Ptx::from_src(source))?;
             return block::validate(
                 &stream,
                 &module,
                 Path::new(&path),
                 if x == "--block" { 1 } else { 28 },
+                x == "--prediction",
             );
         }
         Some(x) if x == "--tune-bf16" => {
@@ -438,7 +439,7 @@ fn main() -> Result<()> {
         Some(x) if x == "--bench" => Mode::Profile,
         Some(x) if x == "--compare" => Mode::Compare,
         _ => anyhow::bail!(
-            "expected --block, --stack, --chain, --bench, --compare, --tune-bf16 or --tune-fp16"
+            "expected --prediction, --block, --stack, --chain, --bench, --compare, --tune-bf16 or --tune-fp16"
         ),
     };
     let module = ctx.load_module(Ptx::from_src(source))?;

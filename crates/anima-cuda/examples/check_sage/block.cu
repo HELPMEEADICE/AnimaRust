@@ -95,3 +95,31 @@ extern "C" __global__ void cross_b(const B *x, const B *gamma, B *out, int lengt
         out[i]=normalize ? round_b(expand_b(x[i])*inv*expand_b(gamma[i])) : x[i];
     }
 }
+extern "C" __global__ void time_b(float t, float *raw, B *time) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    float phase=t*expf((-9.210340371976184f*(i%1024))/1024.f);
+    float value=(i%2048>=1024)?sinf(phase):cosf(phase);
+    raw[i]=value;
+    time[i]=round_b(value);
+}
+
+extern "C" __global__ void time_norm_b(const B *x,const B *gamma,B *y){
+    int lane=threadIdx.x%32,warp=threadIdx.x/32;
+    int base=blockIdx.x*2048;
+    float sum=0;
+    for(int i=threadIdx.x*4;i<2048;i+=512){
+        for(int j=0;j<4;j++){
+            float a=expand_b(x[base+i+j]);
+            sum=fmaf(a,a,sum);
+        }
+    }
+    for(int d=16;d;d/=2)sum+=__shfl_down_sync(0xffffffff,sum,d);
+    __shared__ float partial[4];
+    if(!lane)partial[warp]=sum;
+    __syncthreads();
+    float total=(partial[0]+partial[2])+(partial[1]+partial[3]);
+    float inv=rsqrtf(total/2048.f+1.e-6f);
+    for(int i=threadIdx.x;i<2048;i+=128){
+        y[base+i]=round_b(expand_b(x[base+i])*inv*expand_b(gamma[i]));
+    }
+}
