@@ -2,6 +2,15 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 混合精度 A19
+
+本节写入前 HEAD 为 `1f0aa8a`，该提交与 `artifacts/mp/v19.exe` 的原生代码一致。本轮检查点还包括 `checkpoint/pre-gemm128`、`checkpoint/pre-compact-mlp`。所有失败目录和历史参考继续保存，后续运行需新建目录。
+
+- A16 的 40 块预览和社区版各端 65/67 项全等，其余通过。双 LoRA 两端超限，原因是 BF16 的非零低幅值提前转 FP16。A18 改为按源精度读取，双端各 53/55 项逐位一致，其余通过。见[兼容性](docs/compatibility.md)。
+- A16 短形状探针覆盖 8192 个矩阵，偏置位置经第二组签名校正。A17 的 128×128 分块在普通和打包输入上均通过且 65 份完整生成转储与 A15 同字节，Vulkan MLP 设备时间由 618 降至 490 ms。见[性能实验](docs/performance-optimization.md)。更换着色器期间 `test-a16b.log` 有一次 rustdoc 缺少新生成的 SPIR-V，A17 与 A19 整个工作区重建通过。A19 格式、clippy、测试与 45 项开发工具单测通过。
+- A19 独立 3/3/10 重测，热中位 Forge 0.877、CUDA 1.100、Vulkan 1.585 秒。详见 `artifacts/mp-bench-v19`，逐进程主机和 GPU 采样单列。
+- 仍需区分 Forge 缺省 BF16/SageAttention 与当前显式 FP16。不要用单组结果代表其余尺寸、低显存或厂商。继续检查 A19 的三方完整基准和全图独立采集、验证发布工具，再继续 CUDA 投影优化。
+
 ## 2027-01-01 混合精度 A15
 
 写入本节前 HEAD 为 `83a689e`。保留 `checkpoint/pre-mixed-lora`，A12 及更早的记录在下方。新增 `artifacts/mp-matrix-v13` 和 `v14` 的独立流。A14 双端 10 组、550 节点全通过，530 项全等，含全部 120 个 latent。A15 完成 VAE 融合，独立解码 54.40 / 75.11 ms。双端核心单图另在 `artifacts/mp-matrix-v15` 全部通过。Vulkan 尾矩阵测试底层 Windows 软件乘加与硬件 FMA 有差异，保留失败的 `text-a14.log`。改用 FP64 计算乘积并逐项舍入 FP32 后 `text-a15.log` 通过，未放宽逐位断言。A15 工作区格式、clippy、测试、双端 mixed 通过。40 项开发工具测试通过。

@@ -115,7 +115,7 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
-返回 false 会取消生成。用 `set_loras` 替换或卸载适配器，`merge_loras` 走合并缓存，`memory` 返回跟踪的当前和峰值字节数。API 在开发期间可能变化。
+返回 false 会取消生成。用 `set_loras` 替换或卸载适配器，`merge_loras` 走合并缓存，`memory` 返回跟踪的当前和峰值字节数。库中显式使用 Precise 时，Vulkan 设备应通过 `Vulkan::with_precision(index, true)?` 创建，再将 `PrecisionPolicy { mode: Precision::Precise, ..Default::default() }` 传给 `Engine::open_with_precision`。已创建的设备不会被重新配置。API 在开发期间可能变化。
 
 ## 文档
 
