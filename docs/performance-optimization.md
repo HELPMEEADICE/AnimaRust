@@ -150,3 +150,10 @@ cargo run --release -p anima-cuda --example check_sage -- (Join-Path $capture 'd
 A37 (`92b769a`) 深入原生 Sage 分支，`ANIMA_PROFILE` 支持按步拆分自注意力与交叉注意力投影、平滑、三种量化、融合注意力、布局转换、输出投影、MLP、AdaLN、门控残差以及 VAE。没有计时请求时不产生 Event。第二张记录来自 `artifacts/mp/profile-sage-a37.json`。[事件明细](benchmark/sage-a37-events.csv)合计 813.56 ms，自注意力和交叉注意力各调用 336 次。cuBLASLt 事件包围项目的投影调用，包括分配与启发式选择造成的空隙。该值与[无事件的墙钟基准](benchmark.md)分开使用，不能换算为硬件 Tensor Core 占用率。
 
 排名按阶段合计。MLP 300.73 ms（37.0%），自注意力投影 113.11 ms，交叉投影 78.63 ms，调制 61.68 ms，自注意力 59.12 ms，交叉注意力 46.76 ms。MLP 的两个 GEMM 占 271.78 ms，GELU 28.95 ms。只在交叉分支，K/V 两次投影 26.94 ms，K 均值与 K/V 量化再用 20.60 ms。首先对比去掉重复输出初始化、复用 Lt 计划及按请求保留跨步固定 K/V。
+## 跨步复用交叉注意力 K/V
+
+`95dab28` 在原生 Sage 的同一次请求内按层保存 INT8 K、FP8 V 以及 FP32 缩放。正负提示是一个完整的双分支批次。每次准备条件先释放前一批的所有条目，结束后仍计入当前常驻值。条件、设备、权重、精度或 LoRA 变化不能复用旧条目。逐块检查需要原投影时会重算该层。每层的动态 Q、注意力输出及图像预测都没有缓存。
+
+[第二张的 GPU 事件](benchmark/sage-a40-events.csv)里交叉 K 和 V 各投影 28 次，K 均值、量化 K/V 也分别降至 28 次。Q 和注意力各 336 次。与 A37 的比较还包含[去除冗余清零](sage-lt.md)，因此另外使用同一 `v40.exe` 隔离缓存效果。[四轮独立墙钟数据](benchmark/sage-kv-a40.csv)中各自首图后预热三张，十张热图的中位数按关闭、开启、开启、关闭依次为 828.344、785.578、788.527、844.624 ms。开启后引擎所计的常驻显存增加 112.55 MiB。实测范围仍限于 SM89 标准版 512²、12 步 DPM++ 2M Normal 双分支场景。A40 的三组自由采样全部 165 个节点与 A35 逐字节一致。A41 硬件测试覆盖 A/B/A 提示切换、取消后恢复、第二引擎独立对照以及拒绝不兼容请求。
+
+[Wan 解码验证](sage-vae.md)记录固定 latent 和独立采样的逐层改进。A46 的 [16 对多种子 PNG](benchmark/sage-images-a46.csv) 使用 `sage-bench-03` 的 Rust 全图运行与只读 `sage-bench-01` 的 Forge 原始结果，所有 RGB 像素完全相同。此轮不用于计时。

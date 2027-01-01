@@ -141,3 +141,14 @@ foreach ($id in $extra.Keys) {
 另一次 `sage-bench-01` 全图采集的 16 对 PNG 均通过，含 1234 至 1247 共 14 个种子。最低 PSNR 50.628 dB，最低 SSIM 0.998247。详见 [RGB 对比表](benchmark/sage-images-a35.csv)。这是多种子 RGB 测试，不能替代逐层检查。原始对照记录保存在 `artifacts/mp/large/sage-images-01`。
 
 构造的全零 V 在 `zero-a35.log` 复现 BF16 NaN（0x7fff）。`8b011ea` 在输出缩放为零时将量化乘数清零，`zero-a36.log` 对 512、687、1024 行均通过。`sage-check-06` 复核 62 个形状、558 个结果，继续逐字节一致。
+## 默认 Auto 的 BF16 验收范围
+
+在 SM89 的标准版 512²、CFG 4、shift 1、CPU 随机源上，以 `tools/sage_matrix.py --attention auto` 对 A47 做九组自由采样。每个独立进程按模型、文本编码器、VAE 和请求决定实际路由。检查程序强制核验本机 Forge 默认配置、SM89、原始模型与源文件哈希、种子流、时间步和 Rust 实际 Sage 计划。每个模型的初始噪声和采样随机数均独立生成。原始数据位于 `artifacts/mp/large/sage-matrix-a47`，见[全部 567 行指标](benchmark/sage-auto-a47.csv)。
+
+| 求解器 | 12 步种子 | 20 步种子 | 28 步种子 | 各轮逐字节相同 |
+|---|---:|---:|---:|---|
+| DPM++ 2M | 1234 | 6200 | 6280 | 55/55、63/63、71/71 |
+| Euler | 1234 | 6201 | 6281 | 55/55、63/63、71/71 |
+| Euler A | 1234 | 6202 | 6282 | 55/55、63/63、71/71 |
+
+相同的范围包括所有 180 步 latent 和最终解码。独立 [BF16 VAE 对照](sage-vae.md) 和 [16 对 PNG](benchmark/sage-images-a46.csv) 不计入这些节点。`tools/fp16-flow.json` 的 SHA256 仍为 `cfad80791d24b260402db8b6abe5428d023c73b5aa5563dd8d1771cac3f329ee`。自动切换测试另做 17 次出图，交替改变长短边、CFG、长正负条件、LoRA，分别与显式 Sage、FP16 比较。上表没有覆盖其他 GPU、分辨率及权重。

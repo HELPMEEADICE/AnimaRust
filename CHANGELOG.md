@@ -4,6 +4,9 @@
 
 ### 混合精度开发版
 
+- Auto 对符合条件的 SM89 标准版请求自动选用 BF16/Sage，跨步保留量化 K/V，支持下一次请求重新决策。保留 `--attention fp16` 与独立 Precise 路径。9 组独立采样的 567 个节点逐字节一致。
+- Wan 新增隐式首卷积、分组重排、逐块 SDPA、RGB 输出卷积和四组通道归约。修正 BF16 split-K 与中间舍入，固定 latent 的 117 项解码检查全部一致。详见 [VAE 报告](docs/sage-vae.md)。
+
 - 新增 `--attention sage` 实验性 SM89 BF16 整网，保留已有 Auto、Precise 和 Fast。源文本权重直接转 FP32，合并自注意力 QKV，使用原生 INT8 QK、FP8 PV 和 BF16 Wan 解码。修正 1024 行 K 均值归约和全零 V 通道的非有限值。新增默认 Forge BF16 基准校验和双分支逐块诊断。
 
 - A33 解压包完成 4 次 Precise 出图和 20 组 Auto 双端回归。扩展 SM89 Sage 探针至单分支及非整齐长度，修复 1008 行的 K 均值舍入。

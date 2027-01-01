@@ -12,22 +12,22 @@ Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的
 
 ## 选择精度
 
-**Auto 仍在验收中。** 本机 RTX 4080 SUPER 上，无精度参数的 Forge 使用 BF16 和 SageAttention。当前原生混合路径对应实测的 Forge 显式 FP16、PyTorch 注意力配置，保留 FP32 文本矩阵、DiT 残差、采样和 VAE 注意力。512²、12 步的标准版显式 FP16 参考，双端均通过了 DPM++ 2M 合批与串行、Euler、Euler A 和单 LoRA 五组回归。请查看[逐层结果](docs/mixed-matrix.md)、[Forge 精度映射](docs/forge-precision.md)和[性能实测](docs/performance-optimization.md)。
+**Auto 默认按设备、模型和请求选择。** 本机的 RTX 4080 SUPER（SM89）在高显存模式、标准 28 层 BF16 权重、512×512、双分支 CFG 和两支 T5 条件均不超过 512 词元时，优先使用本机 Forge 默认的 BF16 与 SageAttention2。文本权重直接升至 FP32，Sage 使用 INT8 Q/K、FP8 V，Wan 解码使用独立 BF16 SDPA，采样器保留 FP32。单图可用 `--dump` 指定新的空目录。
 
-另在 512×384、Shift 3、串行 CFG 4 的两组加权长提示测试中，CUDA 与 Vulkan 的 48 个去噪 latent 与独立 Forge FP16 参考逐字节一致。详见 [Auto 长文本回归](docs/mixed-matrix.md)。
+标准版的 DPM++ 2M、Euler、Euler A 各跑 12、20、28 步，**567 个节点均与独立 Forge 参考逐字节一致**，包含 180 步 latent、VAE 和 RGB。详见[逐层验证](docs/numerical-validation.md)、[解码器](docs/sage-vae.md)、[内核映射](docs/forge-precision.md)与[性能实测](docs/benchmark.md)。仅验证这些实际输入和硬件。
 
-**实验性 BF16** 可在 CUDA 上追加 `--precision auto --attention sage --memory high`。仅限 SM89、标准版 28 层 BF16、BF16 VAE、512×512、双分支 CFG 和不超过 512 个 T5 词元的条件。暂不支持 LoRA、量化、串行 CFG 或组件精度覆盖。条件不符会报错。稳定 Rust 生成 Sage PTX，由 CUDA Driver 直接执行。CLI 在三种采样器共 36 步的 latent 与 Forge 默认参考逐字节相同，解码结果存在误差。
+Vulkan、其他 GPU、量化、LoRA、长条件、串行 CFG、DPM SDE 及其他尺寸沿用原混合策略，设备支持时使用 FP16 注意力。每图 JSON 的 `precision` 包含生效的策略、内核和回退原因。显式 `--attention sage` 遇到不支持的设备、尺寸或适配器时会报错。要重放先前的[显式 FP16 矩阵](docs/mixed-matrix.md)，使用 `--precision auto --attention fp16`。512×384、Shift 3 的加权长提示，CUDA 与 Vulkan 的 48 个去噪 latent 与 Forge FP16 参考逐字节一致。
 
 | 选项 | 行为 |
 |---|---|
-| `--precision auto` | 默认。设备支持时用 FP16 分块注意力、半精度打包的 MLP 和卷积输入 |
+| `--precision auto` | 默认。按请求选择 SM89 BF16 Sage 或原混合策略 |
 | `--precision precise` | 保留历史精确路径。Vulkan 缺少所需协作矩阵时报错 |
 | `--precision fast` | 也将文本矩阵乘数转到 FP16，输出可能变化。未启用原生 FP8 |
 | `--dit-precision`、`--text-precision`、`--vae-precision` | 各自可选 auto、precise、fast。整体 Precise 拒绝混合组件 |
 | `--attention` | 支持 `auto`、`fp16`、`reference`、`sage`。sage 同时选择 BF16 DiT 和 VAE，显式 fp16 需要设备支持 |
 | `--serial-cfg` | 强制依次执行正负条件。批量受精度、显存、尺寸和条件长度限制 |
 
-旧选项 `--vulkan-precise` 与 `--vulkan-fast` 保留历史行为，后者和新 Fast 的计算策略不同。每图 JSON 提供 `precision` 和 `cfg_batch`，后者与生成图片数无关。库使用 `Engine::open_with_precision` 传入 `PrecisionPolicy`，精确 Vulkan 设备用 `Vulkan::with_precision(index, true)` 创建。
+旧选项 `--vulkan-precise` 与 `--vulkan-fast` 保留历史行为，后者和新 Fast 的计算策略不同。每图 JSON 提供 `precision` 和 `cfg_batch`，后者与生成图片数无关。库可用 `Engine::open_with_precision` 传入 `PrecisionPolicy`。需要在运行前检查具体计划时调用 `engine.prepare_precision(&request)?`，执行后可查 `engine.precision()`。精确 Vulkan 设备用 `Vulkan::with_precision(index, true)` 创建。
 
 ## 快速生成
 

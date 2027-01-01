@@ -2,6 +2,14 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A47 / A48，默认 Auto 的真实 BF16/Sage
+
+代码检查点 `babe475`，此前 `3cef395` 修复解码归约，`7ffe51a` 增加重叠条带校验。原始基线、A39–45 失败和新的固定输入逐位成功结果均保留。`docs/sage-vae.md` 汇总 88 项实时和 29 项独立归一化回放。A46 三组 165 个自由采样节点和 16 对解码后 PNG 完全一致。A47 默认 Auto 扩展到九组 512²，567 项全部逐字节一致，包括 180 步 latent。见 [逐层结果](docs/numerical-validation.md)。实际入口 `Engine::prepare_precision`，显式 `--attention fp16` 锁定旧对照，`--attention sage` 强制满足条件。自动切换后清理文本权重与条件缓存。实测 17 次同引擎恢复及与显式模式逐字节对照通过。
+
+独立 CUDA Event、跨步 K/V 和 Lt 结果见 [性能报告](docs/performance-optimization.md)、[Lt 对照](docs/sage-lt.md)。`checkpoint/sage-lt-experiment` 保留复用计划的开关实验，正式只省去完整覆盖时的输出清零。`95dab28` 交叉 K/V 按请求保存，多约 113 MiB，省去 11/12 的交叉 K/V 投影和量化。`262d833` 禁止 VAE split-K。`d361ca8` 首卷积隐式 MMA，`382f88f` 实现分块 SDPA 重标，`81b05f2` 为 RGB 输出头和通道分组。早期显式 Sage 参考不能代替默认 Auto 验收。
+
+下一步继续复测双端包、扩展其他硬件和模型，保留当前逐字节基线。SM75、跨厂商 BF16、Linux 运行、完整 CUDA Graph、多分辨率与量化原生计算等仍在首版范围。
+
 ## 2027-01-01 A35 至 A36，显式 SM89 Sage
 
 从 `checkpoint/pre-sage-runtime` 进入 CLI 集成。关键提交为 `ebf553a`（K 均值归约修复）、`73cede7`（原生整网）、`8b011ea`（零 V 修复）、`2756884`（基准计划校验）。原始失败与独立参考见 [Sage 自由采样](docs/sage-validation.md)。A35 三组 CLI 及 16 对 PNG 均通过，A36 继续通过 62 组固定输入，见[数值报告](docs/numerical-validation.md)。旧版 CLI 记录的显存描述有误，实际已包含两份 Lt 工作区，漏算瞬时分配，`442a0f3` 已修正文字。现有 A33 包不含该选项。无参 Auto 仍对应显式 FP16，待扩展 SM89 覆盖。
