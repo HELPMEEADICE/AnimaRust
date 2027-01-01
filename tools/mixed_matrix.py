@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from check_forge_precision import verify
 from compare import compare
-from precision_bench import check_fp16_native, sha256, write
+from precision_bench import VK_LARGE, VK_LARGE_MARKER, check_fp16_native, sha256, worker_environment, write
 
 CORE = ("fp16", "fp16-euler", "fp16-euler-a-v2", "fp16-serial", "fp16-lora-v2")
 QUANT = ("quant-fp8", "quant-gguf", "quant-int8")
@@ -122,8 +122,13 @@ def stages(ref, folder, keys, limits):
         yield dict(stage=stage, metrics=row, errors=errors, exact=exact)
 
 
-def execute(command, folder, meta, device, cfg_batch):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("ANIMA_")}
+def execute(command, folder, meta, device, cfg_batch, *, vk_large_epilogues=False):
+    env = worker_environment(os.environ, command, vk_large_epilogues=vk_large_epilogues)
+    if vk_large_epilogues:
+        a = meta["args"]
+        if (device != "vulkan" or meta["profile"] != "fp16" or a["lora"]
+                or (a["width"], a["height"]) not in ((768, 768), (1024, 1024))):
+            raise ValueError("Large epilogues need Vulkan FP16, no LoRA and a supported square")
     with (folder / "stdout.jsonl").open("xb") as out, (folder / "progress.log").open("xb") as log:
         proc = subprocess.run(command, stdout=out, stderr=log, env=env)
     if proc.returncode:
@@ -133,6 +138,18 @@ def execute(command, folder, meta, device, cfg_batch):
     for key, expected in (("backend", device), ("seed", meta["args"]["seed"]), ("cfg_batch", cfg_batch)):
         if stats.get(key) != expected:
             errors.append(f"{key}={stats.get(key)!r}, expected {expected!r}")
+    if vk_large_epilogues:
+        plan = stats["precision"]
+        if plan.get("vulkan_large_epilogues") is not True or plan.get("vulkan_large_epilogues_enabled") is not True:
+            errors.append("Missing Vulkan large epilogue activation in the CLI plan")
+        m = (a["width"] // 16) * (a["height"] // 16) * cfg_batch
+        blocks = 28 * a["steps"] * (2 // cfg_batch)
+        expected = [dict(kernel="round128", mnk=[m, 2048, 2048], count=6 * blocks),
+                    dict(kernel="gelu128", mnk=[m, 8192, 2048], count=blocks)]
+        if plan.get("vulkan_large_epilogue_dispatches") != expected:
+            errors.append("Unexpected Vulkan epilogue shapes or dispatch counts")
+        if VK_LARGE_MARKER.encode() not in (folder / "progress.log").read_bytes().splitlines():
+            errors.append("Vulkan did not activate both large epilogues")
     if stats["precision"]["mode"] != "auto" or len(stats["steps_s"]) != meta["args"]["steps"]:
         errors.append("Wrong precision or step count")
     if meta["profile"] == "fp16":
@@ -144,6 +161,10 @@ def execute(command, folder, meta, device, cfg_batch):
 
 
 def run(args, cases):
+    experiment = getattr(args, "vk_large_epilogues", False)
+    if experiment and args.devices != ["vulkan"]:
+        raise ValueError("--vk-large-epilogues requires --devices vulkan")
+    extra = {VK_LARGE: "1"} if experiment else {}
     limits = json.loads(LIMITS.read_bytes())
     for case in cases:
         try:
@@ -156,7 +177,7 @@ def run(args, cases):
     args.out.mkdir(parents=True, exist_ok=False)
     write(args.out / "config.json", dict(exe=str(args.exe), exe_sha256=sha256(args.exe),
           inputs_sha256=sha256(args.inputs), limits=limits, limits_sha256=sha256(LIMITS),
-          references=str(args.references), cases=cases, devices=args.devices, precision="auto",
+          references=str(args.references), cases=cases, devices=args.devices, precision="auto", env=extra,
           attention_by_profile={"fp16": "fp16", "default": "auto"}))
     failures = 0
     with ((args.out / "summary.jsonl").open("x", encoding="utf-8") as jobs,
@@ -188,8 +209,9 @@ def run(args, cases):
                         job.update(profile=meta["profile"], checks=checks,
                                    forge_precision=meta["precision"], forge_attention=meta["attention"])
                         command, cfg_batch = launch(args.exe, device, folder, meta)
-                        write(folder / "launch.json", dict(argv=command, checks=checks, args=meta["args"]))
-                        stats, mismatches = execute(command, folder, meta, device, cfg_batch)
+                        write(folder / "launch.json", dict(argv=command, checks=checks, args=meta["args"], env=extra))
+                        options = {"vk_large_epilogues": True} if experiment else {}
+                        stats, mismatches = execute(command, folder, meta, device, cfg_batch, **options)
                         errors.extend(mismatches)
                         job["stats"] = stats
                     except Exception as error:
@@ -225,6 +247,8 @@ def main():
     p.add_argument("--inputs", type=Path, default=Path("target/release/examples/benchmark_inputs" + SUFFIX))
     p.add_argument("--cases", nargs="+", default=["all"], help="core, quant, all or capture folder names")
     p.add_argument("--devices", nargs="+", choices=["cuda", "vulkan"], default=["cuda", "vulkan"])
+    p.add_argument("--vk-large-epilogues", action="store_true",
+                   help="Test both Vulkan FP16 large epilogues and verify their activation in the worker.")
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
     args.references, args.out = args.references.resolve(), args.out.resolve()

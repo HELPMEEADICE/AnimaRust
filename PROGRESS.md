@@ -2,6 +2,16 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A66–A70
+
+更新时主线 HEAD `16fb563`，A69 Windows 开发包的冻结目标 `e17f181`。新部署只使用 `artifacts/mp/packages-a69` 的新目录，工作树已切至 X 构建盘。不能复用 A62 的发行验证结果。
+
+- `cf206f9` 逐条回放 Wan 卷积，`6ffd398` 修复 C64 遍历、矩形双归约重叠行和尾块。A68s 在两个矩形各 105 次卷积完全一致，独立解码三种非 1024 尺寸共 351 项和 36 行额外数据全部相同。A64、A66、A68p、A68r 的偏差分别保留。原始文件索引见 [Wan](docs/sage-vae.md)。
+- `e17f181` 扩展 28 层无 LoRA 的大尺寸 DPM++ 2M Normal Auto。显式 A64、自适应 A68r、自适应 A68s 对四个 Forge 独立参考分别为 214、216、220 项全等，均为 220 项达标。见[逐轮汇总](docs/benchmark/sage-large-a68.csv)。`artifacts/mp/hw-a69.log` 38 项真实硬件测试通过，`a69pre` 的工作区格式、Clippy、71 项常规测试与 155 项 Python 测试通过。三种 Windows 功能组合 Clippy、x86_64 和 aarch64 Linux 全工作区交叉检查通过，Linux 仍未实机执行。
+- `08e2cb1` 归档 A62 的 48 对实测。A67 的 cuBLASLt 变体仅在分支 `experiment/a67-sm89-tile19`，提交 `2e183a6`。实测 1024² 全图慢 1.96%，没有进入主线。初次数据核验误用了连续生成的 PNG 文件名，`ce2dfd5` 修复并单独复审全部原始文件。详见[计时和归约](docs/performance-optimization.md)。
+- 大图计时用 `16fb563` 的 `--paired-requests --paired-large --memory high --attention auto`，输出到 `artifacts/mp/nvme/sage-requests-a68s-宽x高`。首组 768² 全部 16 对原始 RGB 和随机流一致，热图 1772.468 对 1759.071 ms，原生 VAE 慢 20.015 ms，整卡峰值高 1658 MiB。不可把 512² 的优势推广到其他尺寸。
+- A70 单独工作树 `X:/AnimaRust-build/vk-a70`。只设外层环境变量会被 `mixed_matrix.py` 隔离。第一轮 `highres-a70-vk` 是关闭新融合的真实基线。A70b 对照必须向子进程显式传入开关，同时检查 stderr 与每图 JSON 调度次数。两种方图均记录 round128 2016 次与 gelu128 336 次。实卡计时、合入与否及发布验证分开记录。
+
 ## 2027-01-01 A63–A65
 
 更新时 HEAD `485ad0b`，检查点 `checkpoint/a63-sage-mean` 和 `checkpoint/a64-geometry`。A62 验收报告 `ec30be7`。K 均值修复 `716aeb9` 令 6 组长度 2304、3952、4096 的固定输入 54 项全等，另验历史 62 组 558 项全等。保留 `artifacts/mp/large/sage-large-a63/check-a62` 的 2215 个差异。A64 接入四种实际图像几何，保留 512² 接口和 Auto 选择边界。显式 Sage 实卡[数值结果](docs/sage-validation.md)共 220 项达标，214 项逐字节相同。四份 Forge 参考 `artifacts/mp/large/bf16-{宽}x{高}-01` 使用 `--dispatch --sage --block-inputs`。实卡 `ut-cache-a64.log`、`ut-cuda-a64.log` 通过。A65 静态 PTX 资源记录见 [优化文档](docs/performance-optimization.md)。工作区 fmt、Clippy、Rust 68 项和 Python 145 项通过。

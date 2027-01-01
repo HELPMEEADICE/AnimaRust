@@ -79,7 +79,23 @@ def gpu_sample(*, capability=False):
     return dict(zip(fields.split(","), values, strict=True))
 
 
-def monitor(directory, command, *, env, cwd=None, check=True):
+VK_LARGE = "ANIMA_VK_LARGE_EPILOGUES"
+VK_LARGE_MARKER = "Vulkan ANIMA_VK_LARGE_EPILOGUES=1: M=2304/4096/4608/8192 round128=true gelu128=true"
+
+
+def worker_environment(env, command, *, vk_large_epilogues=False):
+    # Never inherit shell experiment flags. Only the named test may opt in.
+    child = {k: v for k, v in env.items() if not k.upper().startswith("ANIMA_")}
+    if vk_large_epilogues:
+        if (command[1:4] not in (["validate", "--backend", "vulkan"],
+                                 ["benchmark", "--backend", "vulkan"])
+                or "--attention" not in command or command[command.index("--attention") + 1] != "fp16"):
+            raise ValueError("Large epilogue test requires the explicit Vulkan FP16 CLI")
+        child[VK_LARGE] = "1"
+    return child
+
+
+def monitor(directory, command, *, env, cwd=None, check=True, vk_large_epilogues=False):
     """Keep management API polling off the measured thread. No CUDA context here."""
     import psutil
 
@@ -95,7 +111,7 @@ def monitor(directory, command, *, env, cwd=None, check=True):
                 return
             done.wait(0.25)
 
-    env = {k: v for k, v in env.items() if not k.startswith("ANIMA_")}
+    env = worker_environment(env, command, vk_large_epilogues=vk_large_epilogues)
     if cwd is None:
         # Same fresh process-local CUDA cache convention as Forge's isolate().
         cache = directory / "cuda-cache"
@@ -103,7 +119,7 @@ def monitor(directory, command, *, env, cwd=None, check=True):
         env["CUDA_CACHE_PATH"] = str(cache)
     write(directory / "launch.json", dict(argv=command, cwd=str(cwd or Path.cwd()),
                                           env={k: env[k] for k in ("CUDA_CACHE_PATH", "CUDA_VISIBLE_DEVICES",
-                                               "CUDA_MODULE_LOADING", "NVIDIA_TF32_OVERRIDE") if k in env}))
+                                               "CUDA_MODULE_LOADING", "NVIDIA_TF32_OVERRIDE", VK_LARGE) if k in env}))
     thread = threading.Thread(target=poll_gpu)
     psutil.cpu_percent()
     thread.start()
@@ -318,7 +334,9 @@ def verified_routes(c, out, processes):
     return routes
 
 
-def run(c, out, backend, launch, count):
+def run(c, out, backend, launch, count, *, vk_large_epilogues=False):
+    if vk_large_epilogues and backend != "vulkan":
+        raise ValueError("The epilogue trial requires native Vulkan")
     reuse = backend == "forge" and c["forge_results"]
     folder = (Path(reuse) if reuse else out) / f"{backend}-{launch}"
     if not reuse:
@@ -341,7 +359,8 @@ def run(c, out, backend, launch, count):
                      model_open_s=report["load_seconds"], initialize_s=report["initialize_seconds"])
         precision = {k: report[k] for k in ("profile", "precision", "attention", "flags")}
     else:
-        monitor(folder, native_command(c, backend, count, folder), env=os.environ)
+        options = {"vk_large_epilogues": True} if vk_large_epilogues else {}
+        monitor(folder, native_command(c, backend, count, folder), env=os.environ, **options)
         jobs = [json.loads(line) for line in (folder / "stdout.log").read_text("utf-8").splitlines()]
         first = jobs[0]
         precision = first["precision"]

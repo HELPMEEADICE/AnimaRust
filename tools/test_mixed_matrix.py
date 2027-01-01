@@ -81,6 +81,35 @@ class MixedMatrix(unittest.TestCase):
                 _, errors = matrix.execute(argv, folder, self.meta, "vulkan", batch)
             self.assertEqual(bool(errors), bool(change))
 
+    def test_large_epilogue_experiment_is_explicit_and_requires_both_signals(self):
+        self.meta["args"].update(width=768, height=768)
+        argv, batch = matrix.launch(self.exe, "vulkan", self.out, self.meta)
+        ambient = {"ANIMA_VK_ROUND_GEMM": "0", matrix.VK_LARGE: "1", "PATH": "tool"}
+        self.assertEqual(matrix.worker_environment(ambient, argv), {"PATH": "tool"})
+        with self.assertRaises(ValueError):
+            matrix.worker_environment(ambient, self.launch()[0], vk_large_epilogues=True)
+        self.out.mkdir()
+        for flag, marker, count in [(False, True, 56), (True, False, 56), (True, True, 0), (True, True, 56)]:
+            folder = self.out / f"{flag}-{marker}-{count}"
+            folder.mkdir()
+
+            def worker(cmd, *, stdout, stderr, env):
+                self.assertEqual(env[matrix.VK_LARGE], "1")
+                self.assertNotIn("ANIMA_VK_ROUND_GEMM", env)
+                if marker:
+                    stderr.write(matrix.VK_LARGE_MARKER.encode() + b"\n")
+                stdout.write(json.dumps(dict(backend="vulkan", seed=7, cfg_batch=batch, steps_s=[1., 1.],
+                    precision=dict(mode="auto", vulkan_large_epilogues=flag, vulkan_large_epilogues_enabled=flag,
+                                   vulkan_large_epilogue_dispatches=[
+                                       dict(kernel="round128", mnk=[4608, 2048, 2048], count=336),
+                                       dict(kernel="gelu128", mnk=[4608, 8192, 2048], count=count)]))).encode())
+                return Namespace(returncode=0)
+
+            with (patch.dict(matrix.os.environ, ambient),
+                  patch.object(matrix, "check_fp16_native"), patch.object(matrix.subprocess, "run", worker)):
+                _, errors = matrix.execute(argv, folder, self.meta, "vulkan", batch, vk_large_epilogues=True)
+            self.assertEqual(not errors, bool(flag and marker and count))
+
     def test_bad_manifest_rejected(self):
         for key, replacement in [("seed", 71), ("prompt", "lake"), ("negative", "sky"),
                                  ("model", "other"), ("noise", "noise.bin"), ("serial", True)]:

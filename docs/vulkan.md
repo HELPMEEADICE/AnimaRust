@@ -156,3 +156,9 @@ A58 起仅在 RTX 4080 SUPER（10de:2702）的混合投影上默认启用 round1
 在 512×384、种子 9876、Shift 3、12 步、Qwen 687 和 T5 781 词元的原始长提示上跑了[12 种配置、24 条完整轨迹](benchmark/legacy-long-a60.csv)。原始数据 `artifacts/mp/large/legacy-v60-test-0` 至 `-11`。每次执行 `tools/solver_matrix.py --references artifacts/round2/more --original artifacts --devices vulkan --long-prompt --vulkan-fast`，指定独立 `--out` 和 v60 `--exe`。所有失败都保留。
 
 缺省时第一处偏差为正向 text，DPM++ 2M 末步相对 RMSE 0.034469。仅 `text` 时首次偏差移至 RoPE，DPM++ 2M 达标但 Euler A 未达标。再加 `dit` 时首次偏差是 attention，DPM++ 2M 末步相对 RMSE 0.052357。再单独加 `square` 时首差为 block0。只有六项全开在这批测试中同时通过两个求解器，24 步 latent 全部逐字节一致，其代价包含完整补偿注意力，不能算作快速解法。未将它设为旧版吞吐路径默认值。正式复现高精度时仍使用 Precise。显式 FP16 对应独立 Forge 参考的两条长提示在新 Vulkan 混合路径上均已达标。
+
+## A70 大矩阵融合试验
+
+独立工作树 `experiment/a70-vk-large` 在 `884a60a` 试验 M=2304、4096、4608、8192 的 round128 与 gelu128，限支持协作矩阵及对应写回的 10de:2702。此实验未打入 A69。单独的实卡测试检查四种 M 下 39,321,600 个 FP32 舍入结果及 157,286,400 个 FP16 GELU 结果，全部逐位相同。日志 `artifacts/mp/vkepilogues-a70b.log`。
+
+首轮设置在外层的实验变量被隔离，`artifacts/mp/nvme/highres-a70-vk` 是实际关闭时的基线。现在需指定 `tools/mixed_matrix.py --devices vulkan --vk-large-epilogues`，并同时核对工作进程开关、设备启用日志与返回的实际调度。普通验证仍隔离外层 `ANIMA_` 变量。A70b 两条标准版 CFG 4、DPM++ 2M Normal、12 步轨迹分别在 768²、1024² 启用 M=4608、8192，每图 2016 次融合舍入和 336 次融合 GELU。与 Forge 显式 FP16 的 110 项均达标，106 项全等，24 步 latent 全等。与未启用版本比较，两组 130 份实际 trace 文件共 2,012,562,016 字节全部相同。保留 `artifacts/mp/nvme/highres-a70b-vk` 和 `vk-a70b-traces.json`。仅凭固定输入和两张诊断图无法确定吞吐收益。
