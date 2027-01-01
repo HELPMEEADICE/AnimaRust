@@ -306,6 +306,21 @@ impl Backend for Vulkan {
         // Short prompts often have an incomplete M tile. Reserve physical
         // rows for unconditional cooperative stores, with bounded overhead.
         let matrix_capacity = match op {
+            // A 512-key attention dispatch may append 15 per-head flags
+            // outside the logical output. If padding exceeds the descriptor
+            // limit, use the dense shader without reading that metadata.
+            HalfAttention {
+                batch,
+                heads,
+                k: 512,
+                ..
+            } => batch
+                .checked_mul(heads)
+                .and_then(|v| v.checked_mul(15))
+                .and_then(|v| len.checked_add(v))
+                .filter(|&capacity| {
+                    capacity <= self.device.limits.max_storage_buffer_range as usize / 4
+                }),
             Gemm { m, n, k } | HalfGemm { m, n, k }
                 if self.cooperative_matrix()
                     && m > 1
@@ -404,7 +419,21 @@ impl Backend for Vulkan {
                     self.capabilities().half_attention,
                     "mixed attention requires FP16 cooperative matrices and 24 KiB shared memory"
                 );
-                let params = [q as u32, k as u32, heads as u32, 0, 0, 0, 0, 0];
+                let mut params = [q as u32, k as u32, heads as u32, 0, 0, 0, 0, 0];
+                if matrix_capacity.is_some() {
+                    // The existing inter-dispatch barrier orders writes to
+                    // the 15 flags per batch/head before the attention read.
+                    params[3] = len as u32;
+                    params[4] = 1;
+                    let mut scans = grid(heads * 15);
+                    scans[2] = batch as u32;
+                    if dim == 128 {
+                        launch!("mixed128", params, scans);
+                    } else {
+                        launch!("mixed64", params, scans);
+                    }
+                    params[4] = 0;
+                }
                 let mut groups = grid(q.div_ceil(16) * heads);
                 groups[2] = batch as u32;
                 if dim == 128 {

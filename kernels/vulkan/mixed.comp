@@ -14,40 +14,45 @@
 #define B coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
 #define C coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
 layout(local_size_x=32) in;
-layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=0,std430) buffer Output { float dst[]; };
 layout(binding=1,std430) readonly buffer Q { vec4 q[]; };
 layout(binding=2,std430) readonly buffer K { vec4 k[]; };
 layout(binding=3,std430) readonly buffer V { vec4 v[]; };
-layout(push_constant) uniform Params { uint rows, keys, heads; };
+layout(push_constant) uniform Params { uint rows, keys, heads, flags, scan; };
 shared uvec2 lhs[16*D/4], rhs[16*D/4];
 shared float score[16*T], accum[16*D];
 uvec2 pack4(vec4 a){return uvec2(packHalf2x16(a.xy),packHalf2x16(a.zw));}
 
-// Check K and V independently per batch and head, starting at the end.
-// Stop as soon as an active 32-key block fixes the dispatch width.
-// Ignore signs of zero, but no small nonzero values or NaNs.
-uint activeKeys(uint offset, uint stride, uint lane){
-    if(keys!=512)return keys;
-    for(uint end=512;end>32;end-=32){
-        uvec4 bits=uvec4(0);
-        for(uint i=lane;i<32*D/4;i+=32){
-            uint row=end-32+i/(D/4);
-            uint p=(row*stride+offset+i*4%D)/4;
-            bits|=floatBitsToUint(k[p])|floatBitsToUint(v[p]);
-        }
-        uint anyBits=(bits.x|bits.y|bits.z|bits.w)&0x7fffffffu;
-        if(subgroupMax(anyBits)!=0)return end>128?512:128;
+// Fifteen independent 32-key chunks cover rows [32,512). Each pair
+// of K,V vectors is inspected only once per batch/head. Keep the checks
+// in the original FP32 domain so signed zero is inactive and NaNs active.
+void scanChunk(uint g){
+    if(g>=heads*15)return;
+    uint lane=gl_SubgroupInvocationID;
+    uint first=(g%15+1)*32;
+    uint base=(gl_WorkGroupID.z*keys+first)*heads+g/15;
+    uvec4 bits=uvec4(0);
+    for(uint i=lane;i<32*D/4;i+=32){
+        uint p=(base+i/(D/4)*heads)*(D/4)+i%(D/4);
+        bits|=floatBitsToUint(k[p])|floatBitsToUint(v[p]);
     }
-    return 32;
+    uint anyBits=(bits.x|bits.y|bits.z|bits.w)&0x7fffffffu;
+    uint limit=subgroupMax(anyBits)==0?32:first<128?128:512;
+    if(lane==0)dst[flags+gl_WorkGroupID.z*heads*15+g]=float(limit);
 }
 void main(){
     uint g=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    if(scan!=0){scanChunk(g);return;}
     uint first=g/heads*16, head=(g%heads)*D, stride=heads*D;
     if(first>=rows)return;
     uint qoff=gl_WorkGroupID.z*rows*stride+head;
     uint koff=gl_WorkGroupID.z*keys*stride+head;
     uint lane=gl_SubgroupInvocationID,r=lane/2,y=lane%2;
-    uint limit=activeKeys(koff,stride,lane);
+    uint limit=keys;
+    if(flags!=0){
+        uint base=flags+(gl_WorkGroupID.z*heads+g%heads)*15;
+        limit=subgroupMax(lane<15?uint(dst[base+lane]):32u);
+    }
     uint width=keys==512&&limit==32?32:T;
     const float neg=-3.402823e38;
     float peak=neg;
