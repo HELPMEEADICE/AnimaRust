@@ -79,3 +79,13 @@ A31 标准版长提示实测覆盖 687 个 Qwen 词元和 781 个 T5 词元，Sh
 RTX 4080 SUPER、标准版 BF16、Qwen3 0.6B 和 BF16 Wan VAE。文本稠密层从原权重扩到 FP32，DiT 使用 cuBLASLt 与 SageAttention 2，VAE 使用 BF16 卷积和独立 SDPA。A46 的三组 CLI 验证使用 CPU seed 1234、12 步、shift 1、CFG 4，分别是 DPM++ 2M / Normal、Euler / Uniform、Euler A / Simple。与默认 Forge 的 [165 项逐字节对照](sage-vae.md)限于这些配置。自动选择不代表其他尺寸、提示、权重或软件版本已获得同等级别的数值验证。
 
 同一引擎按请求重新检查条件。切换到常规路径会释放 Sage 管线并使旧权重和提示缓存失效。每次上传条件前清空前一张图的交叉注意力 K/V，包括取消或失败后的下一次生成。已进入前向计算后发生错误会直接返回。具体行为与诊断字段见[架构说明](architecture.md)。
+## A53 自动选择 40 层
+
+A50 解压快照之后，SM89 上的 40 层稠密 BF16 模型也可在 512²、高显存、合批 CFG、两支 T5 不超过 512、无 LoRA、非 DPM SDE 时自动选择 Sage。自动内存预算沿用 40 层对应的高显存档。实际计算层数见 `precision.dit_blocks`。标准版、2.9B 预览版和 Silvermoon 已验证。它们的文件及加载结果见 [Forge 精度映射](forge-precision.md)。其他微调文件仍需按实际模型核查。
+
+| 参考模型 | DPM++ 2M Normal 12 步 | Euler Uniform 20 步 | Euler A Simple 28 步 |
+|---|---|---|---|
+| 2.9B preview v1 | seed 1234，67/67 | seed 6301，75/75 | seed 6302，83/83 |
+| Silvermoon v2329B | seed 1234，67/67 | seed 6311，75/75 | seed 6312，83/83 |
+
+独立 CPU 随机源、Shift 1、CFG 4。所有单元格均为逐字节一致项数，保留全部 40 层、两路预测、每步 latent、VAE 与 RGB。合计 450 项，其中 120 项为去噪步。[逐项结果](benchmark/sage-40-a53.csv)与 `artifacts/mp/large/sage-matrix-a53-40` 对应。另在同一程序上复验标准 28 层的三种 12 步求解器，165 项全部逐字节一致，见 `sage-matrix-a53-28`。

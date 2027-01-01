@@ -223,7 +223,7 @@ impl<B: Backend> Engine<B> {
                 Some("Sage requires batched CFG")
             } else if memory != Memory::High {
                 Some("Sage requires high memory mode")
-            } else if net.dit.dense_bf16_dit_blocks() != Some(28)
+            } else if net.dit.dense_bf16_dit_blocks().is_none()
                 || net.plan.quantized
                 || net.te().is_quantized()
                 || net.decoder().is_quantized()
@@ -233,7 +233,7 @@ impl<B: Backend> Engine<B> {
                 })
                 || net.dit.names().any(unsupported_sage_bias)
             {
-                Some("Sage requires the standard dense BF16 components")
+                Some("Sage requires dense BF16 components and 28 or 40 complete Anima blocks")
             } else {
                 None
             };

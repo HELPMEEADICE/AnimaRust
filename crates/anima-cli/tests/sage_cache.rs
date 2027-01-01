@@ -139,7 +139,7 @@ fn sage_cache() -> Result<()> {
     ensure!(switched.1 == first.1, "resident bytes changed after B");
     ensure!(draw(&mut engine, &a)? == first, "A drifted after B");
 
-    // Cancel only after all 28 cross-attention layers have seen B.
+    // Cancel only after all cross-attention layers have seen B.
     let mut steps = Vec::new();
     let cancelled = engine.generate(&b, |done, total| {
         steps.push((done, total));

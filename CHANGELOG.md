@@ -4,6 +4,8 @@
 
 ### 混合精度开发版
 
+- SM89 默认 Auto 可选择 40 层 BF16 Sage。预览版和 Silvermoon 的 6 组独立自由采样共 450 项逐字节一致。
+
 - 显式 Sage 和固定输入诊断支持 40 层 2.9B 稠密 BF16 模型。按权重目录逐层核对形状，按实际层数分配交叉注意力缓存并记录 `dit_blocks`。预览版和 Silvermoon 的 DPM++ 2M 两组 134 项逐字节一致。
 
 - 绑定同一请求的分步文本编码和解码精度，新增 `Engine::clear_prepared_precision()`。Sage 共享已校验的模型和 VAE 映射，独立 VAE 基准在解码后读取实际策略。

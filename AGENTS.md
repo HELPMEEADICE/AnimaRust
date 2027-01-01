@@ -1,6 +1,6 @@
 # AnimaRust 开发约定
 
-- 精度策略归 `anima-model::PrecisionPolicy`。默认 Auto 对通过筛选的 SM89 标准版请求走 BF16 + SageAttention，其余按模型、设备及请求回退并记录。显式 FP16 对照固定 --attention fp16。不得混用参考数据。Precise 复验须显式传 `--precision precise` 或兼容的 `--vulkan-precise`。
+- 精度策略归 `anima-model::PrecisionPolicy`。默认 Auto 对通过筛选的 SM89 标准版请求走 BF16 + SageAttention，其余按模型、设备及请求回退并记录。稠密 28/40 层分别验证，按实际权重目录校验每块，不能把 52 层视为兼容。显式 FP16 对照固定 --attention fp16。不得混用参考数据。Precise 复验须显式传 `--precision precise` 或兼容的 `--vulkan-precise`。
 - 改动混合路径时以 `tools/mixed_matrix.py` 检验全部节点，按实际 CFG 形态配对，固定 latent 解码另用 `tools/check_mixed_vae.py`。SM89 混合自注意力每个 lane 依次累加四条间距 32 的通道，不能替换 Precise 的归约。GPU 独占执行，性能剖析与冷热基准分开。
 
 - 长 Qwen 的因果掩码同时排除未来键的最大值与分母。可用 `ANIMA_TRACE_PROJECTIONS=1` 与 `ANIMA_TRACE_ALL_TEXT=1` 在单图模式导出 40 组注意力，固定输入回放仅用于诊断，自由采样仍与独立 Forge 轨迹比较。
