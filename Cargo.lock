@@ -64,10 +64,12 @@ dependencies = [
 name = "anima-cuda"
 version = "0.1.0-dev"
 dependencies = [
+ "anima-loader",
  "anima-tensor",
  "anyhow",
  "cudarc",
  "half",
+ "serde_json",
 ]
 
 [[package]]

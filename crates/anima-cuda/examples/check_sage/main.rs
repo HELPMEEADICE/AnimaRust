@@ -1,6 +1,8 @@
 //! Fixed-input SM89 development probe. No inference runtime dependencies.
 //! cargo run --release -p anima-cuda --example check_sage -- <diag/sage>
 mod attention;
+mod lt;
+mod projection;
 mod qk;
 mod v;
 
@@ -346,15 +348,21 @@ fn main() -> Result<()> {
         print!("{source}");
         return Ok(());
     }
-    let mode = match std::env::args_os().nth(2) {
-        None => Mode::Check,
-        Some(x) if x == "--bench" => Mode::Profile,
-        Some(x) if x == "--compare" => Mode::Compare,
-        _ => anyhow::bail!("expected --bench or --compare"),
-    };
     let ctx = CudaContext::new(0)?;
     ensure!(ctx.compute_capability()? == (8, 9), "probe requires SM89");
     let stream = ctx.default_stream();
+    let mode = match std::env::args_os().nth(2) {
+        Some(x) if x == "--tune-bf16" => {
+            return projection::tune(&stream, Path::new(&path), lt::Dtype::BF16);
+        }
+        Some(x) if x == "--tune-fp16" => {
+            return projection::tune(&stream, Path::new(&path), lt::Dtype::FP16);
+        }
+        None => Mode::Check,
+        Some(x) if x == "--bench" => Mode::Profile,
+        Some(x) if x == "--compare" => Mode::Compare,
+        _ => anyhow::bail!("expected --bench, --compare, --tune-bf16 or --tune-fp16"),
+    };
     let module = ctx.load_module(Ptx::from_src(source))?;
     println!("device={}", ctx.name()?);
     let mut errors = 0;
