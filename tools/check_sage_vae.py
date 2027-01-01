@@ -6,6 +6,8 @@ Live tensors and pre-SiLU norm replays are counted separately. This is a
 fixed-latent diagnostic, independent of the image acceptance thresholds.
 For a large trace use the Forge interpreter with -I -B and also pass
 --large-reference pointing to its original full-network Forge capture.
+Rectangular native/seams diagnostics are checked automatically when present.
+Use --require-seams to reject a missing capture as well.
 """
 
 import argparse
@@ -25,6 +27,7 @@ from trace_sage_vae import DIGESTS, LARGE_DIGESTS, bf16, check_runtime, verify_s
 
 STANDARD = (512, 512)
 STRIP_ELEMS = 2**24  # Forge backend/nn/_wan_cache.py, pinned in trace_sage_vae.py.
+SEAM_KEYS = tuple(f"decoder.upsamples.{i}.residual.{j}" for i in (8, 9, 10) for j in (2, 3, 4))
 
 
 def specification(full, resolution=STANDARD):
@@ -293,7 +296,70 @@ def summary(rows):
     return results
 
 
-def run(references, native, out, large_reference=None):
+def seam_inventory(native, resolution, required):
+    folder = native / "seams"
+    if not folder.exists() and not folder.is_symlink() and not required:
+        return None
+    if resolution not in ((832, 1216), (1216, 832)):
+        raise ValueError("Seam rows require a rectangular Forge reference")
+    if not folder.is_dir() or folder.is_symlink() or folder.resolve() != folder:
+        raise ValueError(f"Missing or redirected seams directory: {folder}")
+    expected = {key + ".bin" for key in SEAM_KEYS}
+    actual = {path.name for path in folder.iterdir()}
+    if actual != expected:
+        raise ValueError(f"Seam file set differs: {actual ^ expected}")
+    for file in expected:
+        path = folder / file
+        if not path.is_file() or path.is_symlink() or path.resolve() != path:
+            raise ValueError(f"Invalid seam file: {path}")
+    return folder
+
+
+def compare_seams(folder, paths, resolution):
+    """Compare the duplicate halo rows, not the main tensor's cropped owners."""
+    width, height = (n // 2 for n in resolution)
+    shape = [2, width, 192]
+    rows = []
+    for name in SEAM_KEYS:
+        plan = strip_plan(name, height, resolution)
+        cut = 2 * ((height + 2) // 3)
+        if len(plan) != 3 or cut != plan[1][2] or cut != plan[2][1]:
+            raise ValueError(f"Unexpected seam boundary: {name}")
+        filename = name + ".bin"
+        data = tensor(folder, name, dict(file=filename, shape=shape, bytes=2 * prod(shape)))
+        file_hash = hashlib.sha256(data).hexdigest()
+        # Call 2 stores one extra row from the C32 side, and call 3 stores
+        # one from the C64 side. Each row must use that call's own padding.
+        for index, (call, y) in enumerate(((2, cut), (3, cut - 1))):
+            key = f"{name}.call{call}"
+            if key not in paths:
+                raise ValueError(f"Seams require the complete raw Forge strip: {key}")
+            root, info = paths[key]
+            lo, start, end, hi = plan[call - 1]
+            check_info(key, info, resolution)
+            source = root / (key + ".bin")
+            if (info.get("file") != source.name or source.is_symlink() or source.resolve() != source
+                    or info["name"] != name or info["call"] != call
+                    or info["shape"] != [hi - lo, width, 192] or not info.get("sha256")
+                    or not lo <= y < hi or start <= y < end):
+                raise ValueError(f"Invalid seam reference: {key}")
+            # tensor verifies the full strip SHA and finiteness before slicing.
+            ref = tensor(root, key, info)[y - lo]
+            x = data[index]
+            mask = x != ref
+            differing = int(np.count_nonzero(mask))
+            first = [y, *map(int, np.unravel_index(mask.argmax(), x.shape))] if differing else None
+            rows.append(dict(name=name, cut=cut, call=call, global_y=y, local_y=y - lo,
+                             native_file=str(folder / filename), native_row=index, native_file_sha256=file_hash,
+                             reference_file=str(source), strip_sha256=info["sha256"],
+                             native_sha256=hashlib.sha256(x).hexdigest(),
+                             reference_sha256=hashlib.sha256(ref).hexdigest(),
+                             shape=list(x.shape), elements=x.size, differing=differing, first_hwc=first,
+                             status="different" if differing else "equal"))
+    return rows
+
+
+def run(references, native, out, large_reference=None, require_seams=False):
     if (out.exists() or len(set(references)) != len(references)
             or any(out.is_relative_to(p) for p in [*references, native])):
         raise ValueError("Use distinct references and a fresh directory outside all captures")
@@ -305,7 +371,11 @@ def run(references, native, out, large_reference=None):
         large = verify_source(large_reference, forge, large=True)
         resolution = tuple(large[1]["resolution"])
     actual, run_info = native_manifest(native, resolution)
+    seams = seam_inventory(native, resolution, require_seams)
+    if seams and not run_info["all"]:
+        raise ValueError("Seams require a full native decoder trace")
     nodes, groups, paths, provenance = reference_manifests(references, large)
+    seam_rows = compare_seams(seams, paths, resolution) if seams else []
     rows = []
     endpoints = {}
     for name, info in actual.items():
@@ -331,12 +401,19 @@ def run(references, native, out, large_reference=None):
         run_info.update(source=source, endpoint_sha256=endpoints, endpoint_errors=failures)
     out.mkdir(parents=True, exist_ok=False)
     result = summary(rows)
-    write(out / "results.json", dict(fixed_latent=True, native=run_info, references=provenance,
-                                     summary=result, comparisons=rows))
+    report = dict(fixed_latent=True, native=run_info, references=provenance, summary=result, comparisons=rows)
+    seam_failures = sum(row["status"] == "different" for row in seam_rows)
+    if seam_rows:
+        stats = dict(files=len(SEAM_KEYS), rows=len(seam_rows), equal=len(seam_rows) - seam_failures,
+                     different=seam_failures)
+        report["seams"] = dict(stats, comparisons=seam_rows)
+        table(out / "seams.csv", seam_rows)
+        print("seams", stats)
+    write(out / "results.json", report)
     table(out / "report.csv", rows)
     for origin, stats in result.items():
         print(origin, stats)
-    if failures or any(s["different"] for s in result.values()):
+    if failures or seam_failures or any(s["different"] for s in result.values()):
         return 1
     return 2 if any(s["unverified"] for s in result.values()) else 0
 
@@ -349,10 +426,12 @@ def main():
                         help="Additional matching raw strips from another trace_sage_vae run")
     parser.add_argument("--large-reference", type=Path,
                         help="Original large Forge generation used with trace_sage_vae.py --large")
+    parser.add_argument("--require-seams", action="store_true",
+                        help="Require the extra rectangular halo rows (always checked when present)")
     args = parser.parse_args()
     refs = [p.resolve(strict=True) for p in [args.reference, *args.extra_reference]]
     return run(refs, args.native.resolve(strict=True), args.out.resolve(),
-               args.large_reference.resolve(strict=True) if args.large_reference else None)
+               args.large_reference.resolve(strict=True) if args.large_reference else None, args.require_seams)
 
 
 if __name__ == "__main__":

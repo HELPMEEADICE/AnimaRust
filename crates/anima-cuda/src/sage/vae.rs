@@ -67,13 +67,49 @@ impl Grid {
         })
     }
 
+    // Return (primary order, first output pixel using C32). In the
+    // rectangular half-resolution stage Forge splits each 192-channel
+    // residual into three strips. The last strip uses another cuDNN order.
+    // Only the row ownership changes. im2col always sees the whole image.
+    fn order(self, prefix: &str, r: usize, c: usize, n: usize, up: bool) -> (usize, usize) {
+        if !up && r == 3 && c == n {
+            if matches!((self.width, self.height), (208, 304) | (304, 208))
+                && c == 384
+                && (prefix.starts_with("decoder.upsamples.5.residual.")
+                    || prefix.starts_with("decoder.upsamples.6.residual."))
+            {
+                return (64, self.pixels());
+            }
+            if matches!((self.width, self.height), (416, 608) | (608, 416)) && c == 192 {
+                return (64, 2 * self.height.div_ceil(3) * self.width);
+            }
+        }
+        (
+            self.stripe(r, c, n, up),
+            self.pixels() * if up { 4 } else { 1 },
+        )
+    }
+
+    // Two adjacent 3x3 convolutions need one intermediate row from
+    // across each cut, in the order used on *that* side of the cut.
+    fn intermediate(self) -> Self {
+        if matches!((self.width, self.height), (416, 608) | (608, 416)) {
+            Self {
+                height: self.height + 2,
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     fn stripe(self, r: usize, c: usize, n: usize, up: bool) -> usize {
-        // Preserve the observed 512² reduction order. Use the same packing
-        // for matching spatial workloads at other resolutions. The trace
-        // records this choice so new cuDNN shapes can be checked separately.
+        // Observed SM89 cuDNN channel traversal. The 64² and 96²
+        // residual blocks use C64, while the 128² block uses C32.
+        // The cache checks this order before reusing any packed weight.
         if r == 1 || c == 16 || n == 3 {
             c
-        } else if (c == 384 && (self.pixels() == 4096 || up))
+        } else if (c == 384 && (matches!(self.pixels(), 4096 | 9216) || up))
             || (self.pixels() == 16384 && c == 192 && n == 384)
         {
             64
@@ -173,6 +209,9 @@ pub(super) struct Decoder {
     // One live packing per parameter. Repack only if an image-size change
     // selects another channel traversal for that same immutable weight.
     cache: HashMap<String, (usize, Rc<Buf>)>,
+    // Only the six rectangular 192-channel residual projections need two
+    // simultaneous orders. Drop those additional weights on size changes.
+    tail: HashMap<String, (usize, Rc<Buf>)>,
 }
 
 impl Decoder {
@@ -197,6 +236,7 @@ impl Decoder {
             lt: dit.decoder(stream)?,
             ops,
             cache: HashMap::new(),
+            tail: HashMap::new(),
         })
     }
 
@@ -205,17 +245,39 @@ impl Decoder {
             && t.selected(name)
         {
             self.capture.stage("sage.vae.trace");
-            let words = self
+            let mut words = self
                 .capture
                 .download(&self.stream, "sage.vae.trace", data)?;
-            t.write(name, grid, &words, replay)?;
+            let mut logical = grid;
+            if matches!((grid.width, grid.height), (416, 610) | (608, 418)) {
+                // The middle of [.., C64(cut), C32(cut-1), ..] is live
+                // on the device. Retain both extra rows in a separate trace
+                // and compare the stitched image in the original 117 nodes.
+                logical.height -= 2;
+                ensure!(
+                    words.len() == grid.pixels() * 192 && name.starts_with("decoder.upsamples."),
+                    "invalid Wan overlap trace"
+                );
+                let start = 2 * logical.height.div_ceil(3) * grid.width * 192;
+                let seam = start..start + 2 * grid.width * 192;
+                let folder = t.dir.join("seams");
+                fs::create_dir_all(&folder)?;
+                let mut out = File::create_new(folder.join(format!("{name}.bin")))?;
+                let bytes: Vec<u8> = words.drain(seam).flat_map(u16::to_le_bytes).collect();
+                out.write_all(&bytes)?;
+            }
+            t.write(name, logical, &words, replay)?;
         }
         Ok(())
     }
 
     /// The pipeline counts the common Lt workspace once alongside the DiT.
     pub(super) fn resident_bytes(&self) -> u64 {
-        self.cache.values().map(|(_, w)| w.num_bytes() as u64).sum()
+        self.cache
+            .values()
+            .chain(self.tail.values())
+            .map(|(_, w)| w.num_bytes() as u64)
+            .sum()
     }
 
     // A stripe of zero denotes an unpacked vector. Replacement happens after
@@ -227,9 +289,15 @@ impl Decoder {
         words: usize,
         planes: usize,
         stripe: usize,
+        tail: bool,
         pack: impl FnOnce(&[[u8; 2]]) -> Vec<u16>,
     ) -> Result<Rc<Buf>> {
-        if let Some((cached, buf)) = self.cache.get(name) {
+        let cache = if tail {
+            &mut self.tail
+        } else {
+            &mut self.cache
+        };
+        if let Some((cached, buf)) = cache.get(name) {
             ensure!(buf.len() == words, "inconsistent cached shape for {name}");
             if *cached == stripe {
                 return Ok(Rc::clone(buf));
@@ -249,8 +317,7 @@ impl Decoder {
             self.capture
                 .upload(&self.stream, "sage.vae.weight", &packed)?,
         );
-        self.cache
-            .insert(name.to_owned(), (stripe, Rc::clone(&buf)));
+        cache.insert(name.to_owned(), (stripe, Rc::clone(&buf)));
         Ok(buf)
     }
 
@@ -261,7 +328,7 @@ impl Decoder {
             ),
             "invalid channel vector {name}"
         );
-        self.parameter(name, len, 1, 0, |raw| {
+        self.parameter(name, len, 1, 0, false, |raw| {
             raw.iter().copied().map(u16::from_le_bytes).collect()
         })
     }
@@ -304,7 +371,6 @@ impl Decoder {
                 && matches!(c, 16 | 96 | 192 | 384)
                 && matches!(n, 3 | 16 | 96 | 192 | 384 | 1152)
                 && Arc::ptr_eq(x.stream(), &self.stream)
-                && x.len() == grid.pixels() * c
                 && (!up || r == 3),
             "invalid convolution {name}"
         );
@@ -319,7 +385,31 @@ impl Decoder {
         // A single frame observes just the last causal plane. Convert
         // [out,in,t,r,s] -> [out,r,s,in] by moving the raw BF16 words.
         let k = r * r * c;
-        let stripe = override_stripe.unwrap_or_else(|| grid.stripe(r, c, n, up));
+        let pixels = output.pixels();
+        let (stripe, split) = override_stripe
+            .map_or_else(|| grid.order(prefix, r, c, n, up), |order| (order, pixels));
+        ensure!(
+            split > 0 && split <= pixels && (split * n).is_multiple_of(256),
+            "invalid Wan split"
+        );
+        ensure!(
+            split == pixels || (!up && (c, n, r, stripe) == (192, 192, 3, 64)),
+            "invalid alternate order"
+        );
+        let overlap = split != pixels;
+        let (input, output, split) = if overlap && prefix.ends_with(".residual.2") {
+            (grid, output.intermediate(), split + grid.width)
+        } else if overlap && prefix.ends_with(".residual.6") {
+            (grid.intermediate(), output, split)
+        } else {
+            ensure!(!overlap, "unexpected Wan dual-order layer");
+            (grid, output, split)
+        };
+        let pixels = output.pixels();
+        ensure!(
+            x.len() == input.pixels() * c && split <= pixels && (split * n).is_multiple_of(256),
+            "invalid physical Wan convolution shape"
+        );
         ensure!(
             stripe > 0
                 && stripe.is_multiple_of(8)
@@ -329,11 +419,11 @@ impl Decoder {
         );
         if self.trace.is_some() {
             eprintln!(
-                "vae-conv {prefix} {}x{} C={c} N={n} R={r} up={up} stripe={stripe}",
+                "vae-conv {prefix} {}x{} C={c} N={n} R={r} up={up} stripe={stripe} split={split}",
                 grid.width, grid.height
             );
         }
-        let w = self.parameter(&name, n * k, time, stripe, |raw| {
+        let pack = |stripe: usize, raw: &[[u8; 2]]| {
             let mut packed = vec![0u16; n * k];
             for o in 0..n {
                 for i in 0..c {
@@ -345,9 +435,14 @@ impl Decoder {
                 }
             }
             packed
-        })?;
+        };
+        let w = self.parameter(&name, n * k, time, stripe, false, |raw| pack(stripe, raw))?;
+        let tail = if split < pixels {
+            Some(self.parameter(&name, n * k, time, 32, true, |raw| pack(32, raw))?)
+        } else {
+            None
+        };
         let bias = self.vector(&format!("{prefix}.bias"), n)?;
-        let pixels = output.pixels();
         let mut y = self.stream.alloc_zeros::<u16>(pixels * n)?;
         if !up && (c, r, n) == (16, 3, 384) {
             let fixed = (grid.width, grid.height) == (64, 64);
@@ -415,17 +510,42 @@ impl Decoder {
         let column = self.ops.load_function("col_b")?;
         let finish = self.ops.load_function("bias_b")?;
         let mut col: Option<Buf> = None;
-        for first in (0..pixels).step_by(TILE) {
-            // Lt consumes exactly M*K words. Reuse complete im2col tiles and
-            // allocate a smaller last tile for non-divisible pixel counts.
-            let rows = TILE.min(pixels - first);
+        let mut first = 0;
+        while first < pixels {
+            let (order, weight, end) = if first < split {
+                (stripe, &w, split)
+            } else {
+                (32, tail.as_ref().context("missing C32 layout")?, pixels)
+            };
+            let rows = TILE.min(end - first);
+            // An artificial cut would change the Lt heuristic at the
+            // boundary. Use a full initialized im2col allocation there.
+            // Unused rows are independent and never reach the bias store.
+            // SM89 Lt also changes the reduction at the final 4096x96
+            // rectangle tile. Keep the same geometry as the preceding rows.
+            let m = if overlap || (rows, n, k) == (4096, 96, 864) {
+                TILE
+            } else {
+                rows
+            };
             ensure!((rows * n).is_multiple_of(256), "unaligned Wan bias tile");
-            if r == 3 && col.as_ref().is_none_or(|buf| buf.len() != rows * k) {
-                col = Some(self.stream.alloc_zeros(rows * k)?);
+            if r == 3 && col.as_ref().is_none_or(|buf| buf.len() != m * k) {
+                col = Some(self.stream.alloc_zeros(m * k)?);
             }
             let slice;
             let a = if let Some(ref mut dst) = col {
                 let _event = self.capture.begin(&self.stream, "sage.vae.im2col")?;
+                let source = if first < split {
+                    first
+                } else {
+                    // The second C32 region starts one row above the cut
+                    // in conv1, and skips the two C64/C32 copies in conv2.
+                    first + input.pixels() - output.pixels()
+                };
+                ensure!(
+                    source + rows <= input.pixels() * if up { 4 } else { 1 },
+                    "invalid Wan source interval"
+                );
                 // SAFETY: driver allocations are aligned for uint4 and c is
                 // divisible by eight BF16s. Each block writes exactly 9*c
                 // words, checks both upsampled coordinates against H and W,
@@ -435,12 +555,12 @@ impl Decoder {
                         .launch_builder(&column)
                         .arg(x)
                         .arg(&mut *dst)
-                        .arg(&(first as i32))
-                        .arg(&(grid.width as i32))
-                        .arg(&(grid.height as i32))
+                        .arg(&(source as i32))
+                        .arg(&(input.width as i32))
+                        .arg(&(input.height as i32))
                         .arg(&((c / 8) as i32))
                         .arg(&i32::from(up))
-                        .arg(&((stripe / 8) as i32))
+                        .arg(&((order / 8) as i32))
                         .launch(config(rows, 1, 1, 128))?;
                 }
                 &*dst
@@ -457,11 +577,11 @@ impl Decoder {
             };
             let product = {
                 let _event = self.capture.begin(&self.stream, "cublaslt.sage.vae")?;
-                self.lt.project(a, &w, [rows, n, k], Dtype::BF16, None)?
+                self.lt.project(a, weight, [m, n, k], Dtype::BF16, None)?
             };
             let _event = self.capture.begin(&self.stream, "sage.vae.bias")?;
             // SAFETY: rows*n is a multiple of 256. The exact grid consumes
-            // one BF16 tile and a length-n bias, writing the disjoint tile
+            // the first rows*n words and a length-n bias, writing the disjoint tile
             // [first,first+rows) of y. All naturally aligned buffers are
             // stream ordered through the product's last read and release.
             unsafe {
@@ -474,6 +594,7 @@ impl Decoder {
                     .arg(&((first * n) as i32))
                     .launch(config(rows * n / 256, 1, 1, 256))?;
             }
+            first += rows;
         }
         // Save the entire post-bias tensor before any subsequent in-place add.
         self.dump(prefix, output, &y, false)?;
@@ -570,7 +691,12 @@ impl Decoder {
     fn resnet(&mut self, x: Buf, prefix: &str, grid: Grid) -> Result<Buf> {
         let mut y = self.norm(&x, &format!("{prefix}.residual.0"), grid, true)?;
         y = self.conv(&y, &format!("{prefix}.residual.2"), grid, false)?;
-        y = self.norm(&y, &format!("{prefix}.residual.3"), grid, true)?;
+        y = self.norm(
+            &y,
+            &format!("{prefix}.residual.3"),
+            grid.intermediate(),
+            true,
+        )?;
         y = self.conv(&y, &format!("{prefix}.residual.6"), grid, false)?;
         let out = if x.len() != y.len() {
             let skip = self.conv(&x, &format!("{prefix}.shortcut"), grid, false)?;
@@ -630,6 +756,9 @@ impl Decoder {
         );
         self.stream.context().bind_to_thread()?;
         self.trace = Trace::open()?;
+        if !matches!((width, height), (832, 1216) | (1216, 832)) {
+            self.tail.clear();
+        }
         let mut input = vec![0u16; z.len()];
         for (i, pixel) in input.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             for c in 0..16 {
@@ -717,10 +846,42 @@ mod tests {
     }
 
     #[test]
+    fn rectangular_orders_follow_owned_rows() -> Result<()> {
+        for (w, h, cut) in [(832, 1216, 406), (1216, 832, 278)] {
+            let quarter = Grid::latent(w, h)?.upsample()?;
+            let pixels = quarter.pixels();
+            for i in [4, 5, 6] {
+                let prefix = format!("decoder.upsamples.{i}.residual.6");
+                assert_eq!(
+                    quarter.order(&prefix, 3, 384, 384, false),
+                    (if i == 4 { 32 } else { 64 }, pixels)
+                );
+            }
+            let half = quarter.upsample()?;
+            let (stripe, split) = half.order("decoder.upsamples.8.residual.2", 3, 192, 192, false);
+            assert_eq!((stripe, split), (64, cut * half.width));
+            let physical = half.intermediate();
+            assert_eq!(physical.height, half.height + 2);
+            assert!(physical.pixels().is_multiple_of(64));
+            assert_eq!(half.pixels() + half.width * 2, physical.pixels());
+            assert_eq!(quarter.intermediate(), quarter);
+            assert!(split < half.pixels() && (split * 192).is_multiple_of(256));
+            assert_eq!(
+                half.order("decoder.upsamples.11.resample.1", 3, 192, 96, true),
+                (32, w * h)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn wan_stripes_depend_on_spatial_size() -> Result<()> {
         let small = Grid::latent(512, 512)?;
         let large = Grid::latent(1024, 1024)?;
         assert_eq!(small.stripe(3, 384, 384, false), 64);
+        let medium = Grid::latent(768, 768)?;
+        assert_eq!(medium.stripe(3, 384, 384, false), 64);
+        assert_eq!(medium.upsample()?.stripe(3, 384, 384, false), 32);
         assert_eq!(large.stripe(3, 384, 384, false), 32);
         assert_eq!(large.stripe(3, 384, 192, true), 64);
         assert_eq!(small.upsample()?.stripe(3, 192, 384, false), 64);

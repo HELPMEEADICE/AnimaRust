@@ -120,14 +120,19 @@ impl Layer {
             .collect()
     }
 
-    fn native_stripe(&self) -> usize {
+    fn native_stripe(&self, owned: &Range<usize>) -> usize {
         let [c, n, r] = self.shape;
         let scale = self.strip[2];
-        Grid {
+        let grid = Grid {
             width: self.grid.width / scale,
             height: self.grid.height / scale,
+        };
+        let (stripe, split) = grid.order(&self.prefix, r, c, n, scale == 2);
+        if owned.start * self.grid.width >= split {
+            32
+        } else {
+            stripe
         }
-        .stripe(r, c, n, scale == 2)
     }
 }
 
@@ -165,27 +170,36 @@ fn tensor(
     crate::sage::bf(root, &key, words).with_context(|| format!("reading {key}"))
 }
 
-fn aligned(grid: Grid, n: usize) -> Result<Grid> {
+fn aligned(layer: &Layer, stored: &Range<usize>) -> Result<(Grid, usize)> {
+    let Grid { width, height } = layer.grid;
     ensure!(
-        grid.width.is_multiple_of(8) && grid.height > 0,
+        width.is_multiple_of(8) && !stored.is_empty() && stored.end <= height,
         "invalid strip"
     );
-    let mut launch = grid;
-    // Append zero rows only when required by a kernel. In this isolated
-    // convolution this is identical to the original zero exterior padding.
-    if n == 3 {
-        ensure!(grid.width.is_multiple_of(16), "invalid RGB tile width");
-        launch.height = grid.height.next_multiple_of(8);
-    } else if !grid.pixels().is_multiple_of(64) {
-        launch.height = grid.height.next_multiple_of(8);
-    }
+    // Preserve the whole-image Lt row schedule, including the last partial
+    // M tile. A smaller isolated tail can pick a different GEMM reduction
+    // even without split-K. Zero rows outside the captured strip reproduce
+    // its zero exterior. Compare every stored row, including both halos.
+    let (top, rows) = if layer.shape[1] == 3 {
+        ensure!(width.is_multiple_of(16), "invalid RGB tile width");
+        (0, stored.len().next_multiple_of(8))
+    } else {
+        let period = TILE / (1usize << width.trailing_zeros().min(TILE.trailing_zeros()));
+        let start = stored.start / period * period;
+        let end = height.min(stored.end.next_multiple_of(period));
+        (stored.start - start, end - start)
+    };
+    let launch = Grid {
+        width,
+        height: rows,
+    };
     ensure!(
         launch.pixels() <= 1024 * 1024
             && launch.pixels().is_multiple_of(64)
-            && (launch.pixels() * n).is_multiple_of(256),
+            && (launch.pixels() * layer.shape[1]).is_multiple_of(256),
         "invalid padded strip"
     );
-    Ok(launch)
+    Ok((launch, top))
 }
 
 fn differences(
@@ -232,16 +246,17 @@ fn replay(
         width,
         height: stored.len(),
     };
-    let launch = aligned(grid, n)?;
+    let (launch, top) = aligned(layer, &stored)?;
     let mut input = tensor(root, nodes, &layer.input, call, grid, c)?;
     let expected = tensor(root, nodes, &layer.prefix, call, grid, n)?;
     input.resize(launch.pixels() * c, 0);
+    input.rotate_right(top * width * c);
     let x = decoder.stream.clone_htod(&input)?;
     drop(input);
     let mut trials = Vec::new();
     let mut exact = Vec::new();
     let fixed = r == 1 || c == 16 || n == 3;
-    let native = layer.native_stripe();
+    let native = layer.native_stripe(&owned);
     let roi = owned.start - stored.start..owned.end - stored.start;
     let mut tried = Vec::new();
     for stripe in [native, 32, 64, 16, 128, c, 8, 192] {
@@ -261,7 +276,14 @@ fn replay(
             "unexpected convolution length"
         );
         let actual = decoder.stream.clone_dtoh(&y)?;
-        let mut stats = differences(&actual[..expected.len()], &expected, roi.clone(), width, n)?;
+        let offset = top * width * n;
+        let mut stats = differences(
+            &actual[offset..offset + expected.len()],
+            &expected,
+            roi.clone(),
+            width,
+            n,
+        )?;
         if stats["mismatches"] == 0 {
             exact.push(stripe);
         }
@@ -274,7 +296,7 @@ fn replay(
             "scope":SCOPE, "name":layer.prefix, "call":call, "input":call_key(&layer.input, call),
             "output":call_key(&layer.prefix, call), "height":grid.height, "width":width,
             "shape_cnr":layer.shape, "stored_rows":[stored.start,stored.end],
-            "owned_rows":[owned.start,owned.end], "padded_rows":launch.height-grid.height,
+            "owned_rows":[owned.start,owned.end], "leading_rows":top, "padded_rows":launch.height-grid.height,
             "elements":expected.len(), "native_stripe":native, "native_exact":exact.contains(&native),
             "exact_stripes":exact, "trials":trials,
         })
@@ -367,9 +389,21 @@ mod tests {
                         width: layer.grid.width,
                         height: stored.len(),
                     };
-                    let padded = aligned(grid, layer.shape[1])?;
+                    let (padded, top) = aligned(layer, &stored)?;
                     assert_eq!(grid.width, padded.width);
-                    assert!((grid.height..grid.height + 8).contains(&padded.height));
+                    assert!(top + grid.height <= padded.height);
+                    if layer.shape[1] == 3 {
+                        assert_eq!(top, 0);
+                        assert_eq!(padded.height % 8, 0);
+                    } else {
+                        let start = stored.start - top;
+                        assert_eq!(start * grid.width % TILE, 0);
+                        let end = start + padded.height;
+                        assert!(end <= layer.grid.height);
+                        assert!(
+                            end == layer.grid.height || (end * grid.width).is_multiple_of(TILE)
+                        );
+                    }
                     calls += 1;
                 }
                 assert_eq!(next, layer.grid.height);

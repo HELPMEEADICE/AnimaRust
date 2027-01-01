@@ -1,6 +1,7 @@
 """CPU tests of live/replay counts, raw strip reconstruction and SHA-only rows."""
 
 from contextlib import redirect_stdout
+import csv
 import hashlib
 from io import StringIO
 import json
@@ -100,6 +101,87 @@ class WanTests(unittest.TestCase):
         x[203, 1, 0] = 0x4000
         report = check.compare_node(name, native, x, nodes, keys, paths, size)
         self.assertEqual((report["differing"], report["first_hwc"]), (1, [203, 1, 0]))
+
+    def test_seam_inventory_is_optional_and_exact(self):
+        size = (832, 1216)
+        self.assertIsNone(check.seam_inventory(self.root, size, False))
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            check.seam_inventory(self.root, size, True)
+        folder = self.root / "seams"
+        folder.mkdir()
+        names = {f"decoder.upsamples.{i}.residual.{j}.bin" for i in (8, 9, 10) for j in (2, 3, 4)}
+        for name in names:
+            (folder / name).touch()
+        self.assertEqual(check.seam_inventory(self.root, size, False), folder)
+        with self.assertRaisesRegex(ValueError, "rectangular"):
+            check.seam_inventory(self.root, (1024, 1024), False)
+        extra = folder / "extra.txt"
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "file set"):
+            check.seam_inventory(self.root, size, True)
+        extra.unlink()
+        one = folder / names.pop()
+        one.unlink()
+        with self.assertRaisesRegex(ValueError, "file set"):
+            check.seam_inventory(self.root, size, False)
+        one.mkdir()
+        with self.assertRaisesRegex(ValueError, "Invalid seam"):
+            check.seam_inventory(self.root, size, False)
+
+    def make_seams(self, name, resolution, local, native=None, ref=None):
+        folder = (native or self.root) / "seams"
+        ref = ref or self.root
+        folder.mkdir(exist_ok=True)
+        w, h = resolution
+        values = np.zeros((2, w // 2, 192), "<u2")
+        values[:, 17, 3] = [0x3f80, 0x4000]
+        values.tofile(folder / (name + ".bin"))
+        plan = check.strip_plan(name, h // 2, resolution)
+        paths = {}
+        for i, y in enumerate(local):
+            key = f"{name}.call{i+2}"
+            lo, _, _, hi = plan[i+1]
+            strip = np.zeros((hi-lo, w // 2, 192), "<u2")
+            strip[y] = values[i]
+            strip.tofile(ref / (key + ".bin"))
+            meta = info(strip.shape, name=name, call=i+2, file=key + ".bin", sha256=digest(strip), op="test")
+            paths[key] = ref, meta
+        return folder, values, paths
+
+    def test_raw_seams_use_call_local_rows_and_whole_strip_hashes(self):
+        name = "decoder.upsamples.8.residual.2"
+        with patch.object(check, "SEAM_KEYS", (name,)):
+            for size, cut, local in (((832, 1216), 406, (205, 1)), ((1216, 832), 278, (141, 1))):
+                folder, values, paths = self.make_seams(name, size, local)
+                rows = check.compare_seams(folder, paths, size)
+                self.assertEqual([r["status"] for r in rows], ["equal", "equal"])
+                self.assertEqual([r["global_y"] for r in rows], [cut, cut-1])
+                self.assertEqual([r["local_y"] for r in rows], list(local))
+                self.assertEqual(rows[1]["reference_sha256"], digest(values[1]))
+                self.assertEqual(rows[0]["strip_sha256"], paths[name + ".call2"][1]["sha256"])
+            path = folder / (name + ".bin")
+            values[1, 2, 1] = 0x8000  # Negative zero must still differ from positive zero.
+            values.tofile(path)
+            rows = check.compare_seams(folder, paths, size)
+            self.assertEqual([r["differing"] for r in rows], [0, 1])
+            self.assertEqual(rows[1]["first_hwc"], [277, 2, 1])
+            with self.assertRaisesRegex(ValueError, "complete raw"):
+                check.compare_seams(folder, {}, size)
+            key = name + ".call2"
+            with patch.dict(paths[key][1], file="../" + key + ".bin"), self.assertRaisesRegex(ValueError, "metadata"):
+                check.compare_seams(folder, paths, size)
+            # Changing a row outside the two seams must still invalidate the full SHA.
+            with (self.root / (key + ".bin")).open("r+b") as stream:
+                stream.write(b"\x01\x00")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                check.compare_seams(folder, paths, size)
+            values[0, 0, 0] = 0x7f80
+            values.tofile(path)
+            with self.assertRaisesRegex(ValueError, "Non-finite"):
+                check.compare_seams(folder, paths, size)
+            values[:1].tofile(path)
+            with self.assertRaisesRegex(ValueError, "size"):
+                check.compare_seams(folder, paths, size)
 
     def strips(self, name, value, corrupt_halo=False):
         nodes, keys, paths = {}, [], {}
@@ -271,12 +353,43 @@ class WanTests(unittest.TestCase):
               patch.object(check, "check_runtime") as runtime_check,
               patch.object(check, "specification", return_value=spec), redirect_stdout(StringIO())):
             self.assertEqual(check.run([ref], native, self.root / "exact", capture), 0)
+            self.assertNotIn("seams", json.loads((self.root / "exact/results.json").read_bytes()))
             verify.assert_called_once_with(capture, forge, large=True)
             runtime_check.assert_called_once_with(runtime, full, large=True)
+            with self.assertRaisesRegex(ValueError, "Missing"):
+                check.run([ref], native, self.root / "missing", capture, require_seams=True)
             with self.assertRaisesRegex(ValueError, "provenance"):
                 check.reference_manifests([ref])
             with patch.dict(source, resolution=[h, w]), self.assertRaisesRegex(ValueError, "source"):
                 check.reference_manifests([ref], (full, source))
+            # Keep one real, full-width pair of strips for the report and exit-code test.
+            extra = self.root / "with-strips"
+            merged = self.root / "with-seams"
+            extra.mkdir()
+            merged.mkdir()
+            inp.tofile(merged / "conv2.in.bin")
+            out.tofile(merged / "decoder.bin")
+            check.write(merged / "manifest.json", dict(backend="cuda", byte_order="little", nodes=actual, all=True))
+            name = "decoder.upsamples.10.residual.4"
+            folder, values, paths = self.make_seams(name, (w, h), (205, 1), merged, extra)
+            strips = nodes | {key: record for key, (_, record) in paths.items()}
+            first = np.zeros((205, w//2, 192), "<u2")
+            strips[name] = info(first.shape, name=name, call=1, sha256=digest(first), op="test")
+            check.write(extra / "manifest.json", dict(nodes=strips, source=source, runtime=runtime))
+            check.write(extra / "results.json", dict(nodes=len(strips),
+                        manifest_sha256=digest((extra / "manifest.json").read_bytes())))
+            with patch.object(check, "SEAM_KEYS", (name,)):
+                self.assertEqual(check.run([extra], merged, self.root / "seam-ok", capture, True), 0)
+                values[::-1].tofile(folder / (name + ".bin"))
+                report = self.root / "seam-diff"
+                self.assertEqual(check.run([extra], merged, report, capture), 1)
+                result = json.loads((report / "results.json").read_bytes())
+                self.assertEqual(result["native"]["endpoint_errors"], [])
+                self.assertEqual(result["summary"]["live"]["equal"], 2)
+                self.assertEqual(result["seams"]["different"], 2)
+                with (report / "seams.csv").open(encoding="utf-8") as file:
+                    rows = list(csv.DictReader(file))
+                self.assertEqual([row["local_y"] for row in rows], ["205", "1"])
             out[10, 5, 2] = 0x3f80
             out.tofile(native / "decoder.bin")
             self.assertEqual(check.run([ref], native, self.root / "diff", capture), 1)
