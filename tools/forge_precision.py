@@ -97,6 +97,7 @@ def worker(a):
     model, components, report = load(a.forge, a.out, a.profile, (a.model, *FILES[1:]))
     import numpy as np
     import torch
+    from check_forge_precision import predictor_details, verify_schedule
     from torch.utils._python_dispatch import TorchDispatchMode
     from modules import processing, shared
     from backend.nn.llm import llama
@@ -215,10 +216,29 @@ def worker(a):
     llama.attention_function = qwen
     original = getattr(sampling, fn)
 
+    # For some fractional shifts, FP32 evaluation of sigma(1) is one or
+    # more ULPs away from 1. Preserve the RNG draw before noise_scaling.
+    if a.shift != 1.0:
+        predictor = model.forge_objects.unet.model.predictor
+        scale_noise = predictor.noise_scaling
+
+        @wraps(scale_noise)
+        def observe_noise(sigma, noise, *args, **kwargs):
+            if sigma.item() != 1.0:
+                save("noise", noise)
+            return scale_noise(sigma, noise, *args, **kwargs)
+
+        predictor.noise_scaling = observe_noise
+
     @wraps(original)
     def sample(net, x, sigmas, *args, **kwargs):
-        save("noise", x)
+        predictor = model.forge_objects.unet.model.predictor
+        report["predictor"] = predictor_details(predictor.shift, predictor.multiplier, predictor.sigmas)
         grid.extend(sigmas.tolist())
+        if grid[0] != 1.0:
+            save("initial_latent", x, extra=True)
+        else:
+            save("noise", x)
         # The RF ancestral wrapper forwards its callback positionally.
         bound = inspect.signature(original).bind(net, x, sigmas, *args, **kwargs)
         callback = bound.arguments.get("callback")
@@ -362,11 +382,15 @@ def worker(a):
     shared.opts.data["batch_cond_uncond"] = not a.serial
     p = processing.StableDiffusionProcessingTxt2Img(
         prompt=a.prompt, negative_prompt=a.negative, sampler_name=sampler_name, scheduler=scheduler,
-        seed=a.seed, steps=a.steps, width=a.width, height=a.height, cfg_scale=4.0, distilled_cfg_scale=1.,
+        seed=a.seed, steps=a.steps, width=a.width, height=a.height, cfg_scale=4.0, distilled_cfg_scale=a.shift,
         batch_size=1, n_iter=1, do_not_save_samples=True, do_not_save_grid=True,
     )
     if a.solver == "euler":
-        p.sampler_noise_scheduler_override = lambda n: torch.arange(n, -1, -1, dtype=torch.float32) / n
+        def uniform(n):
+            times = torch.arange(n, -1, -1, dtype=torch.float32, device="cpu") / n
+            return model.forge_objects.unet.model.predictor.sigma(times)
+
+        p.sampler_noise_scheduler_override = uniform
     shared.state.begin()
     try:
         with Calls() if a.dispatch else nullcontext():
@@ -390,7 +414,7 @@ def worker(a):
     if set(shapes) != expected:
         raise RuntimeError(f"Trace mismatch: {set(shapes) ^ expected}")
     if (step != a.steps or len(grid) != a.steps + 1 or result.seed != a.seed or result.cfg_scale != 4.
-            or model.forge_objects.unet.model.predictor.shift != 1. or image.size != (a.width, a.height)):
+            or model.forge_objects.unet.model.predictor.shift != a.shift or image.size != (a.width, a.height)):
         raise RuntimeError("Unexpected generation parameters")
     if a.serial and any(len(branches) != 1 for branches in batches):
         raise RuntimeError("Expected serial CFG branches")
@@ -398,7 +422,7 @@ def worker(a):
         raise RuntimeError("Missing ancestral noise draws")
     params = dict(forge=a.forge, model=report["models"][0], text_encoder=report["models"][1],
                   vae=report["models"][2], prompt=a.prompt, negative=a.negative, lora=a.lora, seed=a.seed,
-                  cfg=4., shift=1., width=a.width, height=a.height, steps=a.steps, rng="cpu", sampler=a.solver,
+                  cfg=4., shift=a.shift, width=a.width, height=a.height, steps=a.steps, rng="cpu", sampler=a.solver,
                   scheduler="uniform" if a.solver == "euler" else scheduler.lower(), profile=a.profile,
                   serial=a.serial, dispatch=a.dispatch, kernels=a.kernels)
     sources = {f: hashlib.sha256((a.forge / f).read_bytes()).hexdigest() for f in (
@@ -406,6 +430,7 @@ def worker(a):
         "backend/text_processing/anima_engine.py", "backend/attention.py", "backend/operations.py",
         "backend/memory_management.py", "backend/sampling/sampling_function.py",
         "modules_forge/packages/k_diffusion/sampling.py", "backend/modules/k_model.py",
+        "backend/modules/k_prediction.py", "modules/sd_samplers_kdiffusion.py", "modules/sd_schedulers.py",
         "backend/operations_gguf.py", "backend/operations_mixed_precision.py",
         "backend/patcher/base.py", "backend/patcher/lora.py", "modules/processing.py",
         "modules_forge/packages/comfy/weight_adapter/lora.py")}
@@ -415,6 +440,7 @@ def worker(a):
     report.update(args=params, sources=sources, sigmas=grid, timesteps=times, cfg_batches=batches,
                   sampler_function=fn, infotext=result.infotexts[0], shapes=shapes, lora_merges=dict(merged),
                   rgb_sha256=hashlib.sha256(image.tobytes()).hexdigest())
+    verify_schedule(report, expected_shift=a.shift)
     write(out / "manifest.json", report)
     write(Path("results.json"), report)
 
@@ -433,12 +459,15 @@ def main():
     parser.add_argument("--width", type=int, default=512)
     parser.add_argument("--height", type=int, default=512)
     parser.add_argument("--steps", type=int, default=12)
+    parser.add_argument("--shift", type=float, default=1.0)
     parser.add_argument("--dispatch", action="store_true")
     parser.add_argument("--kernels", action="store_true")
     parser.add_argument("--serial", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--count", type=int, choices=[1], default=1, help=argparse.SUPPRESS)
     a = parser.parse_args()
+    if not math.isfinite(a.shift) or a.shift <= 0:
+        parser.error("Shift must be positive and finite")
     a.forge, a.out = a.forge.resolve(), a.out.resolve()
     a.model = (a.model or a.forge / "models" / FILES[0]).resolve()
     if a.worker:
@@ -447,7 +476,7 @@ def main():
         parser.error("Use a fresh directory outside Forge")
     if min(a.width, a.height, a.steps) < 1 or a.width % 16 or a.height % 16:
         parser.error("Positive steps and image dimensions divisible by 16 required")
-    args = [item for key in ("model", "profile", "prompt", "negative", "seed", "width", "height", "steps")
+    args = [item for key in ("model", "profile", "prompt", "negative", "seed", "width", "height", "steps", "shift")
             for item in ("--" + key, str(getattr(a, key)))]
     args += ["--" + key for key in ("dispatch", "kernels", "serial") if getattr(a, key)]
     for item in a.lora:

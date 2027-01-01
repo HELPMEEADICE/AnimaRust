@@ -3,20 +3,83 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 
-def verify(root):
+def predictor_details(shift, multiplier, sigmas):
+    table = sigmas.detach().cpu().numpy().astype("<f4", copy=False)
+    if table.shape != (1000,) or not np.isfinite(table).all() or not (np.diff(table) > 0).all():
+        raise ValueError("Unexpected predictor training schedule")
+    return dict(shift=float(shift), multiplier=float(multiplier),
+                sigma_min=float(table[0]), sigma_max=float(table[-1]),
+                training_sigmas_sha256=hashlib.sha256(table.tobytes()).hexdigest())
+
+
+def verify_schedule(meta, expected_shift=None):
+    import torch
+
+    cfg = meta["args"]
+    shift, n = cfg["shift"], cfg["steps"]
+    if (isinstance(shift, bool) or not isinstance(shift, (int, float))
+            or not math.isfinite(shift) or shift <= 0):
+        raise ValueError("Expected a positive finite shift")
+    if expected_shift is not None and shift != expected_shift:
+        raise ValueError(f"Recorded shift {shift} differs from requested shift {expected_shift}")
+    if type(n) is not int or n < 1 or n > 1 << 24:
+        raise ValueError("Invalid number of steps")
+
+    def shifted(t):
+        # Forge PredictionDiscreteFlow with Anima's multiplier of 1.
+        return t if shift == 1 else shift * t / (1 + (shift - 1) * t)
+
+    opts = dict(device="cpu", dtype=torch.float32)
+    training = shifted(torch.arange(1, 1001, **opts) / 1000)
+    actual = meta.get("predictor")
+    # Legacy captures were made only with shift=1, before the predictor
+    # fingerprint was recorded. Still verify all of their levels and times.
+    if shift != 1 or "predictor" in meta:
+        if actual != predictor_details(shift, 1.0, training):
+            raise ValueError("Forge predictor shift, multiplier or training sigmas disagree")
+
+    scheduler = cfg["scheduler"]
+    if scheduler == "simple":
+        if n > 1000:
+            raise ValueError("Simple scheduler exceeds the training grid")
+        levels = training[[999 - int(i * (1000.0 / n)) for i in range(n)]]
+    elif scheduler == "normal":
+        # Normal uses the already shifted minimum as its final timestep,
+        # then maps every timestep (including that endpoint) through sigma.
+        levels = shifted(torch.linspace(training[-1], training[0], n, **opts))
+    elif scheduler == "uniform":
+        levels = shifted(torch.arange(n, 0, -1, **opts) / n)
+    else:
+        raise ValueError(scheduler)
+    grid = levels.tolist() + [0.0]
+    if not all(a > b for a, b in zip(grid, grid[1:])) or meta["sigmas"] != grid:
+        raise ValueError("Unexpected scheduler grid")
+    observed = [[], []]
+    for step, branch in zip(meta["timesteps"], meta["cfg_batches"], strict=True):
+        for t, j in zip(step, branch, strict=True):
+            if type(j) is not int or j not in (0, 1):
+                raise ValueError(f"Unexpected CFG branch {j}")
+            observed[j].append(t)
+    if observed != [grid[:-1]] * 2:
+        raise ValueError("DiT timesteps disagree with the sampler")
+
+
+def verify(root, expected_shift=None):
     import torch
 
     meta = json.loads((root / "manifest.json").read_bytes())
     cfg, shapes = meta["args"], meta["shapes"]
     depth = sum(k.startswith("block") for k in shapes)
-    if depth not in (28, 40) or cfg["rng"] != "cpu" or cfg["shift"] != 1.0:
-        raise ValueError("Expected a supported single-image CPU RNG trace at shift 1")
+    if depth not in (28, 40) or cfg["rng"] != "cpu":
+        raise ValueError("Expected a supported single-image CPU RNG trace")
+    verify_schedule(meta, expected_shift)
     n = cfg["steps"]
     expected = {"noise", "pred", "neg_pred", "attn", "rope", "vae", "rgb"}
     expected.update(tag + name for name in ("text", "qwen_ids", "t5_ids", "cond") for tag in ("", "neg_"))
@@ -49,26 +112,11 @@ def verify(root):
         file = root / (f"diag/increment{i}.bin" if i else "noise.bin")
         if sample.numpy().tobytes() != file.read_bytes():
             raise ValueError(f"CPU RNG mismatch for draw {i}")
+        if not i and meta["sigmas"][0] != 1.0:
+            scaled = (sample * meta["sigmas"][0]).numpy().tobytes()
+            if scaled != (root / "diag/initial_latent.bin").read_bytes():
+                raise ValueError("Initial latent differs from predictor-scaled noise")
 
-    scheduler = cfg["scheduler"]
-    if scheduler == "simple":
-        levels = torch.tensor([1000 - int(i * (1000.0 / n)) for i in range(n)]) / 1000
-    elif scheduler == "normal":
-        levels = torch.linspace(1., 0.001, n, dtype=torch.float32)
-    elif scheduler == "uniform":
-        levels = torch.arange(n, 0, -1, dtype=torch.float32) / n
-    else:
-        raise ValueError(scheduler)
-    if meta["sigmas"] != levels.tolist() + [0.0]:
-        raise ValueError("Unexpected scheduler grid")
-    observed = [[] for _ in range(2)]
-    for step, branch in zip(meta["timesteps"], meta["cfg_batches"], strict=True):
-        for t, j in zip(step, branch, strict=True):
-            if j not in (0, 1):
-                raise ValueError(f"Unexpected CFG branch {j}")
-            observed[j].append(t)
-    if observed != [levels.tolist()] * 2:
-        raise ValueError("DiT timesteps disagree with the sampler")
     return dict(trace=str(root), nodes=len(shapes), draws=draws, rgb=meta["rgb_sha256"])
 
 
@@ -110,10 +158,11 @@ def diagnose(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("traces", nargs="+", type=Path)
+    parser.add_argument("--shift", type=float, help="Require this shift in every capture")
     parser.add_argument("--diagnose", action="store_true", help="Compare FP16 first-layer rounding hypotheses")
     args = parser.parse_args()
     for folder in args.traces:
-        result = verify(folder)
+        result = verify(folder, args.shift)
         if args.diagnose:
             result["first_layer"] = diagnose(folder)
         print(json.dumps(result, ensure_ascii=False))
