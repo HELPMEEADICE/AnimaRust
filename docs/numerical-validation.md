@@ -152,3 +152,8 @@ foreach ($id in $extra.Keys) {
 | Euler A | 1234 | 6202 | 6282 | 55/55、63/63、71/71 |
 
 相同的范围包括所有 180 步 latent 和最终解码。独立 [BF16 VAE 对照](sage-vae.md) 和 [16 对 PNG](benchmark/sage-images-a46.csv) 不计入这些节点。`tools/fp16-flow.json` 的 SHA256 仍为 `cfad80791d24b260402db8b6abe5428d023c73b5aa5563dd8d1771cac3f329ee`。自动切换测试另做 17 次出图，交替改变长短边、CFG、长正负条件、LoRA，分别与显式 Sage、FP16 比较。上表没有覆盖其他 GPU、分辨率及权重。
+## 区分 28 层和 40 层的原生 BF16 参考
+
+`tools/sage_matrix.py` 从实际 safetensors 目录检查 BF16 存储、无缝数据区间、每层 20 个矩阵或向量及其尺寸、7 个共享权重和组件参数数目。28 层与 40 层的 DiT 分别有 1,956,405,248 与 2,786,883,584 个参数。40 层模型中另存的三个位置缓冲合计 299 个元素，不计入 Forge 参数。文本适配器计入文本分支。没有连续覆盖所有块、缺失任一采样步或多出根节点均报错。
+
+单次矩阵用 `--dit-blocks 28` 或 `--dit-blocks 40` 锁定深度，省略时以第一份通过核查的权重为准。每组应有 15 + 深度 + 步数个根节点，12 步分别为 55 和 67 项。旧 28 层程序可不含深度字段，40 层必须记录 `precision.dit_blocks=40`。CPU 选项 `--verify-only` 仅核查参考与模型，不能证明实卡采样通过。已重验 9 份标准参考，见 `artifacts/mp/large/sage-matrix-a51-verify28`。

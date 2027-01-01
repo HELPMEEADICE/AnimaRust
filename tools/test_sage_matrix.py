@@ -110,16 +110,177 @@ class SageMatrixTests(unittest.TestCase):
             sage.source_checks(self.ref, self.meta)
 
     def test_reject_device_plan_or_memory_mismatch(self):
-        sage.check_cli(self.stats, self.meta)
+        sage.check_cli(self.stats, self.meta, 28)
         for bad in (dict(memory="Low"), dict(device_name="Other"), dict(cfg_batch=1), dict(backend="vulkan"),
                     dict(precision=dict(self.plan, condition_rows=256)),
                     dict(precision=dict(self.plan, sage=1)), dict(precision=dict(self.plan, fallback="FP16")),
                     dict(precision=dict(self.plan, sage=False)), dict(precision=dict(self.plan, vae="fp16"))):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                sage.check_cli(dict(self.stats, **bad), self.meta)
+                sage.check_cli(dict(self.stats, **bad), self.meta, 28)
+
+    def test_safetensors_directory(self):
+        path = self.root / "fixture.safetensors"
+
+        def write(header, data=b"ab"):
+            path.write_bytes(struct.pack("<Q", len(header)) + header + data)
+
+        field = b'"net.blocks.0.example":{"shape":[1],"dtype":"BF16","data_offsets":[0,2]}'
+        good = b"{" + field + b"}"
+        write(good)
+        self.assertEqual(sage.bf16_shapes(path), {"net.blocks.0.example": [1]})
+        for header in (b"{" + field + b"," + field + b"}", good.replace(b"BF16", b"F16"),
+                       good.replace(b"[1]", b"[2]"), good.replace(b"[0,2]", b"[1,3]"),
+                       b"{" + field + b"," + field.replace(b"example", b"other") + b"}"):
+            with self.subTest(header=header), self.assertRaises(ValueError):
+                write(header)
+                sage.bf16_shapes(path)
+        for data in (b"a", b"abc"):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                write(good, data)
+                sage.bf16_shapes(path)
+
+    @staticmethod
+    def weights(depth):
+        shared, block = sage.dit_weights()
+        dit = {"net." + name: shape for name, shape in shared.items()}
+        dit.update({f"net.blocks.{i}.{k}": v for i in range(depth) for k, v in block.items()})
+        dit["net.llm_adapter.example"] = [134_663_680]
+        if depth == 40:
+            dit.update({"net.pos_embedder.seq": [256], "net.pos_embedder.dim_temporal_range": [22],
+                        "net.pos_embedder.dim_spatial_range": [21]})
+        return dit, {"text": [596_049_920]}, {"vae": [126_892_531]}
+
+    @staticmethod
+    def counts(depth):
+        values = dict(dit={28: 1_956_405_248, 40: 2_786_883_584}[depth], text=730_713_600, vae=126_892_531)
+        return {component: {"torch.bfloat16": count} for component, count in values.items()}
+
+    def test_depth_matches_actual_directory_not_trace_or_filename(self):
+        for depth in (28, 40):
+            meta = dict(self.meta, precision=self.counts(depth))
+            with patch.object(sage, "bf16_shapes", side_effect=self.weights(depth)):
+                self.assertEqual(sage.model_depth(meta), depth)
+            for component in ("dit", "text", "vae"):
+                for wrong in (1, float(meta["precision"][component]["torch.bfloat16"])):
+                    counts = self.counts(depth)
+                    counts[component]["torch.bfloat16"] = wrong
+                    with (self.subTest(depth=depth, component=component, wrong=wrong),
+                          patch.object(sage, "bf16_shapes", side_effect=self.weights(depth)),
+                          self.assertRaisesRegex(ValueError, "component counts")):
+                        sage.model_depth(dict(meta, precision=counts))
+        with (patch.object(sage, "bf16_shapes", side_effect=self.weights(28)),
+              self.assertRaisesRegex(ValueError, "component counts")):
+            sage.model_depth(meta)
+
+    def test_reject_missing_aliased_or_changed_block_weights(self):
+        meta = dict(self.meta, precision=self.counts(40))
+        dit, text, vae = self.weights(40)
+        key = "net.blocks.39.self_attn.q_norm.weight"
+        for invalid in (self.weights(39)[0], self.weights(41)[0], self.weights(52)[0],
+                        {k: v for k, v in dit.items() if k != key},
+                        {k.replace("blocks.19.", "blocks.40."): v for k, v in dit.items()},
+                        {k.replace("blocks.19.", "blocks.019."): v for k, v in dit.items()},
+                        {**dit, key.removeprefix("net."): dit[key]},
+                        {**dit, key: [1, 128]}, {**dit, "net.pos_embedder.seq": [255]}):
+            with (patch.object(sage, "bf16_shapes", side_effect=[invalid, text, vae]),
+                  self.assertRaises(ValueError)):
+                sage.model_depth(meta)
+
+    @staticmethod
+    def shapes(depth):
+        latent = [1, 16, 1, 64, 64]
+        shapes = dict(noise=latent, pred=latent, neg_pred=latent, step1=latent, step2=latent,
+                      attn=[1, 1024, 2048], rope=[1, 1024, 16, 128], rgb=[512, 512, 3], vae=[512, 512, 3])
+        for prefix in ("", "neg_"):
+            shapes.update({prefix + "qwen_ids": [1, 3], prefix + "t5_ids": [1, 4],
+                           prefix + "text": [1, 3, 1024], prefix + "cond": [1, 512, 1024]})
+        shapes.update({f"block{i}": [1, 1, 32, 32, 2048] for i in range(depth)})
+        return shapes
+
+    def test_full_root_inventory_and_geometry(self):
+        for depth in (28, 40):
+            shapes = self.shapes(depth)
+            sage.stage_shapes(dict(self.meta, shapes=shapes), depth)
+            for key in shapes:
+                broken = dict(shapes)
+                broken["substitute"] = broken.pop(key)
+                with self.subTest(depth=depth, key=key), self.assertRaises(ValueError):
+                    sage.stage_shapes(dict(self.meta, shapes=broken), depth)
+        for wrong in (self.shapes(28), {**shapes, "block39": [1]}, {**shapes, "step3": shapes["step2"]}):
+            with self.assertRaises(ValueError):
+                sage.stage_shapes(dict(self.meta, shapes=wrong), 40)
+
+    def test_40_block_preflight_checks_worker_layers_count_and_files(self):
+        # The tensor reader and model payloads are separate checks. Only test the
+        # inventories here, without creating multi-gigabyte mock model files.
+        meta = dict(self.meta, shapes=self.shapes(40), precision=self.counts(40))
+        for file, data in (("environment.json", dict(self.env, precision=meta["precision"])),
+                           ("results.json", dict(meta, process_seconds=3.)), ("manifest.json", meta)):
+            (self.ref / file).write_text(json.dumps(data), encoding="utf-8")
+        for name in meta["shapes"]:
+            (self.ref / (name + ".bin")).touch()
+        path = self.ref / "diag/layers.json"
+        layers = json.loads(path.read_bytes())
+        layers.update({f"dit.blocks.{i}": {"outputs": ["bfloat16", 2, 1, 32, 32, 2048]} for i in range(40)})
+        path.write_text(json.dumps(layers), encoding="utf-8")
+
+        def preflight(count):
+            with (patch.object(sage, "bf16_shapes", side_effect=self.weights(40)),
+                  patch.object(sage.matrix, "verify", return_value={"nodes": count})):
+                return sage.preflight(self.ref, meta, self.benchmark, {})
+
+        result = preflight(57)
+        self.assertEqual(result["dit_blocks"], 40)
+        self.assertEqual(result["nodes"], 15 + 40 + self.meta["args"]["steps"])
+        for wrong in (45, 56, 57.0, 58):
+            with self.subTest(nodes=wrong), self.assertRaisesRegex(ValueError, "node count"):
+                preflight(wrong)
+        (self.ref / "block39.bin").rename(self.ref / "block40.bin")
+        with self.assertRaisesRegex(ValueError, "root stage files"):
+            preflight(57)
+        layers["dit.blocks.40"] = layers.pop("dit.blocks.39")
+        path.write_text(json.dumps(layers), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Forge block layers"):
+            preflight(57)
+
+    def test_cli_depth_and_legacy_reporting(self):
+        for depth in (28, 40):
+            plan = dict(self.plan, dit_blocks=depth)
+            sage.check_cli(dict(self.stats, precision=plan), self.meta, depth)
+            for wrong in (None, True, 40 if depth == 28 else 28, float(depth), str(depth)):
+                with self.subTest(depth=depth, wrong=wrong), self.assertRaisesRegex(ValueError, "dit_blocks"):
+                    sage.check_cli(dict(self.stats, precision=dict(plan, dit_blocks=wrong)), self.meta, depth)
+        sage.check_cli(self.stats, self.meta, 28)
+        with self.assertRaisesRegex(ValueError, "dit_blocks"):
+            sage.check_cli(self.stats, self.meta, 40)
+        with self.assertRaisesRegex(ValueError, "step timings"):
+            sage.check_cli(dict(self.stats, steps_s=[1.]), self.meta, 28)
 
     def mock_checks(self, ref, meta, benchmark, cache):
-        return dict(nodes=len(meta["shapes"]), files_sha256=sage.fingerprints(ref, meta))
+        return dict(dit_blocks=28, nodes=len(meta["shapes"]), files_sha256=sage.fingerprints(ref, meta))
+
+    def test_pinned_and_inferred_runs_reject_mixed_depths(self):
+        self.args.verify_only = True
+        other = self.root / "other"
+        shutil.copytree(self.ref, other)
+        self.args.references = [self.ref, other]
+
+        def checks(ref, *args):
+            value = self.mock_checks(ref, *args)
+            value["dit_blocks"] = 40 if ref == other else 28
+            return value
+
+        for depth, passed in ((None, [True, False]), (40, [False, True]), (28, [True, False])):
+            self.args.dit_blocks = depth
+            self.args.out = self.root / f"out-{depth}"
+            with (patch.object(sage, "preflight", checks), patch.object(sage.matrix, "execute") as child,
+                  redirect_stdout(StringIO())):
+                self.assertEqual(sage.run(self.args), 1)
+                child.assert_not_called()
+            report = json.loads((self.args.out / "report.json").read_bytes())
+            self.assertEqual(report["dit_blocks"], depth or 28)
+            self.assertEqual([j["passed"] for j in report["jobs"]], passed)
+            self.assertEqual([j["dit_blocks"] for j in report["jobs"]], [28, 40])
 
     def test_reference_only_never_starts_cli(self):
         self.args.verify_only = True
