@@ -9,10 +9,38 @@ import numpy as np
 from PIL import Image
 
 from compare import check, compare, metrics
+from check_reports import verify
 from isolate_steps import analyze
+from solver_matrix import check_report, stages
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_exact_rgb_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv, trace = Path(tmp) / "report.csv", Path(tmp) / "trace.jsonl"
+            csv.write_text("stage,rmse,psnr_db\nrgb,0,inf\n", "utf-8")
+            trace.write_text(json.dumps({"stage": "rgb", "metrics": {"rmse": 0, "psnr_db": "inf"}}))
+            self.assertEqual(verify(csv, trace), (1, 0.0))
+            csv.write_text("stage,rmse,psnr_db\nrgb,0.01,inf\n", "utf-8")
+            with self.assertRaisesRegex(ValueError, "non-zero"):
+                verify(csv, trace)
+
+    def test_solver_plan_and_complete_trace(self):
+        params = {"steps": 8, "seed": 1234}
+        rows = [{"stage": key, "metrics": {}} for key in sorted(stages(8))]
+        self.assertEqual(len(rows), 51)
+        summary = dict(backend="vulkan", seed=1234, vulkan_precise=True,
+                       precision=dict(mode="precise", gemm="cooperative", attention="compensated"))
+        self.assertTrue(check_report(rows + [summary], params, "vulkan", False)[2])
+        for key in ("block27", "neg_qwen_ids", "step8", "rgb"):
+            partial = [r for r in rows if r["stage"] != key]
+            _, missing, valid = check_report(partial + [summary], params, "vulkan", False)
+            self.assertFalse(valid)
+            self.assertEqual(missing, {key})
+        self.assertFalse(check_report(rows + [rows[0], summary], params, "vulkan", False)[2])
+        summary["precision"]["mode"] = "auto"
+        self.assertFalse(check_report(rows + [summary], params, "vulkan", False)[2])
+
     def test_scalar_metrics_and_zero_norm(self):
         row = metrics(np.array([3, 4]), np.array([0, 0]))
         self.assertEqual(row["max_abs"], 4)

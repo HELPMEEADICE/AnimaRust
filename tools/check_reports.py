@@ -30,7 +30,15 @@ def verify(report, trace):
         for name, value in row.items():
             if not value:
                 continue
-            delta = abs(float(value) - measured[stage][name])
+            actual = measured[stage][name]
+            # Both validators encode an exactly reproduced RGB image as "inf".
+            if stage == "rgb" and name == "psnr_db" and value == actual == "inf":
+                if float(row["rmse"]) != 0.0 or measured[stage]["rmse"] != 0.0:
+                    raise ValueError(f"{trace}: infinite PSNR with non-zero RGB error")
+                continue
+            if isinstance(actual, str):
+                raise ValueError(f"{trace}: incompatible metric at {stage}.{name}")
+            delta = abs(float(value) - actual)
             if not math.isfinite(delta):
                 raise ValueError(f"{trace}: non-finite error at {stage}.{name}")
             worst = max(worst, delta)

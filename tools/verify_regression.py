@@ -17,6 +17,9 @@ import compare
 CASES = ("", "29", "8", "_lora", "29_lora", "8_lora", "fp8", "fp8_lora",
          "gguf", "aio_lora", "silver")
 FIELDS = ("stage", "max_abs", "mean_abs", "rmse", "relative_rmse", "cosine", "psnr_db", "ssim")
+# Native diagnostics have no corresponding tensor in the historical 22 references.
+DIAGNOSTICS = {"time_norm", "time_global", "patch", "modulation", "ada",
+               "q_proj", "k_proj", "key", "value", "sdpa"}
 
 
 def expected(case):
@@ -34,7 +37,21 @@ def check_inputs(ref, run, case, backend):
     manifest = json.loads((ref / "manifest.json").read_text("utf-8"))
     args = manifest["args"]
     required, steps = expected(case)
-    if set(manifest["shapes"]) != required or {p.stem for p in (run / "trace").glob("*.bin")} != required:
+    lines = (run / "report.jsonl").read_text("utf-8-sig").splitlines()
+    summary = json.loads(lines[-1])
+    current = "precision" in summary
+    if current:
+        plan = summary["precision"]
+        if (plan.get("mode") != "precise" or not plan.get("attention") or not plan.get("gemm")):
+            raise ValueError("expected the Precise execution plan")
+    vulkan_precise = current and backend == "vulkan"
+    if (len(lines) != len(required) + 1 or summary["backend"] != backend or summary["seed"] != 1234
+            or (backend == "vulkan" and summary["vulkan_precise"] is not vulkan_precise)):
+        raise ValueError("incomplete native report or unexpected backend, seed or mode")
+    candidate = {p.stem for p in (run / "trace").glob("*.bin")}
+    if current:
+        candidate -= DIAGNOSTICS
+    if set(manifest["shapes"]) != required or candidate != required:
         raise ValueError("missing or unexpected reference/candidate stages")
     cfg = 1 if case == "aio_lora" else 4
     strength = 0.35 if case == "aio_lora" else 0.6
@@ -50,17 +67,13 @@ def check_inputs(ref, run, case, backend):
         # Saved manifests may carry either Windows or POSIX paths.
         model = PureWindowsPath(args["model"]).name
         loras = ", ".join(f'("{PureWindowsPath(name).name}", {float(scale):g})' for name, scale in adapters)
+        label = "vulkan-precise" if vulkan_precise else backend
         if (picture.size != (512, 512)
                 or not metadata.startswith(f"{args['prompt']}\nNegative prompt: {args['negative']}\n")
                 or f"Steps: {steps}, Sampler: Euler, Scheduler: Uniform, Shift: 1, CFG scale: {cfg}, Seed: 1234," not in metadata
                 or f"Model: {model}, LoRA: [{loras}]," not in metadata
-                or f"Backend: {backend}, RNG: injected," not in metadata):
+                or f"Backend: {label}, RNG: injected," not in metadata):
             raise ValueError("unexpected PNG parameters")
-    lines = (run / "report.jsonl").read_text("utf-8-sig").splitlines()
-    summary = json.loads(lines[-1])
-    if (len(lines) != len(required) + 1 or summary["backend"] != backend or summary["seed"] != 1234
-            or (backend == "vulkan" and summary["vulkan_precise"] is not False)):
-        raise ValueError("incomplete native report or unexpected backend, seed or mode")
 
 
 def verify(ref, run, case, backend, out, limits):

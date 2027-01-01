@@ -28,6 +28,29 @@ LONG_PROMPT = (
 )
 
 
+def stages(steps):
+    names = {"noise", "rope", "attn", "vae", "rgb"}
+    names.update(prefix + node for prefix in ("", "neg_")
+                 for node in ("qwen_ids", "t5_ids", "text", "cond", "pred"))
+    names.update(f"block{i}" for i in range(28))
+    names.update(f"step{i + 1}" for i in range(steps))
+    return names
+
+
+def check_report(records, params, device, vulkan_fast):
+    wanted = stages(params["steps"])
+    metrics = {x["stage"]: x["metrics"] for x in records if "stage" in x}
+    summary = records[-1] if records else {}
+    plan = summary.get("precision", {})
+    fast = device == "vulkan" and vulkan_fast
+    valid = (len(records) == len(wanted) + 1 and set(metrics) == wanted
+             and summary.get("backend") == device and summary.get("seed") == params["seed"]
+             and summary.get("vulkan_precise") is (device == "vulkan" and not fast)
+             and plan.get("mode") == ("legacy-vulkan-fast" if fast else "precise")
+             and bool(plan.get("attention")) and bool(plan.get("gemm")))
+    return metrics, wanted - metrics.keys(), valid
+
+
 def inputs(args):
     for w, h, seed, steps in ([(512, 384, 9876, 12)] if args.long_prompt else CASES):
         for sampler, scheduler in PAIRS:
@@ -49,6 +72,8 @@ def inputs(args):
                             scheduler=scheduler, shift=3., cfg=4., noise=None, rng="cpu")
             if any(params.get(k) != v for k, v in expected.items()) or params.get("lora"):
                 raise ValueError(f"Unexpected reference settings at {folder}")
+            if set(manifest["shapes"]) != stages(steps) or manifest.get("step_inputs_sha256"):
+                raise ValueError(f"Expected a complete, freely sampled standard model at {folder}")
             if args.long_prompt:
                 sizes = manifest["shapes"]
                 if (params["prompt"] != LONG_PROMPT or sizes["qwen_ids"][-1] <= 512
@@ -67,7 +92,7 @@ def run(args):
             opts = [str(args.exe.resolve()), "validate", "--backend", device,
                     "--dump", str(folder / "trace"), "--output", str(folder / "result.png"),
                     "--reference", str(ref)]
-            if device=="cuda" or not (args.vulkan_precise or args.vulkan_fast):
+            if device == "cuda" or not (args.vulkan_precise or args.vulkan_fast):
                 opts += ["--precision", "precise"]
             if args.vulkan_precise and device == "vulkan":
                 opts.append("--vulkan-precise")
@@ -79,12 +104,9 @@ def run(args):
             with (folder / "progress.log").open("wb") as log:
                 proc = subprocess.run(opts, stdout=subprocess.PIPE, stderr=log)
             (folder / "report.jsonl").write_bytes(proc.stdout)
-            metrics = {x["stage"]: x["metrics"]
-                       for x in map(json.loads, proc.stdout.splitlines()) if "stage" in x}
+            records = list(map(json.loads, proc.stdout.splitlines()))
+            metrics, missing, valid = check_report(records, params, device, args.vulkan_fast)
             steps = [f"step{i + 1}" for i in range(params["steps"])]
-            wanted = set(steps + ["noise", "pred", "neg_pred", "rope", "cond", "neg_cond",
-                                  "text", "neg_text", "attn", "vae", "rgb"])
-            missing = wanted - metrics.keys()
             # Exact mode additionally catches sign-bit changes at floating zero.
             def identical(key):
                 candidate = folder / "trace" / (key + ".bin")
@@ -94,10 +116,10 @@ def run(args):
 
             diff = [k for k in steps if metrics.get(k, {}).get("max_abs") != 0.
                     or (args.exact_steps and not identical(k))]
-            bad = proc.returncode != 0 or bool(missing) or (args.exact_steps and bool(diff))
+            bad = proc.returncode != 0 or not valid or (args.exact_steps and bool(diff))
             failed += bad
             print(name, device, params["sampler"], "FAIL" if bad else "PASS",
-                  "different steps", diff, "missing", sorted(missing), flush=True)
+                  "different steps", diff, "missing", sorted(missing), "report valid", valid, flush=True)
             for stage, values in sorted(metrics.items()):
                 rows.append(dict(case=name, backend=device, sampler=params["sampler"],
                                  passed=not bad, stage=stage, **values))
