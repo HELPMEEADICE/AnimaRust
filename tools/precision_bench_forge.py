@@ -129,10 +129,12 @@ def worker(args):
             shared.state.end()
         torch.cuda.synchronize()
         end = time.perf_counter()
-        if i == 0:
+        save = i == 0 or c.get("save_images", False)
+        if save:
             info = PngInfo()
             info.add_text("parameters", result.infotexts[0])
-            image.save(args.out / "first.png", pnginfo=info)
+            name = "first.png" if i == 0 else f"first-{i + 1:04}.png"
+            image.save(args.out / name, pnginfo=info)
         saved = time.perf_counter()
         if (image.size != (c["width"], c["height"]) or result.seed != seed or result.cfg_scale != cfg
                 or result.sampler_name != sampler or unet.predictor.shift != shift
@@ -147,7 +149,7 @@ def worker(args):
         starts.append(stages["denoise"][1])
         denoise_s = stages["denoise"][0].elapsed_time(stages["denoise"][1]) / 1000
         row = dict(seed=seed, backend="forge", device_name=report["gpu"],
-                   inference_s=end - begin, png_s=saved - end if i == 0 else None,
+                   inference_s=end - begin, png_s=saved - end if save else None,
                    it_s=steps / denoise_s, peak_mib=torch.cuda.max_memory_allocated() / 2**20,
                    reserved_mib=torch.cuda.max_memory_reserved() / 2**20,
                    cfg_batches=[t.numel() for t in times], infotext=result.infotexts[0],

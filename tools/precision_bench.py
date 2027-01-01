@@ -151,7 +151,8 @@ def monitor(directory, command, *, env, cwd=None, check=True):
 
 def native_command(c, backend, count, directory):
     model, encoder, vae = c["files"]
-    command = [c["exe"], "benchmark", "--backend", backend, "--device", "0",
+    action = "generate" if c.get("save_images") else "benchmark"
+    command = [c["exe"], action, "--backend", backend, "--device", "0",
                "--model", model, "--text-encoder", encoder, "--vae", vae,
                "--output", str(directory / "first.png"), "--batch-size", str(count),
                "--sampler", c["solver"], "--scheduler", c["scheduler"]]
@@ -174,6 +175,12 @@ def native_command(c, backend, count, directory):
 
 def cfg_batch(c):
     return 1 if c["serial_cfg"] or c["cfg"] == 1 else 2
+
+
+def image_name(backend, index, count):
+    if count == 1 or (backend == "forge" and index == 0):
+        return "first.png"
+    return f"first-{index + 1:04}.png"
 
 
 def check_cfg(c, job):
@@ -223,7 +230,7 @@ def run(c, out, backend, launch, count):
     proc = json.loads((folder / "process.json").read_text("utf-8"))
     if proc["returncode"] != 0:
         raise ValueError(f"Unsuccessful worker in {folder}")
-    png = folder / ("first-0001.png" if backend != "forge" and count > 1 else "first.png")
+    png = folder / image_name(backend, 0, count)
     with (folder / "gpu.csv").open(encoding="utf-8") as file:
         gpu = next(csv.DictReader(file))
     if gpu["uuid"] != c["gpu"]["uuid"] or gpu["driver_version"] != c["gpu"]["driver_version"]:
@@ -235,10 +242,17 @@ def run(c, out, backend, launch, count):
                 or gpu["name"].lower() not in job["device_name"].lower()
                 or len(job["steps_s"]) != c["steps"] or not job["denoise_s"] > 0
                 or any(not math.isfinite(t) or t < 0 for t in job["steps_s"])
-                or (job["png_s"] is None) != (i > 0)):
+                or (job["png_s"] is None) != (i > 0 and not c.get("save_images", False))):
             raise ValueError(f"Unexpected record in {folder}: {job}")
         key = dict(engine=backend, launch=launch, index=i, seed=job["seed"],
                    phase="cold" if not i else "warmup" if i <= c["warmup"] else "hot")
+        if c.get("save_images"):
+            from PIL import Image
+
+            saved = folder / image_name(backend, i, count)
+            key["png_sha256"] = sha256(saved)
+            with Image.open(saved) as image:
+                key["rgb_sha256"] = hashlib.sha256(image.convert("RGB").tobytes()).hexdigest()
         results.append(dict(
             **key, **{k: job[k] for k in ("inference_s", "text_s", "denoise_s", "vae_s",
                                           "it_s", "png_s", "peak_mib")},
@@ -263,6 +277,8 @@ def verify_previous(c):
     old = previous["config"]
     if "forge" not in old["engines"] or old.get("forge_results"):
         raise ValueError("Use the original Forge results directory")
+    if old.get("save_images", False) != c.get("save_images", False):
+        raise ValueError("Do not combine image captures and timed benchmarks")
     for key in ("forge", "files", "lora", "prompt", "negative", "rng", "noise", "seed",
                 "width", "height", "cfg", "shift", "steps", "solver", "scheduler",
                 "batch_size", "serial_cfg", "forge_precision", "cold", "warmup", "hot", "smoke"):
@@ -447,6 +463,8 @@ def main():
                               cold=3, warmup=3, hot=10).items():
         parser.add_argument("--" + flag, type=type(default), default=default)
     parser.add_argument("--smoke", action="store_true", help="Diagnostic only, 1 cold and 1 subsequent image")
+    parser.add_argument("--save-images", action="store_true",
+                        help="Capture all PNGs for check_bench_images.py in a separate non-timing run")
     args = parser.parse_args()
     c = configure(args)
     if not shutil.which("nvidia-smi"):
@@ -464,15 +482,17 @@ def main():
         steps.extend(intervals)
         processes.append(proc)
     table(out / "images.csv", rows)
-    table(out / "steps.csv", steps)
-    stats = summary(rows)
-    stats.extend(summary([
-        dict(engine=p["engine"], phase="single_process" if p["launch"] < c["cold"] else "series_process",
-             **{k: p[k] for k in ("process_s", "peak_gpu_device_mib", "peak_process_rss_mib",
-                                  "peak_system_used_mib") if k in p})
-        for p in processes
-    ]))
-    table(out / "summary.csv", stats)
+    stats = []
+    if not args.save_images:
+        table(out / "steps.csv", steps)
+        stats = summary(rows)
+        stats.extend(summary([
+            dict(engine=p["engine"], phase="single_process" if p["launch"] < c["cold"] else "series_process",
+                 **{k: p[k] for k in ("process_s", "peak_gpu_device_mib", "peak_process_rss_mib",
+                                      "peak_system_used_mib") if k in p})
+            for p in processes
+        ]))
+        table(out / "summary.csv", stats)
     checks = pixel_checks(c, processes)
     inputs = verify_inputs(c, out) if c["inputs"] and "forge" in c["engines"] else None
     limits = [
@@ -506,9 +526,14 @@ def main():
         limits.append("Ancestral increments are generated independently. Verify RNG equivalence separately.")
     if args.smoke:
         limits.append("Smoke run does not meet the sample count for a benchmark.")
+    if args.save_images:
+        limits.append("Image capture only. PNG output and progress change the workload. No performance comparison.")
     write(out / "report.json", dict(config=c, processes=processes, images=rows, stats=stats,
                                      first_rgb=checks, inputs=inputs, caveats=limits, strict_comparison=False))
-    print(json.dumps([s for s in stats if s["metric"] == "inference_s"], indent=2))
+    if args.save_images:
+        print("Captured all PNGs. Run check_bench_images.py for per-image comparisons.")
+    else:
+        print(json.dumps([s for s in stats if s["metric"] == "inference_s"], indent=2))
     if inputs and inputs["errors"]:
         raise SystemExit("Sigma or RNG mismatch. See report.json for all errors.")
     if any(c["errors"] for c in checks):
