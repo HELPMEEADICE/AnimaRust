@@ -22,22 +22,49 @@ def write(path, payload):
     path.write_text(json.dumps(payload, default=str, ensure_ascii=False, indent=2) + "\n", "utf-8")
 
 
+def raw_tensor(folder, name, x):
+    import numpy as np
+    import torch
+
+    if sys.byteorder != "little" or x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        raise ValueError(f"Unexpected tensor format for {name}: {x.dtype}")
+    cpu = x.detach().cpu().contiguous()
+    if not np.isfinite(cpu.float().numpy()).all():
+        raise ValueError(f"Non-finite DiT tensor {name}")
+    data = cpu.view(torch.uint8).numpy().tobytes()
+    with (folder / (name + ".bin")).open("xb") as f:
+        f.write(data)
+    return dict(dtype=str(x.dtype).removeprefix("torch."), shape=list(x.shape),
+                source_stride=list(x.stride()), bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+
+def raw_manifest(diag, folder, manifest):
+    data = (json.dumps(manifest, indent=2) + "\n").encode()
+    with (folder / "manifest.json").open("xb") as f:
+        f.write(data)
+    return dict(manifest=(folder / "manifest.json").relative_to(diag.parent).as_posix(),
+                sha256=hashlib.sha256(data).hexdigest())
+
+
 class BlockInputs:
-    """Observe one complete first-step CFG batch without reconstructing intermediates."""
+    """Observe one complete CFG block without reconstructing intermediates."""
 
     stages = ("self_attn", "cross_attn", "mlp")
     block = "dit.blocks.0"
 
-    def __init__(self, diag):
+    def __init__(self, diag, *, step=1, index=0, folder=None):
         if sys.byteorder != "little":
             raise ValueError("--block-inputs requires little-endian raw tensors")
-        self.root = diag / "block"
+        self.diag = diag
+        self.step, self.index = step, index
+        self.block = f"dit.blocks.{index}"
+        self.root = folder if folder is not None else diag / "block"
         self.root.mkdir()
         self.active = False
         self.pending = None
         self.values = {}
         self.inputs = {"dit.x_embedder": "x_embedder.in", "dit.t_embedder.1": "t_embedder.1.in"}
-        self.outputs = {"dit": "dit.out", self.block: "block0"}
+        self.outputs = {"dit": "dit.out", self.block: f"block{index}"}
         for path in ("x_embedder.proj.0", "x_embedder", "t_embedder.0", "t_embedder.1.linear_1",
                      "t_embedder.1.activation", "t_embedder.1.linear_2", "t_embedding_norm"):
             self.outputs["dit." + path] = path
@@ -124,9 +151,6 @@ class BlockInputs:
         self.pending = None
 
     def finish(self, report):
-        import numpy as np
-        import torch
-
         required = {"latent", "context", "t", "global", "rope_emb", "self_attn.q",
                     "self_attn.k", "self_attn.v", *self.inputs.values(), *self.outputs.values()}
         for stage in self.stages:
@@ -134,31 +158,88 @@ class BlockInputs:
                             ("modulation", "shift", "scale", "scale_plus_one", "ada", "gate", "after_gate"))
         if self.active or self.pending or set(self.values) != required:
             raise ValueError(f"Incomplete first-step block capture: {required ^ set(self.values)}")
-        tensors = {}
-        for name, x in self.values.items():
-            if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-                raise ValueError(f"Unexpected block dtype for {name}: {x.dtype}")
-            cpu = x.detach().cpu().contiguous()
-            if not np.isfinite(cpu.float().numpy()).all():
-                raise ValueError(f"Non-finite first-step block tensor {name}")
-            data = cpu.view(torch.uint8).numpy().tobytes()
-            with (self.root / (name + ".bin")).open("xb") as f:
-                f.write(data)
-            tensors[name] = dict(dtype=str(x.dtype).removeprefix("torch."), shape=list(x.shape),
-                                 source_stride=list(x.stride()), bytes=len(data),
-                                 sha256=hashlib.sha256(data).hexdigest())
+        tensors = {name: raw_tensor(self.root, name, x) for name, x in self.values.items()}
         for left, right in (("self_attn.after_gate", "cross_attn.residual"),
-                            ("cross_attn.after_gate", "mlp.residual"), ("mlp.after_gate", "block0"),
+                            ("cross_attn.after_gate", "mlp.residual"), ("mlp.after_gate", f"block{self.index}"),
                             ("global", "t_embedder.1.linear_2")):
             if tensors[left]["sha256"] != tensors[right]["sha256"]:
                 raise ValueError(f"Discontinuous block capture: {left} and {right}")
-        manifest = dict(step=1, cfg=self.cfg, profile=report["profile"], attention=report["attention"]["dit"],
+        manifest = dict(step=self.step, cfg=self.cfg, profile=report["profile"], attention=report["attention"]["dit"],
                         storage="little-endian contiguous, original dtype", tensors=tensors)
-        data = (json.dumps(manifest, indent=2) + "\n").encode()
-        with (self.root / "manifest.json").open("xb") as f:
-            f.write(data)
+        if self.root != self.diag / "block":
+            manifest["index"] = self.index
         self.values.clear()
-        return dict(manifest="diag/block/manifest.json", sha256=hashlib.sha256(data).hexdigest())
+        return raw_manifest(self.diag, self.root, manifest)
+
+
+class DitTrace:
+    """Full merged-CFG outputs for every denoising step, plus optional selected block taps."""
+
+    def __init__(self, diag, depth, steps, inspect_blocks, report):
+        if any(not (1 <= s <= steps and 0 <= i < depth) for s, i in inspect_blocks):
+            raise ValueError(f"Expected steps 1..{steps} and blocks 0..{depth - 1}")
+        self.diag = diag
+        self.root = diag / "dit"
+        self.root.mkdir()
+        self.depth, self.steps, self.report = depth, steps, report
+        self.inspect = inspect_blocks
+        self.outputs = {"dit.x_embedder": "x_embedder", "dit.t_embedding_norm": "t_embedding_norm",
+                        "dit.t_embedder.1.linear_2": "global", "dit.final_layer": "final_layer", "dit": "pred"}
+        self.outputs.update({f"dit.blocks.{i}": f"block{i}" for i in range(depth)})
+        self.folder = None
+        self.details = {}
+        self.records = []
+
+    def save(self, name, value):
+        if name in self.tensors or value.shape[0] != 2:
+            raise ValueError(f"Duplicate or split CFG tensor {name} in step {self.step}")
+        self.tensors[name] = raw_tensor(self.folder, name, value)
+
+    def begin(self, branch, args, kwargs):
+        if self.folder or sorted(branch) != [0, 1] or len(self.records) >= self.steps:
+            raise ValueError("--trace-dit requires exactly one merged CFG batch per step")
+        self.step = len(self.records) + 1
+        self.cfg = list(branch)
+        self.folder = self.root / f"step{self.step}"
+        self.folder.mkdir()
+        self.tensors = {}
+        for i, name in enumerate(("x", "timesteps", "context")):
+            self.save(("latent", "t", "context")[i], args[i] if i < len(args) else kwargs[name])
+        for step, index in self.inspect:
+            if step == self.step:
+                detail = BlockInputs(self.diag, step=step, index=index, folder=self.folder / f"block{index}")
+                detail.begin(branch, args, kwargs)
+                self.details[index] = detail
+
+    def leave(self, path, result):
+        for detail in self.details.values():
+            detail.leave(path, result)
+        if path in self.outputs:
+            self.save(self.outputs[path], result)
+        if path != "dit":
+            return
+        if set(self.tensors) != {"latent", "t", "context", *self.outputs.values()}:
+            raise ValueError(f"Incomplete DiT trace in step {self.step}")
+        details = {f"block{i}": d.finish(self.report) for i, d in self.details.items()}
+        manifest = dict(step=self.step, cfg=self.cfg, tensors=self.tensors, details=details)
+        self.records.append(raw_manifest(self.diag, self.folder, manifest))
+        self.details.clear()
+        self.folder = None
+
+    def finish(self):
+        if self.folder or len(self.records) != self.steps:
+            raise ValueError("Incomplete DiT step trace")
+        manifest = dict(depth=self.depth, steps=self.records, profile=self.report["profile"],
+                        attention=self.report["attention"]["dit"], inspect=self.inspect,
+                        storage="little-endian contiguous, original dtype")
+        return raw_manifest(self.diag, self.root, manifest)
+
+
+def inspect_position(value):
+    parts = value.split(":")
+    if len(parts) != 2 or not all(part.isdecimal() for part in parts):
+        raise argparse.ArgumentTypeError("Expected STEP:BLOCK, e.g. 3:27")
+    return tuple(map(int, parts))
 
 
 def load(forge, out, profile, files=FILES):
@@ -254,6 +335,7 @@ def worker(a):
     step, branch, prefix = 0, [], ""
     stack = []
     block_inputs = BlockInputs(diag) if a.block_inputs else None
+    trace = DitTrace(diag, len(components["dit"].blocks), a.steps, a.inspect_dit, report) if a.trace_dit else None
     sage = None
     if a.sage:
         from backend import attention
@@ -317,6 +399,10 @@ def worker(a):
                 sage.dispatch(str(func), args, result)
             if block_inputs and block_inputs.active and stack and stack[-1] == block_inputs.block:
                 block_inputs.dispatch(str(func), args, result)
+            if trace and trace.details and stack:
+                for detail in trace.details.values():
+                    if stack[-1] == detail.block:
+                        detail.dispatch(str(func), args, result)
             if a.dispatch and (step <= 1 or step >= a.steps):
                 op = str(func)
                 if any(w in op for w in ("mm.", "addmm", "linear.", "conv2d", "conv3d", "layer_norm", "rms_norm", "convolution",
@@ -428,6 +514,8 @@ def worker(a):
         batches.append(list(branch))
         if block_inputs and len(batches) == 1:
             block_inputs.begin(branch, args, kwargs)
+        if trace:
+            trace.begin(branch, args, kwargs)
         t = args[1] if len(args) > 1 else kwargs["timesteps"]
         times.append(t.tolist())
         if 0 in branch:
@@ -456,11 +544,29 @@ def worker(a):
 
     attn.compute_qkv = capture_qkv
 
+    def inspect_qkv(index, original_qkv):
+        @wraps(original_qkv)
+        def observed(*args, **kwargs):
+            result = original_qkv(*args, **kwargs)
+            if index in trace.details:
+                for key, t in zip("qkv", result, strict=True):
+                    trace.details[index].retain("self_attn." + key, t)
+            return result
+        return observed
+
+    if trace:
+        for index in {i for _, i in a.inspect_dit}:
+            module = dit.blocks[index].self_attn
+            module.compute_qkv = inspect_qkv(index, module.compute_qkv)
+
     def observe_layer(path):
         def enter(m, args, kwargs):
             stack.append(path)
             if block_inputs and block_inputs.active:
                 block_inputs.enter(path, args, kwargs)
+            if trace and trace.details:
+                for detail in trace.details.values():
+                    detail.enter(path, args, kwargs)
             if path not in layers:
                 w = getattr(m, "weight", None)
                 layers[path] = dict(type=type(m).__qualname__, inputs=describe(args),
@@ -489,6 +595,8 @@ def worker(a):
                 raise RuntimeError(path)
             if block_inputs and block_inputs.active:
                 block_inputs.leave(path, result)
+            if trace and trace.folder:
+                trace.leave(path, result)
             if path.startswith("dit.") and step == 1 and 0 in branch:
                 i = branch.index(0)
                 if path.startswith("dit.blocks.") and path.count(".") == 2:
@@ -555,7 +663,7 @@ def worker(a):
         p.sampler_noise_scheduler_override = uniform
     shared.state.begin()
     try:
-        with (Calls() if a.dispatch or sage or block_inputs else nullcontext(),
+        with (Calls() if a.dispatch or sage or block_inputs or a.inspect_dit else nullcontext(),
               sage.hook(attention, sage_scope) if sage else nullcontext()):
             result = processing.process_images(p)
     finally:
@@ -572,6 +680,8 @@ def worker(a):
         report["sage"] = sage.finish()
     if block_inputs:
         report["block_inputs"] = block_inputs.finish(report)
+    if trace:
+        report["trace_dit"] = trace.finish()
     if loras and not merged:
         raise RuntimeError("LoRA configured but no merged weight was observed")
     expected = {"noise", "pred", "neg_pred", "attn", "rope", "vae", "rgb"}
@@ -631,6 +741,9 @@ def main():
     parser.add_argument("--sage", action="store_true", help="Capture first self/cross SM89 SageAttention tensors")
     parser.add_argument("--block-inputs", action="store_true",
                         help="Capture both merged CFG branches at first-step DiT block 0 in native dtypes")
+    parser.add_argument("--trace-dit", action="store_true", help="Save both CFG branches at every step and block")
+    parser.add_argument("--inspect-dit", type=inspect_position, action="append", default=[], metavar="STEP:BLOCK",
+                        help="With --trace-dit, also inspect this 1-based step and 0-based block. Repeatable.")
     parser.add_argument("--kernels", action="store_true")
     parser.add_argument("--serial", action="store_true")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -640,6 +753,11 @@ def main():
         parser.error("--sage requires python -I -B and --profile default")
     if a.block_inputs and (a.serial or not sys.flags.isolated or not sys.dont_write_bytecode):
         parser.error("--block-inputs requires python -I -B and merged CFG without --serial")
+    if a.trace_dit and (a.serial or not sys.flags.isolated or not sys.dont_write_bytecode):
+        parser.error("--trace-dit requires python -I -B and merged CFG without --serial")
+    if a.inspect_dit and (not a.trace_dit or len(set(a.inspect_dit)) != len(a.inspect_dit)
+                          or any(not (1 <= s <= a.steps and 0 <= i < 40) for s, i in a.inspect_dit)):
+        parser.error("Use distinct --inspect-dit STEP:BLOCK positions within --trace-dit bounds")
     if not math.isfinite(a.shift) or a.shift <= 0:
         parser.error("Shift must be positive and finite")
     a.forge, a.out = a.forge.resolve(), a.out.resolve()
@@ -655,6 +773,10 @@ def main():
     args += ["--" + key for key in ("dispatch", "kernels", "serial", "sage") if getattr(a, key)]
     if a.block_inputs:
         args.append("--block-inputs")
+    if a.trace_dit:
+        args.append("--trace-dit")
+        for s, i in a.inspect_dit:
+            args += ["--inspect-dit", f"{s}:{i}"]
     for item in a.lora:
         path, strength = item.rsplit(":", 1)
         path = Path(path).resolve()

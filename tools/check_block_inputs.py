@@ -150,7 +150,7 @@ def rounded(x, dtype):
     return sage.bf16(x) if dtype == "bfloat16" else x.astype(TYPES[dtype]).astype("<f4")
 
 
-def verify_links(x, expected):
+def verify_links(x, expected, *, previous=None, output="block0"):
     """Check actual casts, views and residual arithmetic rather than recomputing network layers."""
     def check(name, value):
         sage.require_exact(name, x[name], rounded(value, expected[name][0]).reshape(x[name].shape))
@@ -162,7 +162,7 @@ def verify_links(x, expected):
     check("x_embedder.proj.0", patches)
     check("t_embedder.1.in", x["t_embedder.0"])
     check("global", x["t_embedder.1.linear_2"])
-    residual = x["x_embedder"]
+    residual = x["x_embedder"] if previous is None else previous
     for stage in STAGES:
         p = stage + "."
         check(p + "residual", residual)
@@ -186,7 +186,7 @@ def verify_links(x, expected):
         if expected[p + "gate"][0] in ("float16", "bfloat16"):
             check(p + "after_gate", residual + x[p + "gate"] * x[p + "out"].reshape(residual.shape))
         residual = x[p + "after_gate"]
-    check("block0", residual)
+    check(output, residual)
 
 
 def verify_legacy(root, meta, layers, x, expected):
