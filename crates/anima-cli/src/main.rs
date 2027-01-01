@@ -182,7 +182,10 @@ fn run<B: Backend>(
         policy,
     )?;
     let model_open_s = open.elapsed().as_secs_f64();
-    let precision = engine.precision().report();
+    let mut precision = engine.precision().report();
+    if opt.vulkan_fast {
+        precision["mode"] = json!("legacy-vulkan-fast");
+    }
     eprintln!("{device_name} precision: {precision}");
     let load = start.elapsed().as_secs_f64();
     let (prompt, loras) = adapters(opt)?;
@@ -403,14 +406,6 @@ fn main() -> Result<()> {
                     };
                     opt.vulkan_precise = gpu.compensated_attention(128)
                         && (precise || sensitive || !gpu.capabilities().half_attention);
-                    eprintln!(
-                        "Vulkan DiT attention: {}",
-                        if opt.vulkan_precise {
-                            "compensated"
-                        } else {
-                            "standard"
-                        }
-                    );
                     run(gpu, &opt, bench, validate, start, started_unix_ns)?
                 }
                 _ => bail!("unavailable backend {}", opt.backend),

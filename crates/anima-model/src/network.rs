@@ -1,6 +1,7 @@
 use anima_loader::{Lora, Weights};
 use anima_tensor::{Backend, Op};
 use anyhow::{Context, Result, ensure};
+use half::slice::HalfFloatSliceExt;
 
 use std::{cell::RefCell, collections::HashMap, path::PathBuf};
 
@@ -382,8 +383,9 @@ impl<B: Backend> Network<B> {
             // Forge widens its stored low-precision parameters to match the FP32
             // token stream. Never round the activation before the dot product.
             let w = self.cached(&name, || {
-                let stored = src.f16(&name)?;
-                let floats: Vec<_> = stored.into_iter().map(half::f16::to_f32).collect();
+                let mut stored = self.scratch.borrow_mut();
+                src.fill_f16(&name, &mut stored)?;
+                let floats = stored.to_f32_vec();
                 self.gpu.upload(&floats)
             })?;
             self.op(Op::TextGemm { m: x.rows, n, k }, &[&x.data, &w], x.rows, n)?
