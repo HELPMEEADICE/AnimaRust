@@ -30,6 +30,8 @@ owned!(Desc, cublasLtMatmulDesc_t, destroy_matmul_desc);
 owned!(Pref, cublasLtMatmulPreference_t, destroy_matmul_pref);
 
 pub struct Session {
+    conv_mask: Option<u32>,
+    log_conv: bool,
     handle: Handle,
     scratch: CudaSlice<u8>,
     stream: Arc<CudaStream>,
@@ -86,10 +88,21 @@ impl Session {
         // SAFETY: cudarc probes the platform cuBLASLt library candidates.
         ensure!(unsafe { is_culib_present() }, "cuBLASLt required");
         Ok(Self {
+            conv_mask: None,
+            log_conv: false,
             handle: Handle(lt::create_handle()?),
             scratch: stream.alloc_zeros(LIMIT)?,
             stream: stream.clone(),
         })
+    }
+
+    pub fn decoder(stream: &Arc<CudaStream>) -> Result<Self> {
+        let mut lt = Self::new(stream)?;
+        // Wan convolution accumulates the full channel reduction before
+        // rounding to BF16. Forbid in-place BF16 split-K partial sums.
+        lt.conv_mask = Some(0);
+        lt.log_conv = std::env::var_os("ANIMA_SAGE_VAE_TRACE").is_some();
+        Ok(lt)
     }
 
     pub fn project(
@@ -158,6 +171,14 @@ impl Session {
                 (&raw const limit).cast(),
                 size_of_val(&limit),
             )?;
+            if let Some(mask) = self.conv_mask {
+                lt::set_matmul_pref_attribute(
+                    p.0,
+                    cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                    (&raw const mask).cast(),
+                    size_of_val(&mask),
+                )?;
+            }
             cublasLtMatmulAlgoGetHeuristic(
                 self.handle.0,
                 d.0,
@@ -185,6 +206,22 @@ impl Session {
             let algo = unsafe { algo.assume_init_ref() };
             algo.state.result()?;
             ensure!(algo.workspaceSize <= LIMIT, "workspace exceeded");
+            if self.conv_mask.is_some() {
+                ensure!(
+                    attribute(algo, Attr::CUBLASLT_ALGO_CONFIG_SPLITK_NUM)? <= 1,
+                    "Wan convolution requires unsegmented K"
+                );
+            }
+            if self.log_conv {
+                eprintln!(
+                    "vae-lt {m} {n} {k} id={} tile={} split={} scheme={} bytes={}",
+                    attribute(algo, Attr::CUBLASLT_ALGO_CONFIG_ID)?,
+                    attribute(algo, Attr::CUBLASLT_ALGO_CONFIG_TILE_ID)?,
+                    attribute(algo, Attr::CUBLASLT_ALGO_CONFIG_SPLITK_NUM)?,
+                    attribute(algo, Attr::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME)?,
+                    algo.workspaceSize
+                );
+            }
             let event = || stream.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT));
             let mut pairs = Vec::new();
             if trial.is_some() {

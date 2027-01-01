@@ -140,7 +140,7 @@ impl Decoder {
             stream: stream.clone(),
             capture,
             model,
-            lt: Session::new(stream)?,
+            lt: Session::decoder(stream)?,
             ops,
             cache: HashMap::new(),
         })
