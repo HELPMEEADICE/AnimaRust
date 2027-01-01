@@ -2,6 +2,15 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 混合精度接续
+
+本轮起点 `24236c4`，保留本地分支 `checkpoint/pre-mixed-24236c4`。写入本节时 HEAD 为 `c62b80e`。工作目录 `artifacts/mp`，A1 至 A5 均保留，v5.exe 对应本阶段双端实现。仍是 0.1.0-dev。下一轮复验须另建目录。
+
+- 原 `tools/fp16-flow.json` 的 SHA256 为 `CFAD80791D24B260402DB8B6ABE5428D023C73B5AA5563DD8D1771CAC3F329EE`。Precise 首次改造后的 `artifacts/mp/precise-a2-{standard,long}` 双端逐步回归通过，20 组、224 个 latent，metrics.csv 与 round2/verified 对应文件同哈希。
+- `artifacts/mp-forge` 保留九组 Forge 真机轨迹及失败尝试。缺省 SM89 是 BF16 配合 SageAttention，当前 Auto 复现显式 FP16/PyTorch 对照配置。细节见 [实测映射](docs/forge-precision.md)。`artifacts/mp-vae` 同末步输入的两个解码器均通过原阈值。
+- `artifacts/mp-bench-batched` 使用 v4 记录，512² DPM++ 2M 合批 CFG 的热运行中位数为 Forge 1.001、CUDA 1.198、Vulkan 2.673 秒。不能据此宣称同精度达标。A4 两端末步相对 RMSE 0.03200 / 0.03063。A5 混合 RMS 归约修正后，CUDA 首层旋转全等，末步降至 0.02334，Vulkan 0.02916，仍超限。Vulkan 交叉注意力在设备时间戳中从 211.5 降到 60.6 ms。原始计时在 `artifacts/mp/p4`、`p5`。
+- `artifacts/mp-matrix-v5` 执行独立自由采样矩阵。后续优先核对 SDPA 分母顺序、VAE 和条件精度，再复测自注意力、MLP 及完整图。矩阵、包装、真机和跨平台状态须以下次复验为准。历史发布和失败记录保留如下。
+
 ## 第二轮追加验收与最终交付
 
 当前交付目录为 `artifacts/round2/verified/packages`，之前的 `artifacts/round2/packages` 保留作开发快照。更新记录前 HEAD 为 `27a134b`，引擎最后改动为 `ca41580`。本次 0.1.0-dev 归档的 HEAD 见 Git bundle 或源码 ZIP 的 comment。下文旧版本号、路径、校验值和样本数保留作历史记录。
