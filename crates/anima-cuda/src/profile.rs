@@ -45,7 +45,7 @@ impl Profile {
         Ok(())
     }
 
-    fn begin<'a>(
+    pub(super) fn begin<'a>(
         &'a self,
         stream: &'a CudaStream,
         name: &'static str,

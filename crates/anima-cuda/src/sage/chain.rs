@@ -4,6 +4,7 @@ use super::{
     config,
     lt::{Dtype, Session},
     norm,
+    profile::Capture,
     projection::Fixture,
 };
 use anyhow::{Result, ensure};
@@ -36,12 +37,19 @@ impl<'a> Chain<'a> {
         let stream = self.packed.stream();
         let qw = stream.clone_htod(&self.trace.weight("self_attn.q_norm", &[128])?)?;
         let kw = stream.clone_htod(&self.trace.weight("self_attn.k_norm", &[128])?)?;
-        inputs(module, &self.packed, &qw, &kw, &norm::table(stream)?)
+        inputs(
+            module,
+            &self.packed,
+            &qw,
+            &kw,
+            &norm::table(stream)?,
+            &Capture::default(),
+        )
     }
 
     pub fn finish(&mut self, module: &Arc<CudaModule>, output: &CudaSlice<u16>) -> Result<usize> {
         let stream = self.packed.stream();
-        let nhd = transpose(module, output, false)?;
+        let nhd = transpose(module, output, false, &Capture::default())?;
         let w = stream.clone_htod(&self.trace.weight("self_attn.output_proj", &[2048, 2048])?)?;
         let projected = self
             .lt
@@ -91,6 +99,7 @@ pub fn inputs(
     qw: &CudaSlice<u16>,
     kw: &CudaSlice<u16>,
     table: &CudaSlice<f32>,
+    capture: &Capture,
 ) -> Result<Inputs> {
     let stream = packed.stream();
     ensure!(
@@ -107,6 +116,14 @@ pub fn inputs(
 
     let normalized = |index: u32, gamma: &CudaSlice<u16>| -> Result<CudaSlice<u16>> {
         let mut out = stream.alloc_zeros(ELEMENTS)?;
+        let _event = capture.begin(
+            stream,
+            if index == 0 {
+                "sage.q_rms_rope"
+            } else {
+                "sage.k_rms_rope"
+            },
+        )?;
         // SAFETY: the two callers select Q/K at offsets 0 and 2048 of
         // packed [2048,6144]. Each warp owns 128 lanes of output data.
         // Gamma has 128 elements and table is 1024x128 FP32. Naturally
@@ -127,7 +144,7 @@ pub fn inputs(
     Ok([
         normalized(0, qw)?,
         normalized(2048, kw)?,
-        transpose(module, packed, true)?,
+        transpose(module, packed, true, capture)?,
     ])
 }
 
@@ -135,6 +152,7 @@ pub fn transpose(
     module: &Arc<CudaModule>,
     input: &CudaSlice<u16>,
     from_v: bool,
+    capture: &Capture,
 ) -> Result<CudaSlice<u16>> {
     let stream = input.stream();
     let f = module.load_function(if from_v { "sage_v_hnd" } else { "sage_out_nhd" })?;
@@ -143,6 +161,7 @@ pub fn transpose(
         "unexpected transpose input"
     );
     let mut out = stream.alloc_zeros(ELEMENTS)?;
+    let _event = capture.begin(stream, if from_v { "sage.v_hnd" } else { "sage.out_nhd" })?;
     // SAFETY: each thread copies a unique 16-byte vector. A row has 128
     // BF16 channels, the packed V offset and both strides are multiples of
     // 16 bytes. All bounded offsets refer to disjoint aligned allocations

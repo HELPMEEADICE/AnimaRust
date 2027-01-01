@@ -3,6 +3,7 @@ use super::{
     Mode, Shape, bf, bytes, chain, check, config, execute,
     lt::{Dtype, Session},
     norm,
+    profile::Capture,
     projection::Fixture,
 };
 use anima_loader::Weights;
@@ -14,6 +15,7 @@ type Buf = CudaSlice<u16>;
 const IMAGE: usize = 2048 * 2048;
 struct Block {
     stream: Arc<CudaStream>,
+    capture: Capture,
     sage: Arc<CudaModule>,
     ops: Arc<CudaModule>,
     table: CudaSlice<f32>,
@@ -35,6 +37,7 @@ impl Block {
             latent.len() == 2 * 65536 && t.is_finite(),
             "invalid batch of latents"
         );
+        self.capture.stage("sage.patch");
         let mut patches = vec![0u16; 2048 * 68];
         for (i, patch) in patches.as_chunks_mut::<68>().0.iter_mut().enumerate() {
             for (j, word) in patch[..64].iter_mut().enumerate() {
@@ -43,10 +46,11 @@ impl Block {
                 *word = latent[(i / 1024 * 16 + j / 4) * 4096 + row * 64 + col];
             }
         }
-        let patches = self.stream.clone_htod(&patches)?;
+        let patches = self.capture.upload(&self.stream, "sage.latent", &patches)?;
         self.compare("x_embedder.proj.0", &patches)?;
         let x = self.linear(&patches, "x_embedder.proj.1", 68, 2048)?;
         self.compare("x_embedder", &x)?;
+        self.capture.stage("sage.time");
         let f = self.ops.load_function("time_b")?;
         let norm = self.ops.load_function("time_norm_b")?;
         let mut raw = self.stream.alloc_zeros::<f32>(4096)?;
@@ -58,12 +62,15 @@ impl Block {
         // four synchronized warps. Gamma is a complete 2048-channel vector.
         // Stream ordering protects every disjoint allocation until last use.
         unsafe {
+            let event = self.capture.begin(&self.stream, "sage.time_embedding")?;
             self.stream
                 .launch_builder(&f)
                 .arg(&t)
                 .arg(&mut raw)
                 .arg(&mut time)
                 .launch(config(16, 1, 1, 256))?;
+            drop(event);
+            let _event = self.capture.begin(&self.stream, "sage.time_norm")?;
             self.stream
                 .launch_builder(&norm)
                 .arg(&time)
@@ -93,6 +100,7 @@ impl Block {
     }
 
     fn final_layer(&mut self, x: &Buf, time: &Buf, global: &Buf) -> Result<Vec<u16>> {
+        self.capture.stage("sage.final");
         let down = self.linear(time, "final_layer.adaln_modulation.1", 2048, 256)?;
         let local = self.linear(&down, "final_layer.adaln_modulation.2", 256, 4096)?;
         ensure!(
@@ -110,6 +118,7 @@ impl Block {
         // and synchronizes its shared memory. Buffers are private, aligned
         // and kept alive by stream ordering until the final projection.
         unsafe {
+            let event = self.capture.begin(&self.stream, "sage.modulation_add")?;
             self.stream
                 .launch_builder(&add)
                 .arg(&local)
@@ -117,6 +126,8 @@ impl Block {
                 .arg(&mut m)
                 .arg(&4096i32)
                 .launch(config(32, 1, 1, 256))?;
+            drop(event);
+            let _event = self.capture.begin(&self.stream, "sage.adaln")?;
             self.stream
                 .launch_builder(&ada)
                 .arg(x)
@@ -127,7 +138,9 @@ impl Block {
                 .launch(config(2048, 1, 1, 128))?;
         }
         let tokens = self.linear(&y, "final_layer.linear", 2048, 64)?;
-        let packed = self.stream.clone_dtoh(&tokens)?;
+        let packed = self
+            .capture
+            .download(&self.stream, "sage.prediction", &tokens)?;
         let mut out = vec![0u16; 2 * 65536];
         for (i, patch) in packed.as_chunks::<64>().0.iter().enumerate() {
             for (j, &word) in patch.iter().enumerate() {
@@ -164,12 +177,26 @@ impl Block {
             .iter()
             .map(|s| u16::from_le_bytes(*s))
             .collect();
-        let buf = Rc::new(self.stream.clone_htod(&words)?);
+        let buf = Rc::new(self.capture.upload(&self.stream, "sage.weight", &words)?);
         self.cache.borrow_mut().insert(key, buf.clone());
         Ok(buf)
     }
     fn linear(&mut self, x: &Buf, name: &str, k: usize, n: usize) -> Result<Buf> {
         let w = self.weights(name, &[n, k])?;
+        let _event = if self.capture.0.is_some() {
+            let projection = match name {
+                "mlp.layer1" => "cublaslt.sage.mlp1",
+                "mlp.layer2" => "cublaslt.sage.mlp2",
+                "cross_attn.q_proj" => "cublaslt.sage.q",
+                "cross_attn.k_proj" => "cublaslt.sage.k",
+                "cross_attn.v_proj" => "cublaslt.sage.v",
+                "cross_attn.output_proj" | "self_attn.output_proj" => "cublaslt.sage.output",
+                _ => "cublaslt.sage.projection",
+            };
+            self.capture.begin(&self.stream, projection)?
+        } else {
+            None
+        };
         self.lt
             .project(x, &w, [x.len() / k, n, k], Dtype::BF16, None)
     }
@@ -181,7 +208,11 @@ impl Block {
                     "x_embedder" | "t_embedding_norm" | "t_embedder.1.linear_2"
                 ))
         {
-            write_words(dir, key, &self.stream.clone_dtoh(x)?)?;
+            write_words(
+                dir,
+                key,
+                &self.capture.download(&self.stream, "sage.trace", x)?,
+            )?;
         }
         if self.validate && self.index == 0 {
             self.errors += check(
@@ -199,6 +230,9 @@ impl Block {
         );
         let f = self.ops.load_function("unary_b")?;
         let mut y = self.stream.alloc_zeros(x.len())?;
+        let _event = self
+            .capture
+            .begin(&self.stream, if gelu { "sage.gelu" } else { "sage.silu" })?;
         // SAFETY: 256 divides both lengths. One thread per unique
         // BF16 element. Private aligned buffers share the engine stream,
         // which orders each launch before use or release of its results.
@@ -228,6 +262,7 @@ impl Block {
         // SAFETY: equal lengths, exact grid, disjoint BF16 allocations.
         // Stream guards keep aligned inputs and output live until completion.
         unsafe {
+            let _event = self.capture.begin(&self.stream, "sage.modulation_add")?;
             self.stream
                 .launch_builder(&f)
                 .arg(&local)
@@ -251,6 +286,7 @@ impl Block {
         // per conditioning vector. Aligned nonaliasing buffers live through
         // ordered launches. The CUDA barriers protect shared partial sums.
         unsafe {
+            let _event = self.capture.begin(&self.stream, "sage.adaln")?;
             self.stream
                 .launch_builder(&f)
                 .arg(x)
@@ -271,6 +307,7 @@ impl Block {
         );
         let f = self.ops.load_function("gate_b")?;
         let mut y = self.stream.alloc_zeros(IMAGE)?;
+        let _event = self.capture.begin(&self.stream, "sage.gate_residual")?;
         // SAFETY: each thread writes one aligned BF16 value. Gate indices
         // are in the last 2048 columns of each modulation. Disjoint buffers
         // belong to one stream, which orders accesses before reclamation.
@@ -306,6 +343,14 @@ impl Block {
             );
             let mut y = self.stream.alloc_zeros(a.len())?;
             let f = self.ops.load_function("cross_b")?;
+            let _event = self.capture.begin(
+                &self.stream,
+                if norm {
+                    "sage.cross_rms_hnd"
+                } else {
+                    "sage.v_hnd"
+                },
+            )?;
             // SAFETY: each warp owns one complete row of 128 BF16 channels.
             // Gamma is a complete 128-vector. NHD to HND is bijective.
             // Aligned stream-owned allocations do not alias, and cudarc
@@ -352,15 +397,17 @@ impl Block {
                         .map(|s| u16::from_le_bytes(*s)),
                 );
             }
-            let w = Rc::new(self.stream.clone_htod(&all)?);
+            let w = Rc::new(self.capture.upload(&self.stream, "sage.weight", &all)?);
             self.cache.borrow_mut().insert(key, w.clone());
             w
         };
-        let packed = self
-            .lt
-            .project(x, &w, [2048, 6144, 2048], Dtype::BF16, None)?;
+        let packed = {
+            let _event = self.capture.begin(&self.stream, "cublaslt.sage.qkv")?;
+            self.lt
+                .project(x, &w, [2048, 6144, 2048], Dtype::BF16, None)?
+        };
         if (self.validate && self.index == 0) || self.inspect == Some(self.index) {
-            let data = self.stream.clone_dtoh(&packed)?;
+            let data = self.capture.download(&self.stream, "sage.trace", &packed)?;
             for (i, key) in ["q", "k", "v"].iter().enumerate() {
                 let mut values = Vec::with_capacity(IMAGE);
                 for row in data.chunks_exact(6144) {
@@ -385,10 +432,16 @@ impl Block {
             self.weights("self_attn.q_norm", &[128])?.as_ref(),
             self.weights("self_attn.k_norm", &[128])?.as_ref(),
             &self.table,
+            &self.capture,
         )
     }
     fn attention(&mut self, x: &Buf, context: &Buf, part: &str) -> Result<Buf> {
         let spatial = part == "self_attn";
+        self.capture.stage(if spatial {
+            "sage.self.projection"
+        } else {
+            "sage.cross.projection"
+        });
         let qkv = if spatial {
             self.spatial(x)?
         } else {
@@ -417,13 +470,34 @@ impl Block {
             }
         }
         let shape = Shape::checked(2, 1024, if spatial { 1024 } else { 512 })?;
-        let (hnd, errors) = execute(&self.sage, reference, shape, Mode::Check, qkv.each_ref())?;
+        self.capture.stage(if spatial {
+            "sage.self.attention"
+        } else {
+            "sage.cross.attention"
+        });
+        let (hnd, errors) = execute(
+            &self.sage,
+            reference,
+            shape,
+            Mode::Check,
+            qkv.each_ref(),
+            &self.capture,
+        )?;
         self.errors += errors;
-        let nhd = chain::transpose(&self.sage, &hnd, false)?;
+        let nhd = chain::transpose(&self.sage, &hnd, false, &self.capture)?;
         self.compare(&format!("{part}.output_proj.in"), &nhd)?;
         if spatial && self.first && !self.validate && self.index == 0 {
-            self.save_positive("rope", &chain::transpose(&self.sage, &qkv[0], false)?)?;
+            self.capture.stage("sage.trace");
+            self.save_positive(
+                "rope",
+                &chain::transpose(&self.sage, &qkv[0], false, &self.capture)?,
+            )?;
         }
+        self.capture.stage(if spatial {
+            "sage.self.output"
+        } else {
+            "sage.cross.output"
+        });
         self.linear(&nhd, &format!("{part}.output_proj"), 2048, 2048)
     }
     fn mlp(&mut self, x: &Buf) -> Result<Buf> {
@@ -435,14 +509,17 @@ impl Block {
     }
     fn save_positive(&self, name: &str, buf: &Buf) -> Result<()> {
         ensure!(buf.len() == IMAGE, "unexpected dump length");
-        let a = self.stream.clone_dtoh(buf)?;
+        let a = self.capture.download(&self.stream, "sage.trace", buf)?;
         save(&self.root, name, &expand(&a[IMAGE / 2..]))
     }
     fn run(&mut self, mut x: Buf, time: &Buf, global: &Buf, context: &Buf) -> Result<Buf> {
         for part in ["self_attn", "cross_attn", "mlp"] {
+            self.capture.stage("sage.modulation");
             let m = self.modulation(time, global, part)?;
+            self.capture.stage("sage.adaln");
             let a = self.ada(&x, &m, part)?;
             let z = if part == "mlp" {
+                self.capture.stage("sage.mlp");
                 self.mlp(&a)?
             } else {
                 self.attention(&a, context, part)?
@@ -451,13 +528,18 @@ impl Block {
             if !self.validate && self.first && self.index == 0 && part == "self_attn" {
                 self.save_positive("attn", &z)?;
             }
+            self.capture.stage("sage.gate");
             x = self.gate(&x, &z, &m)?;
             self.compare(&format!("{part}.after_gate"), &x)?;
         }
         let key = format!("block{}", self.index);
         if !self.validate {
             if let Some(dir) = &self.step_dir {
-                write_words(dir, &key, &self.stream.clone_dtoh(&x)?)?;
+                write_words(
+                    dir,
+                    &key,
+                    &self.capture.download(&self.stream, "sage.trace", &x)?,
+                )?;
             }
             if self.first {
                 self.save_positive(&key, &x)?;
@@ -489,7 +571,7 @@ pub fn validate(
     let read = |name, len| -> Result<Buf> { Ok(stream.clone_htod(&bf(&dir, name, len)?)?) };
     let context = read("context", 1024 * 1024)?;
 
-    let mut b = create(stream, sage, root, fx.weights, true)?;
+    let mut b = create(stream, sage, root, fx.weights, true, Capture::default())?;
     let (mut x, t, global) = if predict {
         let latent = bf(&dir, "latent", 2 * 65536)?;
         let ts = bytes(&dir, "t", 8)?;
@@ -529,10 +611,12 @@ fn create(
     root: &Path,
     weights: Weights,
     validate: bool,
+    capture: Capture,
 ) -> Result<Block> {
     let ops = stream.context().load_module(super::aux_ptx(false)?)?;
     Ok(Block {
         stream: stream.clone(),
+        capture,
         sage: sage.clone(),
         ops,
         table: norm::table(stream)?,
@@ -588,6 +672,7 @@ pub(super) fn open(
     stream: &Arc<CudaStream>,
     model: &Path,
     vae: &Path,
+    capture: Capture,
 ) -> Result<Box<dyn anima_tensor::SagePipeline>> {
     ensure!(
         stream.context().compute_capability()? == (8, 9),
@@ -602,9 +687,16 @@ pub(super) fn open(
     let sage = stream
         .context()
         .load_module(cudarc::nvrtc::Ptx::from_src(super::generated_ptx()))?;
-    let block = create(stream, &sage, Path::new(""), weights, false)?;
+    let block = create(
+        stream,
+        &sage,
+        Path::new(""),
+        weights,
+        false,
+        capture.clone(),
+    )?;
     let ops = stream.context().load_module(super::aux_ptx(true)?)?;
-    let decoder = super::vae::Decoder::new(stream, decoder, ops)?;
+    let decoder = super::vae::Decoder::new(stream, decoder, ops, capture)?;
     let diagnostic = std::env::var_os("ANIMA_SAGE_TRACE").is_some_and(|v| v == "1");
     let inspect = std::env::var("ANIMA_SAGE_INSPECT")
         .ok()
@@ -630,6 +722,7 @@ pub(super) fn open(
 
 impl anima_tensor::SagePipeline for Pipeline {
     fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()> {
+        self.block.capture.stage("sage.condition");
         self.condition = None;
         self.step = 0;
         ensure!(
@@ -640,7 +733,11 @@ impl anima_tensor::SagePipeline for Pipeline {
         );
         let mut words = pack(negative);
         words.extend(pack(positive));
-        self.condition = Some(self.block.stream.clone_htod(&words)?);
+        self.condition = Some(self.block.capture.upload(
+            &self.block.stream,
+            "sage.condition",
+            &words,
+        )?);
         Ok(())
     }
     fn predict(&mut self, latent: &[f32], t: f32, trace: Option<&Path>) -> Result<[Vec<f32>; 2]> {

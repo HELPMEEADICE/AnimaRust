@@ -5,6 +5,7 @@ mod block;
 mod chain;
 mod lt;
 mod norm;
+mod profile;
 mod projection;
 mod qk;
 #[cfg(not(anima_embedded_ptx))]
@@ -17,8 +18,9 @@ pub(super) fn open(
     stream: &Arc<CudaStream>,
     model: &Path,
     vae: &Path,
+    capture: Option<std::rc::Rc<crate::profile::Profile>>,
 ) -> Result<Box<dyn anima_tensor::SagePipeline>> {
-    block::open(stream, model, vae)
+    block::open(stream, model, vae, profile::Capture(capture))
 }
 
 fn aux_ptx(vae: bool) -> Result<Ptx> {
@@ -183,7 +185,14 @@ fn run(
             stream.clone_htod(&bf(dir, "v", n * channels)?)?,
         ]
     };
-    let (output, mut errors) = execute(module, Some(dir), shape, mode, [&q, &k, &v])?;
+    let (output, mut errors) = execute(
+        module,
+        Some(dir),
+        shape,
+        mode,
+        [&q, &k, &v],
+        &profile::Capture::default(),
+    )?;
     if let Some(c) = &mut chain {
         errors += c.finish(module, &output)?;
         for (name, t) in [("q", &q), ("k", &k), ("v", &v)] {
@@ -203,6 +212,7 @@ fn execute(
     shape: Shape,
     mode: Mode,
     [q, k, v]: [&CudaSlice<u16>; 3],
+    capture: &profile::Capture,
 ) -> Result<(CudaSlice<u16>, usize)> {
     let Shape {
         batch,
@@ -285,15 +295,18 @@ fn execute(
                 // Shape::checked bounds offsets below u32::MAX. Resources
                 // use stream guards that order release after the final kernel.
                 unsafe {
+                    let event = capture.begin(stream, "sage.mean_k")?;
                     stream
                         .launch_builder(&mean)
                         .arg(k)
                         .arg(&mut km)
                         .arg(&(n as u32))
                         .launch(config(headed * 4, 1, 1, 512))?;
+                    drop(event);
                     if bench {
                         times.push(stamp()?);
                     }
+                    let event = capture.begin(stream, "sage.quant_q")?;
                     stream
                         .launch_builder(&q8)
                         .arg(q)
@@ -304,9 +317,11 @@ fn execute(
                         .arg(&(m as u32))
                         .arg(&(mp as u32))
                         .launch(config(mp / 4, headed, 1, 128))?;
+                    drop(event);
                     if bench {
                         times.push(stamp()?);
                     }
+                    let event = capture.begin(stream, "sage.quant_k")?;
                     stream
                         .launch_builder(&k8)
                         .arg(k)
@@ -317,9 +332,11 @@ fn execute(
                         .arg(&(n as u32))
                         .arg(&(np as u32))
                         .launch(config(np / 16, headed, 1, 128))?;
+                    drop(event);
                     if bench {
                         times.push(stamp()?);
                     }
+                    let _event = capture.begin(stream, "sage.quant_v")?;
                     stream
                         .launch_builder(&v8)
                         .arg(v)
@@ -342,6 +359,7 @@ fn execute(
                 // offsets fit u32, and each lane owns disjoint pairs of BF16 outputs.
                 // All buffers use cudarc guards for ordered reuse and release.
                 unsafe {
+                    let _event = capture.begin(stream, "sage.attention")?;
                     stream
                         .launch_builder(&attn)
                         .arg(&qi)
@@ -543,7 +561,14 @@ mod tests {
             let shape = Shape::checked(1, 128, n)?;
             let q = stream.alloc_zeros::<u16>(128 * 2048)?;
             let kv = stream.alloc_zeros::<u16>(n * 2048)?;
-            let (y, _) = execute(&module, None, shape, Mode::Check, [&q, &kv, &kv])?;
+            let (y, _) = execute(
+                &module,
+                None,
+                shape,
+                Mode::Check,
+                [&q, &kv, &kv],
+                &profile::Capture::default(),
+            )?;
             let words = stream.clone_dtoh(&y)?;
             assert!(
                 words.iter().all(|x| x & 0x7fff == 0),

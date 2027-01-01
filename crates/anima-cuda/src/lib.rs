@@ -78,7 +78,7 @@ impl Drop for Allocation {
     }
 }
 pub struct Cuda {
-    profile: Option<Box<profile::Profile>>,
+    profile: Option<Rc<profile::Profile>>,
     stream: Arc<CudaStream>,
     blas: CudaBlas,
     mlp_blas: std::cell::OnceCell<CudaBlas>,
@@ -137,7 +137,7 @@ impl Cuda {
         )?;
         let module = ctx.load_module(ptx)?;
         Ok(Self {
-            profile: profile::Profile::open(&ctx)?,
+            profile: profile::Profile::open(&ctx)?.map(Rc::from),
             stream,
             blas,
             mlp_blas: Default::default(),
@@ -311,7 +311,7 @@ impl Backend for Cuda {
         model: &std::path::Path,
         vae: &std::path::Path,
     ) -> Result<Box<dyn anima_tensor::SagePipeline>> {
-        sage::open(&self.stream, model, vae)
+        sage::open(&self.stream, model, vae, self.profile.clone())
     }
     fn device_name(&self) -> String {
         self.stream.context().name().unwrap_or_default()

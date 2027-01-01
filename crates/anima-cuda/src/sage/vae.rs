@@ -3,6 +3,7 @@
 use super::{
     config,
     lt::{Dtype, LIMIT, Session},
+    profile::Capture,
 };
 use anima_loader::Weights;
 use anyhow::{Context, Result, ensure};
@@ -23,6 +24,7 @@ type Buf = CudaSlice<u16>;
 
 pub(super) struct Decoder {
     stream: Arc<CudaStream>,
+    capture: Capture,
     model: Weights,
     lt: Session,
     ops: Arc<CudaModule>,
@@ -35,6 +37,7 @@ impl Decoder {
         stream: &Arc<CudaStream>,
         model: Weights,
         ops: Arc<CudaModule>,
+        capture: Capture,
     ) -> Result<Self> {
         ensure!(
             stream.context().compute_capability()? == (8, 9),
@@ -43,6 +46,7 @@ impl Decoder {
         stream.context().bind_to_thread()?;
         Ok(Self {
             stream: stream.clone(),
+            capture,
             model,
             lt: Session::new(stream)?,
             ops,
@@ -83,7 +87,10 @@ impl Decoder {
         );
         let packed = pack(bytes.as_chunks::<2>().0);
         ensure!(packed.len() == words, "invalid packed length for {name}");
-        let buf = Rc::new(self.stream.clone_htod(&packed)?);
+        let buf = Rc::new(
+            self.capture
+                .upload(&self.stream, "sage.vae.weight", &packed)?,
+        );
         self.cache.insert(name.to_owned(), Rc::clone(&buf));
         Ok(buf)
     }
@@ -122,6 +129,13 @@ impl Decoder {
                 && (!up || (side < 512 && r == 3)),
             "invalid convolution {name}"
         );
+        self.capture.stage(if up {
+            "sage.vae.upsample"
+        } else if r == 1 {
+            "sage.vae.conv1"
+        } else {
+            "sage.vae.conv3"
+        });
         // A single frame observes just the last causal plane. Convert
         // [out,in,t,r,s] -> [out,r,s,in] by moving the raw BF16 words.
         let k = r * r * c;
@@ -153,6 +167,7 @@ impl Decoder {
             // 4096/8192-row tiles. A 1x1 projection needs no im2col.
             let slice;
             let a = if let Some(ref mut dst) = col {
+                let _event = self.capture.begin(&self.stream, "sage.vae.im2col")?;
                 // SAFETY: driver allocations are aligned for uint4 and c is
                 // divisible by eight BF16s. Each block writes exactly 9*c
                 // words, checks the upsampled pixel before reading x, and
@@ -172,12 +187,19 @@ impl Decoder {
             } else if pixels == rows {
                 x
             } else {
+                let _event = self
+                    .capture
+                    .copy(&self.stream, "sage.vae.slice", rows * c * 2)?;
                 slice = self
                     .stream
                     .clone_dtod(&x.slice(first * c..(first + rows) * c))?;
                 &slice
             };
-            let product = self.lt.project(a, &w, [rows, n, k], Dtype::BF16, None)?;
+            let product = {
+                let _event = self.capture.begin(&self.stream, "cublaslt.sage.vae")?;
+                self.lt.project(a, &w, [rows, n, k], Dtype::BF16, None)?
+            };
+            let _event = self.capture.begin(&self.stream, "sage.vae.bias")?;
             // SAFETY: rows*n is a multiple of 256. The exact grid consumes
             // one BF16 tile and a length-n bias, writing the disjoint tile
             // [first,first+rows) of y. All naturally aligned buffers are
@@ -197,6 +219,7 @@ impl Decoder {
     }
 
     fn norm(&mut self, x: &Buf, prefix: &str, side: usize, silu: bool) -> Result<Buf> {
+        self.capture.stage("sage.vae.norm");
         ensure!(matches!(side, 64 | 128 | 256 | 512), "invalid VAE side");
         let rows = side * side;
         let c = x.len() / rows;
@@ -209,6 +232,14 @@ impl Decoder {
         let gamma = self.vector(&format!("{prefix}.gamma"), c)?;
         let mut y = self.stream.alloc_zeros::<u16>(x.len())?;
         let norm = self.ops.load_function("wan_norm_b")?;
+        let _event = self.capture.begin(
+            &self.stream,
+            if silu {
+                "sage.vae.norm_silu"
+            } else {
+                "sage.vae.norm"
+            },
+        )?;
         // SAFETY: four complete warps per block own four distinct pixels.
         // Fixed sides are multiples of 64, each row and gamma have c words.
         // BF16 slices are naturally aligned and freed in stream order.
@@ -226,6 +257,7 @@ impl Decoder {
     }
 
     fn add(&self, x: &Buf, mut y: Buf) -> Result<Buf> {
+        self.capture.stage("sage.vae.residual");
         ensure!(
             x.len() == y.len()
                 && (1..=i32::MAX as usize).contains(&x.len())
@@ -235,6 +267,7 @@ impl Decoder {
             "invalid VAE residual"
         );
         let add = self.ops.load_function("residual_b")?;
+        let _event = self.capture.begin(&self.stream, "sage.vae.residual")?;
         // SAFETY: one thread per aligned BF16 pair of inputs. The output
         // overwrites the unique y element after reading it, x is distinct.
         // Both allocations remain live on this stream until their last use.
@@ -265,6 +298,7 @@ impl Decoder {
         let norm = self.norm(&x, "decoder.middle.1.norm", 64, false)?;
         let qkv = self.conv(&norm, "decoder.middle.1.to_qkv", 64, false)?;
         ensure!(qkv.len() == 4096 * 1152, "invalid spatial QKV");
+        self.capture.stage("sage.vae.attention");
         let mut y = self.stream.alloc_zeros::<u16>(x.len())?;
         let kernel = self.ops.load_function("spatial_b")?;
         // SAFETY: 64 blocks x four full warps x 16 queries, three groups of
@@ -272,6 +306,7 @@ impl Decoder {
         // and all packed loads start at even BF16 channels. No partial MMA
         // tiles or overlapping writes. Projection and drops share the stream.
         unsafe {
+            let _event = self.capture.begin(&self.stream, "sage.vae.sdpa")?;
             self.stream
                 .launch_builder(&kernel)
                 .arg(&qkv)
@@ -284,6 +319,7 @@ impl Decoder {
 
     /// Decode channel-major latent values to interleaved RGB in Wan's native range.
     pub(super) fn decode(&mut self, z: &[f32]) -> Result<Vec<f32>> {
+        self.capture.stage("sage.vae.input");
         ensure!(
             z.len() == 65_536 && z.iter().all(|v| v.is_finite()),
             "invalid VAE latent"
@@ -295,7 +331,9 @@ impl Decoder {
                 pixel[c] = bf16::from_f32(z[c * 4096 + i] * STD[c] + MEAN[c]).to_bits();
             }
         }
-        let mut x = self.stream.clone_htod(&input)?;
+        let mut x = self
+            .capture
+            .upload(&self.stream, "sage.vae.input", &input)?;
         x = self.conv(&x, "conv2", 64, false)?;
         x = self.conv(&x, "decoder.conv1", 64, false)?;
         x = self.resnet(x, "decoder.middle.0", 64)?;
@@ -314,9 +352,10 @@ impl Decoder {
         x = self.norm(&x, "decoder.head.0", side, true)?;
         x = self.conv(&x, "decoder.head.2", side, false)?;
         ensure!(x.len() == 512 * 512 * 3, "invalid VAE output");
+        self.capture.stage("sage.vae.output");
         let image: Vec<_> = self
-            .stream
-            .clone_dtoh(&x)?
+            .capture
+            .download(&self.stream, "sage.vae.output", &x)?
             .into_iter()
             .map(|b| bf16::from_bits(b).to_f32())
             .collect();
