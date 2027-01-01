@@ -2,6 +2,12 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 混合精度 A15
+
+写入本节前 HEAD 为 `83a689e`。保留 `checkpoint/pre-mixed-lora`，A12 及更早的记录在下方。新增 `artifacts/mp-matrix-v13` 和 `v14` 的独立流。A14 双端 10 组、550 节点全通过，530 项全等，含全部 120 个 latent。A15 完成 VAE 融合，独立解码 54.40 / 75.11 ms。双端核心单图另在 `artifacts/mp-matrix-v15` 全部通过。Vulkan 尾矩阵测试底层 Windows 软件乘加与硬件 FMA 有差异，保留失败的 `text-a14.log`。改用 FP64 计算乘积并逐项舍入 FP32 后 `text-a15.log` 通过，未放宽逐位断言。A15 工作区格式、clippy、测试、双端 mixed 通过。40 项开发工具测试通过。
+
+A12 重新启动三方，热中位 0.886 / 1.105 / 1.867 秒，详见[性能与适用范围](docs/performance-optimization.md)。当前应继续扩展模型、LoRA 和尺寸，复查显存、MLP、VAE，打包后用解压出的程序检查完整轨迹。依旧为 0.1.0-dev。
+
 ## 2027-01-01 混合精度 A12
 
 写入本节前 HEAD 为 `518bbd6`。A6 到 A12 的主线为双端分块 KV、混合 SDPA 归约、Qwen 旋转、带偏置的精确 FP32 投影和混合 MLP 不分段累加。详见[内核与性能](docs/performance-optimization.md)、[Forge 实测](docs/forge-precision.md)和[全部独立轨迹](docs/mixed-matrix.md)。

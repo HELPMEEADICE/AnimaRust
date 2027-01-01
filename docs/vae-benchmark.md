@@ -53,3 +53,8 @@ cargo build --release --locked -p anima-cli --example vae_bench
 ```
 
 [对照工具](../tools/check_mixed_vae.py)输出 `config.json`、`report.json`、`summary.csv`、`samples.csv` 及每个引擎的日志、首图、比较和完整样本。若任一后端失败，继续执行其余后端并在最后返回非零。目录为本地开发产物，不包含在运行库中。
+## A15 卷积与残差融合
+
+`tools/probe_vae_bias.py` 对真实的 `conv2` 和 `decoder.conv1` 注册钩子。输入与输出分别通过前文的 latent、模型和原始解码结果 SHA256 检查。在 `artifacts/mp/vae-bias-run1/results.json` 中，无偏置的 cuDNN 输出转 FP16 再加 FP16 偏置，两层分别有 65,536 和 1,572,864 个元素，均与 Forge 全等。固定 GEMM 的 FP32 累加结果，先加偏置再舍入分别差 14,646 和 369,786 个，先舍入再加偏置分别差 0 和 479 个。3×3 的剩余差异与卷积归约顺序有关。
+
+CUDA 和 Vulkan 在同一次调度中执行两次舍入，复用此算子处理残差，省去中间张量。Precise 保持原逻辑。A15 使用相同 latent 单独重复[两端各 14 次](benchmark/mp-vae-v15.csv)，原始目录为 `artifacts/mp-vae-v15`。CUDA 和 Vulkan 的热中位数为 54.40 和 75.11 ms，原测量为 58.28 和 91.98 ms。10 个热样本 P95 为 55.27 和 91.55 ms。VAE 相对 RMSE 为 0.001055 和 0.001036，RGB PSNR 为 62.27 和 62.35 dB。两端均通过原阈值，仍有性能差距。

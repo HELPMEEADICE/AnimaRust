@@ -5,7 +5,8 @@
 ## 混合精度与性能验收
 
 - [x] 隔离 Forge 的真实数据类型与内核追踪、双端原生 FP16 路径、单图自由采样矩阵、同 latent 的 VAE 回放、CUDA Event 与 Vulkan 时间戳分组。
-- [ ] 解决 [Auto 矩阵](docs/mixed-matrix.md) 超限，完成 BF16、量化 SageAttention 和与设备能力一致的精度选择。继续验证 LoRA、长提示和全部求解器，保留 Precise 原始阈值与逐步结果。
+- [x] 512² 标准版双端 5 组显式 FP16 回归，含单 LoRA。核心矩阵 550 个节点全部通过。
+- [ ] 扩展 [Auto 矩阵](docs/mixed-matrix.md)，完成 BF16、量化 SageAttention 和与设备能力一致的精度选择。继续验证 LoRA、长提示和全部求解器，保留 Precise 原始阈值与逐步结果。
 - [ ] 完成多分辨率、12/20/28 步、模型、低显存和连续生成的同精度矩阵，实测整图 CUDA Graph、VAE 隐式卷积、跨厂商协作矩阵和相应显存成本。性能目标仍待验收。
 
 ## 已建立的验收基线

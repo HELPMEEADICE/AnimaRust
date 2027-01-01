@@ -84,3 +84,18 @@ cargo build --release --locked -p anima-sampler --example benchmark_inputs
 | DPM++ 2M 单 LoRA | 0.033302 | 34.35 | 0.031649 | 34.69 |
 
 CUDA 前四组各 53 项逐字节相同，包含全部 28 块和 12 步，剩余 VAE、RGB 均通过。Vulkan 两种 Euler 通过。其余四组第 11、12 步超限。单 LoRA 的差异从条件之后开始。A12 的测试不验证 BF16/SageAttention、量化、长提示、多尺寸或其他 GPU。
+## A14 与 A15
+
+A14 用已实测的 Vulkan 文本 FP32 分段更新替代逐列单累加器。两端的离线 LoRA 都先计算 FP32 矩阵增量，再乘系数，舍入到 FP16 并加回独立的 FP16 临时权重。多个适配器按请求顺序依次写回这份临时权重，原始模型保持只读。合并后的 DiT 继续使用打包的半精度 MLP。运行时低秩分支仍是另一条路径。
+
+[完整 550 节点 CSV](benchmark/mp-matrix-v14.csv) 对应 `artifacts/mp-matrix-v14`。五组各两端，全部通过相同的原阈值。每组中 53 项逐字节相同，包含全部文本、条件、28 个块、正负预测和 12 个 latent。共计 530 项全等，20 项 VAE/RGB 通过误差阈值。数值列为完整 PNG 核验的 RGB PSNR，单位 dB。
+
+| 配置 | CUDA | Vulkan |
+|---|---:|---:|
+| DPM++ 2M 合批 | 60.89 | 60.91 |
+| DPM++ 2M 串行 | 60.84 | 60.76 |
+| Euler | 51.77 | 51.75 |
+| Euler A | 49.99 | 50.00 |
+| DPM++ 2M 单 LoRA | 61.60 | 61.64 |
+
+A15 在此基础上改进解码器。双端合批 DPM++ 2M [完整 110 节点](benchmark/mp-matrix-v15.csv) 都通过，另有[同一 latent 的独立复验](vae-benchmark.md)。这两轮都未更改 `tools/fp16-flow.json`。
