@@ -150,7 +150,7 @@ impl Plan {
                 "sampler": "fp32", "cfg": "two batched branches", "resolution": [512, 512],
                 "condition_rows": 512, "quantized": false, "quantization": null,
                 "fallback": null, "packed_mlp_kernel": null, "packed_gelu_col": false,
-                "memory_accounting": "Backend tracked live and peak plus current Sage resident bytes. Excludes Sage workspaces and temporary kernel allocations.",
+                "memory_accounting": "Backend tracked live and peak plus current Sage resident bytes. Includes both persistent Lt workspaces. Excludes transient Sage activations and kernel allocation peaks.",
                 "differences": "Experimental 28-block BF16 pipeline. VAE convolution and SDPA reduction order can differ from Forge."
             });
         }
