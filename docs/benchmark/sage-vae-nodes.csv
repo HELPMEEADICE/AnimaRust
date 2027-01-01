@@ -1,0 +1,347 @@
+version,index,name,origin,elements,status,method,differing,max_abs,first_hwc,status_before_05,method_before_05
+a39,0,conv2.in,live,65536,equal,raw,0,0,,,
+a39,1,conv2,live,65536,equal,raw,0,0,,,
+a39,2,decoder.conv1,live,1572864,different,raw,23,0.001953125,2 39 41,,
+a39,3,decoder.middle.0.residual.0,norm_replay,1572864,different,raw,19,0.0078125,2 39 41,,
+a39,4,decoder.middle.0.residual.1,live,1572864,different,raw,18,0.00390625,2 39 41,,
+a39,5,decoder.middle.0.residual.2,live,1572864,different,raw,611869,0.03125,0 0 0,,
+a39,6,decoder.middle.0.residual.3,norm_replay,1572864,different,raw,555971,0.0625,0 0 0,,
+a39,7,decoder.middle.0.residual.4,live,1572864,different,raw,537265,0.015625,0 0 0,,
+a39,8,decoder.middle.0.residual.6,live,1572864,different,raw,862953,0.0078125,0 0 0,,
+a39,9,decoder.middle.0,live,1572864,different,raw,608327,0.015625,0 0 0,,
+a39,10,decoder.middle.1.norm,live,1572864,different,raw,564862,0.03125,0 0 1,,
+a39,11,decoder.middle.1.to_qkv,live,4718592,different,raw,2483348,0.0625,0 0 1,,
+a39,12,decoder.middle.1.proj.in,live,1572864,different,raw,1021907,0.0234375,0 0 0,,
+a39,13,decoder.middle.1.proj,live,1572864,different,raw,749881,0.013671875,0 0 1,,
+a39,14,decoder.middle.1,live,1572864,different,raw,750901,0.0234375,0 0 1,,
+a39,15,decoder,live,786432,different,raw,381739,0.18115234375,0 0 0,,
+a41m7,0,conv2.in,live,65536,equal,raw,0,0,,,
+a41m7,1,conv2,live,65536,equal,raw,0,0,,,
+a41m7,2,decoder.conv1,live,1572864,different,raw,23,0.001953125,2 39 41,,
+a41m7,3,decoder.middle.0.residual.0,norm_replay,1572864,different,raw,19,0.0078125,2 39 41,,
+a41m7,4,decoder.middle.0.residual.1,live,1572864,different,raw,18,0.00390625,2 39 41,,
+a41m7,5,decoder.middle.0.residual.2,live,1572864,different,raw,611869,0.03125,0 0 0,,
+a41m7,6,decoder.middle.0.residual.3,norm_replay,1572864,different,raw,555971,0.0625,0 0 0,,
+a41m7,7,decoder.middle.0.residual.4,live,1572864,different,raw,537265,0.015625,0 0 0,,
+a41m7,8,decoder.middle.0.residual.6,live,1572864,different,raw,862953,0.0078125,0 0 0,,
+a41m7,9,decoder.middle.0,live,1572864,different,raw,608327,0.015625,0 0 0,,
+a41m7,10,decoder.middle.1.norm,live,1572864,different,raw,564862,0.03125,0 0 1,,
+a41m7,11,decoder.middle.1.to_qkv,live,4718592,different,raw,2483348,0.0625,0 0 1,,
+a41m7,12,decoder.middle.1.proj.in,live,1572864,different,raw,1021907,0.0234375,0 0 0,,
+a41m7,13,decoder.middle.1.proj,live,1572864,different,raw,749881,0.013671875,0 0 1,,
+a41m7,14,decoder.middle.1,live,1572864,different,raw,750901,0.0234375,0 0 1,,
+a41m7,15,decoder,live,786432,different,raw,381739,0.18115234375,0 0 0,,
+a41m0,0,conv2.in,live,65536,equal,raw,0,0,,,
+a41m0,1,conv2,live,65536,equal,raw,0,0,,,
+a41m0,2,decoder.conv1,live,1572864,different,raw,23,0.001953125,2 39 41,,
+a41m0,3,decoder.middle.0.residual.0,norm_replay,1572864,different,raw,19,0.0078125,2 39 41,,
+a41m0,4,decoder.middle.0.residual.1,live,1572864,different,raw,18,0.00390625,2 39 41,,
+a41m0,5,decoder.middle.0.residual.2,live,1572864,different,raw,4344,0.015625,0 1 66,,
+a41m0,6,decoder.middle.0.residual.3,norm_replay,1572864,different,raw,3583,0.03125,0 1 66,,
+a41m0,7,decoder.middle.0.residual.4,live,1572864,different,raw,3535,0.005859375,0 1 66,,
+a41m0,8,decoder.middle.0.residual.6,live,1572864,different,raw,54641,0.0078125,0 0 7,,
+a41m0,9,decoder.middle.0,live,1572864,different,raw,22222,0.015625,0 0 7,,
+a41m0,10,decoder.middle.1.norm,live,1572864,different,raw,21510,0.0234375,0 0 7,,
+a41m0,11,decoder.middle.1.to_qkv,live,4718592,different,raw,526410,0.0625,0 0 14,,
+a41m0,12,decoder.middle.1.proj.in,live,1572864,different,raw,471986,0.0078125,0 0 3,,
+a41m0,13,decoder.middle.1.proj,live,1572864,different,raw,335415,0.005859375,0 0 11,,
+a41m0,14,decoder.middle.1,live,1572864,different,raw,161074,0.015625,0 0 19,,
+a41m0,15,decoder,live,786432,different,raw,368991,0.2080078125,0 0 0,,
+a41m2,0,conv2.in,live,65536,equal,raw,0,0,,,
+a41m2,1,conv2,live,65536,equal,raw,0,0,,,
+a41m2,2,decoder.conv1,live,1572864,different,raw,23,0.001953125,2 39 41,,
+a41m2,3,decoder.middle.0.residual.0,norm_replay,1572864,different,raw,19,0.0078125,2 39 41,,
+a41m2,4,decoder.middle.0.residual.1,live,1572864,different,raw,18,0.00390625,2 39 41,,
+a41m2,5,decoder.middle.0.residual.2,live,1572864,different,raw,4344,0.015625,0 1 66,,
+a41m2,6,decoder.middle.0.residual.3,norm_replay,1572864,different,raw,3583,0.03125,0 1 66,,
+a41m2,7,decoder.middle.0.residual.4,live,1572864,different,raw,3535,0.005859375,0 1 66,,
+a41m2,8,decoder.middle.0.residual.6,live,1572864,different,raw,54641,0.0078125,0 0 7,,
+a41m2,9,decoder.middle.0,live,1572864,different,raw,22222,0.015625,0 0 7,,
+a41m2,10,decoder.middle.1.norm,live,1572864,different,raw,21510,0.0234375,0 0 7,,
+a41m2,11,decoder.middle.1.to_qkv,live,4718592,different,raw,526410,0.0625,0 0 14,,
+a41m2,12,decoder.middle.1.proj.in,live,1572864,different,raw,471986,0.0078125,0 0 3,,
+a41m2,13,decoder.middle.1.proj,live,1572864,different,raw,335415,0.005859375,0 0 11,,
+a41m2,14,decoder.middle.1,live,1572864,different,raw,161074,0.015625,0 0 19,,
+a41m2,15,decoder,live,786432,different,raw,368991,0.2080078125,0 0 0,,
+a42,0,conv2.in,live,65536,equal,raw,0,0,,,
+a42,1,conv2,live,65536,equal,raw,0,0,,,
+a42,2,decoder.conv1,live,1572864,equal,raw,0,0,,,
+a42,3,decoder.middle.0.residual.0,norm_replay,1572864,equal,raw,0,0,,,
+a42,4,decoder.middle.0.residual.1,live,1572864,equal,raw,0,0,,,
+a42,5,decoder.middle.0.residual.2,live,1572864,equal,raw,0,0,,,
+a42,6,decoder.middle.0.residual.3,norm_replay,1572864,equal,raw,0,0,,,
+a42,7,decoder.middle.0.residual.4,live,1572864,equal,raw,0,0,,,
+a42,8,decoder.middle.0.residual.6,live,1572864,equal,raw,0,0,,,
+a42,9,decoder.middle.0,live,1572864,equal,raw,0,0,,,
+a42,10,decoder.middle.1.norm,live,1572864,equal,raw,0,0,,,
+a42,11,decoder.middle.1.to_qkv,live,4718592,equal,raw,0,0,,,
+a42,12,decoder.middle.1.proj.in,live,1572864,different,raw,4853,0.0078125,0 0 379,,
+a42,13,decoder.middle.1.proj,live,1572864,different,raw,35285,0.00390625,0 0 4,,
+a42,14,decoder.middle.1,live,1572864,different,raw,13978,0.015625,0 0 53,,
+a42,15,decoder,live,786432,different,raw,363241,0.19140625,0 0 0,,
+a43,0,conv2.in,live,65536,equal,raw,0,0,,,
+a43,1,conv2,live,65536,equal,raw,0,0,,,
+a43,2,decoder.conv1,live,1572864,equal,raw,0,0,,,
+a43,3,decoder.middle.0.residual.0,norm_replay,1572864,equal,raw,0,0,,,
+a43,4,decoder.middle.0.residual.1,live,1572864,equal,raw,0,0,,,
+a43,5,decoder.middle.0.residual.2,live,1572864,equal,raw,0,0,,,
+a43,6,decoder.middle.0.residual.3,norm_replay,1572864,equal,raw,0,0,,,
+a43,7,decoder.middle.0.residual.4,live,1572864,equal,raw,0,0,,,
+a43,8,decoder.middle.0.residual.6,live,1572864,equal,raw,0,0,,,
+a43,9,decoder.middle.0,live,1572864,equal,raw,0,0,,,
+a43,10,decoder.middle.1.norm,live,1572864,equal,raw,0,0,,,
+a43,11,decoder.middle.1.to_qkv,live,4718592,equal,raw,0,0,,,
+a43,12,decoder.middle.1.proj.in,live,1572864,different,raw,16,0.000244140625,4 3 294,,
+a43,13,decoder.middle.1.proj,live,1572864,different,raw,36,0.0009765625,4 3 2,,
+a43,14,decoder.middle.1,live,1572864,different,raw,15,0.001953125,4 3 44,,
+a43,15,decoder,live,786432,different,raw,316559,0.1650390625,0 1 1,,
+a44,0,conv2.in,live,65536,equal,raw,0,0,,,
+a44,1,conv2,live,65536,equal,raw,0,0,,,
+a44,2,decoder.conv1,live,1572864,equal,raw,0,0,,,
+a44,3,decoder.middle.0.residual.0,norm_replay,1572864,equal,raw,0,0,,,
+a44,4,decoder.middle.0.residual.1,live,1572864,equal,raw,0,0,,,
+a44,5,decoder.middle.0.residual.2,live,1572864,equal,raw,0,0,,,
+a44,6,decoder.middle.0.residual.3,norm_replay,1572864,equal,raw,0,0,,,
+a44,7,decoder.middle.0.residual.4,live,1572864,equal,raw,0,0,,,
+a44,8,decoder.middle.0.residual.6,live,1572864,equal,raw,0,0,,,
+a44,9,decoder.middle.0,live,1572864,equal,raw,0,0,,,
+a44,10,decoder.middle.1.norm,live,1572864,equal,raw,0,0,,,
+a44,11,decoder.middle.1.to_qkv,live,4718592,equal,raw,0,0,,,
+a44,12,decoder.middle.1.proj.in,live,1572864,equal,raw,0,0,,,
+a44,13,decoder.middle.1.proj,live,1572864,equal,raw,0,0,,,
+a44,14,decoder.middle.1,live,1572864,equal,raw,0,0,,,
+a44,15,decoder,live,786432,different,raw,305781,0.115234375,0 1 1,,
+a45,0,conv2.in,live,65536,equal,raw,0,0,,equal,raw
+a45,1,conv2,live,65536,equal,raw,0,0,,equal,raw
+a45,2,decoder.conv1,live,1572864,equal,raw,0,0,,equal,raw
+a45,3,decoder.middle.0.residual.0,norm_replay,1572864,equal,raw,0,0,,equal,raw
+a45,4,decoder.middle.0.residual.1,live,1572864,equal,raw,0,0,,equal,raw
+a45,5,decoder.middle.0.residual.2,live,1572864,equal,raw,0,0,,equal,raw
+a45,6,decoder.middle.0.residual.3,norm_replay,1572864,equal,raw,0,0,,equal,raw
+a45,7,decoder.middle.0.residual.4,live,1572864,equal,raw,0,0,,equal,raw
+a45,8,decoder.middle.0.residual.6,live,1572864,equal,raw,0,0,,equal,raw
+a45,9,decoder.middle.0,live,1572864,equal,raw,0,0,,equal,raw
+a45,10,decoder.middle.1.norm,live,1572864,equal,raw,0,0,,equal,raw
+a45,11,decoder.middle.1.to_qkv,live,4718592,equal,raw,0,0,,equal,raw
+a45,12,decoder.middle.1.proj.in,live,1572864,equal,raw,0,0,,equal,raw
+a45,13,decoder.middle.1.proj,live,1572864,equal,raw,0,0,,equal,raw
+a45,14,decoder.middle.1,live,1572864,equal,raw,0,0,,equal,raw
+a45,15,decoder.middle.2.residual.0,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a45,16,decoder.middle.2.residual.1,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,17,decoder.middle.2.residual.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,18,decoder.middle.2.residual.3,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a45,19,decoder.middle.2.residual.4,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,20,decoder.middle.2.residual.6,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,21,decoder.middle.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,22,decoder.upsamples.0.residual.0,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a45,23,decoder.upsamples.0.residual.1,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,24,decoder.upsamples.0.residual.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,25,decoder.upsamples.0.residual.3,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a45,26,decoder.upsamples.0.residual.4,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,27,decoder.upsamples.0.residual.6,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,28,decoder.upsamples.0,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,29,decoder.upsamples.1.residual.0,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a45,30,decoder.upsamples.1.residual.1,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,31,decoder.upsamples.1.residual.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,32,decoder.upsamples.1.residual.3,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a45,33,decoder.upsamples.1.residual.4,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,34,decoder.upsamples.1.residual.6,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,35,decoder.upsamples.1,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,36,decoder.upsamples.2.residual.0,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a45,37,decoder.upsamples.2.residual.1,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,38,decoder.upsamples.2.residual.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,39,decoder.upsamples.2.residual.3,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a45,40,decoder.upsamples.2.residual.4,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,41,decoder.upsamples.2.residual.6,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,42,decoder.upsamples.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a45,43,decoder.upsamples.3.resample.1,live,3145728,equal,raw,0,0,,equal,raw
+a45,44,decoder.upsamples.3,live,3145728,equal,sha256,0,0,,equal,sha256
+a45,45,decoder.upsamples.4.residual.0,norm_replay,3145728,equal,sha256,0,0,,equal,sha256
+a45,46,decoder.upsamples.4.residual.1,live,3145728,equal,raw,0,0,,equal,raw
+a45,47,decoder.upsamples.4.residual.2,live,6291456,equal,raw,0,0,,equal,raw
+a45,48,decoder.upsamples.4.residual.3,norm_replay,6291456,equal,sha256,0,0,,equal,sha256
+a45,49,decoder.upsamples.4.residual.4,live,6291456,equal,raw,0,0,,equal,raw
+a45,50,decoder.upsamples.4.residual.6,live,6291456,equal,raw,0,0,,equal,raw
+a45,51,decoder.upsamples.4.shortcut,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,52,decoder.upsamples.4,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,53,decoder.upsamples.5.residual.0,norm_replay,6291456,equal,sha256,0,0,,equal,sha256
+a45,54,decoder.upsamples.5.residual.1,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,55,decoder.upsamples.5.residual.2,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,56,decoder.upsamples.5.residual.3,norm_replay,6291456,equal,sha256,0,0,,equal,sha256
+a45,57,decoder.upsamples.5.residual.4,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,58,decoder.upsamples.5.residual.6,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,59,decoder.upsamples.5,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,60,decoder.upsamples.6.residual.0,norm_replay,6291456,equal,sha256,0,0,,equal,sha256
+a45,61,decoder.upsamples.6.residual.1,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,62,decoder.upsamples.6.residual.2,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,63,decoder.upsamples.6.residual.3,norm_replay,6291456,equal,sha256,0,0,,equal,sha256
+a45,64,decoder.upsamples.6.residual.4,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,65,decoder.upsamples.6.residual.6,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,66,decoder.upsamples.6,live,6291456,equal,sha256,0,0,,equal,sha256
+a45,67,decoder.upsamples.7.resample.1,live,12582912,equal,assembled_decoder.upsamples.7,0,0,,equal,assembled_decoder.upsamples.7
+a45,68,decoder.upsamples.7,live,12582912,equal,sha256,0,0,,equal,sha256
+a45,69,decoder.upsamples.8.residual.0,norm_replay,12582912,equal,sha256,0,0,,equal,sha256
+a45,70,decoder.upsamples.8.residual.1,live,12582912,equal,raw,0,0,,equal,raw
+a45,71,decoder.upsamples.8.residual.2,live,12582912,equal,raw,0,0,,equal,raw
+a45,72,decoder.upsamples.8.residual.3,norm_replay,12582912,equal,sha256,0,0,,equal,sha256
+a45,73,decoder.upsamples.8.residual.4,live,12582912,equal,sha256,0,0,,equal,sha256
+a45,74,decoder.upsamples.8.residual.6,live,12582912,equal,sha256,0,0,,equal,sha256
+a45,75,decoder.upsamples.8,live,12582912,equal,sha256,0,0,,equal,sha256
+a45,76,decoder.upsamples.9.residual.0,norm_replay,12582912,equal,sha256,0,0,,equal,sha256
+a45,77,decoder.upsamples.9.residual.1,live,12582912,equal,sha256,0,0,,equal,sha256
+a45,78,decoder.upsamples.9.residual.2,live,12582912,equal,raw,0,0,,equal,sha256
+a45,79,decoder.upsamples.9.residual.3,norm_replay,12582912,different,raw,163,0.03125,5 203 0,different,sha256
+a45,80,decoder.upsamples.9.residual.4,live,12582912,different,raw,129,0.015625,5 203 0,different,sha256
+a45,81,decoder.upsamples.9.residual.6,live,12582912,different,sha256,,,,different,sha256
+a45,82,decoder.upsamples.9,live,12582912,different,sha256,,,,different,sha256
+a45,83,decoder.upsamples.10.residual.0,norm_replay,12582912,different,sha256,,,,different,sha256
+a45,84,decoder.upsamples.10.residual.1,live,12582912,different,sha256,,,,different,sha256
+a45,85,decoder.upsamples.10.residual.2,live,12582912,different,sha256,,,,different,sha256
+a45,86,decoder.upsamples.10.residual.3,norm_replay,12582912,different,sha256,,,,different,sha256
+a45,87,decoder.upsamples.10.residual.4,live,12582912,different,sha256,,,,different,sha256
+a45,88,decoder.upsamples.10.residual.6,live,12582912,different,sha256,,,,different,sha256
+a45,89,decoder.upsamples.10,live,12582912,different,sha256,,,,different,sha256
+a45,90,decoder.upsamples.11.resample.1,live,25165824,different,strips_cropped,3759,0.0078125,3 399 14,different,strips_cropped
+a45,91,decoder.upsamples.11,live,25165824,different,sha256,,,,different,sha256
+a45,92,decoder.upsamples.12.residual.0,norm_replay,25165824,different,strips_cropped,3388,0.03125,3 399 55,unverified,missing_raw_halos
+a45,93,decoder.upsamples.12.residual.1,live,25165824,different,strips_cropped,3139,0.01171875,3 399 55,unverified,missing_raw_halos
+a45,94,decoder.upsamples.12.residual.2,live,25165824,different,strips_cropped,14107,0.001953125,2 398 3,different,strips_cropped
+a45,95,decoder.upsamples.12.residual.3,norm_replay,25165824,different,strips_cropped,13661,0.03515625,2 398 84,different,strips_cropped
+a45,96,decoder.upsamples.12.residual.4,live,25165824,different,strips_cropped,12569,0.03125,2 398 84,different,strips_cropped
+a45,97,decoder.upsamples.12.residual.6,live,25165824,different,strips_cropped,19159,0.0078125,1 398 6,different,strips_cropped
+a45,98,decoder.upsamples.12,live,25165824,different,sha256,,,,different,sha256
+a45,99,decoder.upsamples.13.residual.0,norm_replay,25165824,different,strips_cropped,10946,0.046875,1 398 6,unverified,missing_raw_halos
+a45,100,decoder.upsamples.13.residual.1,live,25165824,different,strips_cropped,10356,0.015625,1 398 6,unverified,missing_raw_halos
+a45,101,decoder.upsamples.13.residual.2,live,25165824,different,strips_cropped,24979,0.002197265625,0 397 4,different,strips_cropped
+a45,102,decoder.upsamples.13.residual.3,norm_replay,25165824,different,strips_cropped,23676,0.1875,0 397 4,different,strips_cropped
+a45,103,decoder.upsamples.13.residual.4,live,25165824,different,strips_cropped,21286,0.2109375,0 397 4,different,strips_cropped
+a45,104,decoder.upsamples.13.residual.6,live,25165824,different,strips_cropped,34654,0.0625,0 395 9,different,strips_cropped
+a45,105,decoder.upsamples.13,live,25165824,different,sha256,,,,different,sha256
+a45,106,decoder.upsamples.14.residual.0,norm_replay,25165824,different,strips_cropped,25529,0.21875,0 395 14,unverified,missing_raw_halos
+a45,107,decoder.upsamples.14.residual.1,live,25165824,different,strips_cropped,24140,0.015625,0 395 14,unverified,missing_raw_halos
+a45,108,decoder.upsamples.14.residual.2,live,25165824,different,strips_cropped,34480,0.0048828125,0 394 9,different,strips_cropped
+a45,109,decoder.upsamples.14.residual.3,norm_replay,25165824,different,strips_cropped,32943,0.28125,0 394 9,different,strips_cropped
+a45,110,decoder.upsamples.14.residual.4,live,25165824,different,strips_cropped,29220,0.03125,0 394 9,different,strips_cropped
+a45,111,decoder.upsamples.14.residual.6,live,25165824,different,strips_cropped,36358,0.015625,0 393 0,different,strips_cropped
+a45,112,decoder.upsamples.14,live,25165824,different,sha256,,,,different,sha256
+a45,113,decoder.head.0,norm_replay,25165824,different,strips_cropped,27836,0.046875,0 393 0,unverified,missing_raw_halos
+a45,114,decoder.head.1,live,25165824,different,strips_cropped,24593,0.0234375,0 393 0,unverified,missing_raw_halos
+a45,115,decoder.head.2,live,786432,different,assembled_decoder,445,0.00390625,0 397 2,different,assembled_decoder
+a45,116,decoder,live,786432,different,raw,445,0.00390625,0 397 2,different,raw
+a46,0,conv2.in,live,65536,equal,raw,0,0,,equal,raw
+a46,1,conv2,live,65536,equal,raw,0,0,,equal,raw
+a46,2,decoder.conv1,live,1572864,equal,raw,0,0,,equal,raw
+a46,3,decoder.middle.0.residual.0,norm_replay,1572864,equal,raw,0,0,,equal,raw
+a46,4,decoder.middle.0.residual.1,live,1572864,equal,raw,0,0,,equal,raw
+a46,5,decoder.middle.0.residual.2,live,1572864,equal,raw,0,0,,equal,raw
+a46,6,decoder.middle.0.residual.3,norm_replay,1572864,equal,raw,0,0,,equal,raw
+a46,7,decoder.middle.0.residual.4,live,1572864,equal,raw,0,0,,equal,raw
+a46,8,decoder.middle.0.residual.6,live,1572864,equal,raw,0,0,,equal,raw
+a46,9,decoder.middle.0,live,1572864,equal,raw,0,0,,equal,raw
+a46,10,decoder.middle.1.norm,live,1572864,equal,raw,0,0,,equal,raw
+a46,11,decoder.middle.1.to_qkv,live,4718592,equal,raw,0,0,,equal,raw
+a46,12,decoder.middle.1.proj.in,live,1572864,equal,raw,0,0,,equal,raw
+a46,13,decoder.middle.1.proj,live,1572864,equal,raw,0,0,,equal,raw
+a46,14,decoder.middle.1,live,1572864,equal,raw,0,0,,equal,raw
+a46,15,decoder.middle.2.residual.0,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a46,16,decoder.middle.2.residual.1,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,17,decoder.middle.2.residual.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,18,decoder.middle.2.residual.3,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a46,19,decoder.middle.2.residual.4,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,20,decoder.middle.2.residual.6,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,21,decoder.middle.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,22,decoder.upsamples.0.residual.0,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a46,23,decoder.upsamples.0.residual.1,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,24,decoder.upsamples.0.residual.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,25,decoder.upsamples.0.residual.3,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a46,26,decoder.upsamples.0.residual.4,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,27,decoder.upsamples.0.residual.6,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,28,decoder.upsamples.0,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,29,decoder.upsamples.1.residual.0,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a46,30,decoder.upsamples.1.residual.1,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,31,decoder.upsamples.1.residual.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,32,decoder.upsamples.1.residual.3,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a46,33,decoder.upsamples.1.residual.4,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,34,decoder.upsamples.1.residual.6,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,35,decoder.upsamples.1,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,36,decoder.upsamples.2.residual.0,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a46,37,decoder.upsamples.2.residual.1,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,38,decoder.upsamples.2.residual.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,39,decoder.upsamples.2.residual.3,norm_replay,1572864,equal,sha256,0,0,,equal,sha256
+a46,40,decoder.upsamples.2.residual.4,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,41,decoder.upsamples.2.residual.6,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,42,decoder.upsamples.2,live,1572864,equal,sha256,0,0,,equal,sha256
+a46,43,decoder.upsamples.3.resample.1,live,3145728,equal,raw,0,0,,equal,raw
+a46,44,decoder.upsamples.3,live,3145728,equal,sha256,0,0,,equal,sha256
+a46,45,decoder.upsamples.4.residual.0,norm_replay,3145728,equal,sha256,0,0,,equal,sha256
+a46,46,decoder.upsamples.4.residual.1,live,3145728,equal,raw,0,0,,equal,raw
+a46,47,decoder.upsamples.4.residual.2,live,6291456,equal,raw,0,0,,equal,raw
+a46,48,decoder.upsamples.4.residual.3,norm_replay,6291456,equal,sha256,0,0,,equal,sha256
+a46,49,decoder.upsamples.4.residual.4,live,6291456,equal,raw,0,0,,equal,raw
+a46,50,decoder.upsamples.4.residual.6,live,6291456,equal,raw,0,0,,equal,raw
+a46,51,decoder.upsamples.4.shortcut,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,52,decoder.upsamples.4,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,53,decoder.upsamples.5.residual.0,norm_replay,6291456,equal,sha256,0,0,,equal,sha256
+a46,54,decoder.upsamples.5.residual.1,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,55,decoder.upsamples.5.residual.2,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,56,decoder.upsamples.5.residual.3,norm_replay,6291456,equal,sha256,0,0,,equal,sha256
+a46,57,decoder.upsamples.5.residual.4,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,58,decoder.upsamples.5.residual.6,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,59,decoder.upsamples.5,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,60,decoder.upsamples.6.residual.0,norm_replay,6291456,equal,sha256,0,0,,equal,sha256
+a46,61,decoder.upsamples.6.residual.1,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,62,decoder.upsamples.6.residual.2,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,63,decoder.upsamples.6.residual.3,norm_replay,6291456,equal,sha256,0,0,,equal,sha256
+a46,64,decoder.upsamples.6.residual.4,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,65,decoder.upsamples.6.residual.6,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,66,decoder.upsamples.6,live,6291456,equal,sha256,0,0,,equal,sha256
+a46,67,decoder.upsamples.7.resample.1,live,12582912,equal,assembled_decoder.upsamples.7,0,0,,equal,assembled_decoder.upsamples.7
+a46,68,decoder.upsamples.7,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,69,decoder.upsamples.8.residual.0,norm_replay,12582912,equal,sha256,0,0,,equal,sha256
+a46,70,decoder.upsamples.8.residual.1,live,12582912,equal,raw,0,0,,equal,raw
+a46,71,decoder.upsamples.8.residual.2,live,12582912,equal,raw,0,0,,equal,raw
+a46,72,decoder.upsamples.8.residual.3,norm_replay,12582912,equal,sha256,0,0,,equal,sha256
+a46,73,decoder.upsamples.8.residual.4,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,74,decoder.upsamples.8.residual.6,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,75,decoder.upsamples.8,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,76,decoder.upsamples.9.residual.0,norm_replay,12582912,equal,sha256,0,0,,equal,sha256
+a46,77,decoder.upsamples.9.residual.1,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,78,decoder.upsamples.9.residual.2,live,12582912,equal,raw,0,0,,equal,sha256
+a46,79,decoder.upsamples.9.residual.3,norm_replay,12582912,equal,raw,0,0,,equal,sha256
+a46,80,decoder.upsamples.9.residual.4,live,12582912,equal,raw,0,0,,equal,sha256
+a46,81,decoder.upsamples.9.residual.6,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,82,decoder.upsamples.9,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,83,decoder.upsamples.10.residual.0,norm_replay,12582912,equal,sha256,0,0,,equal,sha256
+a46,84,decoder.upsamples.10.residual.1,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,85,decoder.upsamples.10.residual.2,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,86,decoder.upsamples.10.residual.3,norm_replay,12582912,equal,sha256,0,0,,equal,sha256
+a46,87,decoder.upsamples.10.residual.4,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,88,decoder.upsamples.10.residual.6,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,89,decoder.upsamples.10,live,12582912,equal,sha256,0,0,,equal,sha256
+a46,90,decoder.upsamples.11.resample.1,live,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,91,decoder.upsamples.11,live,25165824,equal,sha256,0,0,,equal,sha256
+a46,92,decoder.upsamples.12.residual.0,norm_replay,25165824,equal,strips_cropped,0,0,,equal,strip_sha256
+a46,93,decoder.upsamples.12.residual.1,live,25165824,equal,strips_cropped,0,0,,equal,strip_sha256
+a46,94,decoder.upsamples.12.residual.2,live,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,95,decoder.upsamples.12.residual.3,norm_replay,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,96,decoder.upsamples.12.residual.4,live,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,97,decoder.upsamples.12.residual.6,live,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,98,decoder.upsamples.12,live,25165824,equal,sha256,0,0,,equal,sha256
+a46,99,decoder.upsamples.13.residual.0,norm_replay,25165824,equal,strips_cropped,0,0,,equal,strip_sha256
+a46,100,decoder.upsamples.13.residual.1,live,25165824,equal,strips_cropped,0,0,,equal,strip_sha256
+a46,101,decoder.upsamples.13.residual.2,live,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,102,decoder.upsamples.13.residual.3,norm_replay,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,103,decoder.upsamples.13.residual.4,live,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,104,decoder.upsamples.13.residual.6,live,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,105,decoder.upsamples.13,live,25165824,equal,sha256,0,0,,equal,sha256
+a46,106,decoder.upsamples.14.residual.0,norm_replay,25165824,equal,strips_cropped,0,0,,equal,strip_sha256
+a46,107,decoder.upsamples.14.residual.1,live,25165824,equal,strips_cropped,0,0,,equal,strip_sha256
+a46,108,decoder.upsamples.14.residual.2,live,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,109,decoder.upsamples.14.residual.3,norm_replay,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,110,decoder.upsamples.14.residual.4,live,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,111,decoder.upsamples.14.residual.6,live,25165824,equal,strips_cropped,0,0,,equal,strips_cropped
+a46,112,decoder.upsamples.14,live,25165824,equal,sha256,0,0,,equal,sha256
+a46,113,decoder.head.0,norm_replay,25165824,equal,strips_cropped,0,0,,equal,strip_sha256
+a46,114,decoder.head.1,live,25165824,equal,strips_cropped,0,0,,equal,strip_sha256
+a46,115,decoder.head.2,live,786432,equal,assembled_decoder,0,0,,equal,assembled_decoder
+a46,116,decoder,live,786432,equal,raw,0,0,,equal,raw
