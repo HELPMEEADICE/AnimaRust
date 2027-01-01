@@ -177,6 +177,20 @@ impl<B: Backend> Engine<B> {
                 !net.te().is_quantized() && !net.decoder().is_quantized(),
                 "SageAttention does not support quantized components"
             );
+            for key in net.dit.names().filter(|s| s.ends_with(".bias")) {
+                ensure!(
+                    ![
+                        "blocks.",
+                        "x_embedder.",
+                        "t_embedder.",
+                        "t_embedding_norm.",
+                        "final_layer."
+                    ]
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix)),
+                    "SageAttention does not implement DiT bias {key}"
+                );
+            }
             Some(net.gpu.sage_pipeline(model, vae.unwrap_or(model))?)
         } else {
             None
@@ -263,6 +277,10 @@ impl<B: Backend> Engine<B> {
             tokens.qwen.len() <= 32768 && tokens.t5.len() <= 32768,
             "prompt exceeds 32768 tokens"
         );
+        ensure!(
+            self.sage.is_none() || tokens.t5.len() <= 512,
+            "SageAttention supports at most 512 T5 tokens per prompt"
+        );
         let cond = self.net.encode(tokens, prefix)?;
         ensure!(
             self.sage.is_none() || (cond.rows, cond.cols) == (512, 1024),
@@ -283,6 +301,9 @@ impl<B: Backend> Engine<B> {
         negative: &str,
         trace: Option<&Path>,
     ) -> Result<[Vec<f32>; 2]> {
+        if self.sage.is_some() {
+            check_sage_trace(trace)?;
+        }
         let previous = std::mem::replace(&mut self.net.trace.0, trace.map(Path::to_owned));
         let batch = std::mem::replace(&mut self.net.cfg_batch, 1);
         let result = (|| {
@@ -371,6 +392,7 @@ impl<B: Backend> Engine<B> {
             "invalid steps, CFG or shift"
         );
         if self.sage.is_some() {
+            check_sage_trace(req.trace.as_deref())?;
             ensure!(
                 (w, h) == (512, 512),
                 "SageAttention requires 512x512 images"
@@ -570,5 +592,42 @@ impl<B: Backend> Engine<B> {
                 peak,
             },
         })
+    }
+}
+
+// The shared text path writes before the native DiT checks create_new.
+// Reject old results up front so they cannot become a mixture of two runs.
+fn check_sage_trace(trace: Option<&Path>) -> Result<()> {
+    if let Some(dir) = trace {
+        std::fs::create_dir_all(dir)?;
+        ensure!(
+            std::fs::read_dir(dir)?.next().transpose()?.is_none(),
+            "Sage trace requires an empty directory: {}",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod sage_trace_tests {
+    use super::*;
+    #[test]
+    fn reject_populated_sage_trace_before_text_writes() -> Result<()> {
+        let folder = std::env::temp_dir().join(format!(
+            "anima-sage-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir(&folder)?;
+        check_sage_trace(Some(&folder))?;
+        let old = folder.join("text.bin");
+        std::fs::write(&old, b"original")?;
+        assert!(check_sage_trace(Some(&folder)).is_err());
+        assert_eq!(std::fs::read(&old)?, b"original");
+        std::fs::remove_file(old)?;
+        std::fs::remove_dir(folder)?;
+        Ok(())
     }
 }
