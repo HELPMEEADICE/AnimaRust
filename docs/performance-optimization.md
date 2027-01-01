@@ -164,3 +164,9 @@ A37 (`92b769a`) 深入原生 Sage 分支，`ANIMA_PROFILE` 支持按步拆分自
 [四轮整图对照](benchmark/sage-inplace-a49.csv)沿用标准版 512²、12 步、DPM++ 2M Normal、CFG 4、显式 Sage、高显存，依次运行 A48、A49、A49、A48。每个独立进程先生成首张，再预热三张，计时十张。中位耗时依次为 776.557、751.123、755.618、786.279 ms。每一对互换顺序后都有收益，四份首图 PNG 的 SHA256 相同。原始数据在 `artifacts/mp/large/bench-sage-{a48b,a49b,a49c,a48c}`。不与 Forge 的独立进程测试混算。
 
 完整首步固定输入检查的 97 个比位结果、62 组 Sage 算子形状和三种采样器的 165 个自由采样节点全部逐字节一致。分别见 `artifacts/mp/block-a49.log`、`artifacts/mp/sage-check-07`、`artifacts/mp/large/sage-matrix-a49`。单独采集的 `profile-sage-a49.json` 第二张 GPU 区间合计 734.51 ms，前三位为 MLP 283.84、自注意力投影 111.06、自注意力 59.26 ms。
+
+## A49 Vulkan 合并 MLP 第一层和 GELU
+
+基于同一 `v49.exe` 在 RTX 4080 SUPER 上只切换 `ANIMA_VK_FUSED_GELU`。标准版 512²、DPM++ 2M Normal、12 步、CFG 4、CPU 种子、显式 FP16、高显存。第二张的 Vulkan 时间戳中，336 次投影与 336 次 GELU 分别用时 212.11 和 51.49 ms。融合为 336 次 `gelu128` 后用时 213.60 ms。其他投影也出现波动，设备区间总和从 1374.83 增至 1393.12 ms。原始记录为 `artifacts/mp/profile-sage-vk49-{off,on}.json`，文件名沿用测试目录前缀，实际后端为 Vulkan。
+
+另在关闭时间戳后分进程执行，每次首图后预热三张，记录十张。[四轮热运行中位数](benchmark/vulkan-gelu-a49.csv)按关、开、开、关为 1612.370、1557.843、1580.718、1653.714 ms，两对分别缩短 54.53、73.00 ms，四轮首图 PNG 相同。分配池计入的峰值未变。原始结果为 `artifacts/mp/large/bench-sage-vk49abba-*`。设备限定和逐位验证见 [Vulkan](vulkan.md)。没有用这组 FP16 时间与 Forge 默认 BF16 相除。

@@ -4,6 +4,8 @@
 
 ### 混合精度开发版
 
+- RTX 4080 SUPER 的 Vulkan 混合路径融合稠密 MLP 投影与 GELU，保留两次半精度舍入。五种矩阵尺寸通过原始 FP16 比位，对照见 [Vulkan](docs/vulkan.md)。
+
 - SM89 Sage 复用激活、调制与残差缓冲，按需写出归一化跟踪值。[四轮实测](docs/performance-optimization.md)显示 512² 的两对热运行中位数各缩短 25.43 和 30.66 ms。
 
 - Auto 对符合条件的 SM89 标准版请求自动选用 BF16/Sage，跨步保留量化 K/V，支持下一次请求重新决策。保留 `--attention fp16` 与独立 Precise 路径。9 组独立采样的 567 个节点逐字节一致。

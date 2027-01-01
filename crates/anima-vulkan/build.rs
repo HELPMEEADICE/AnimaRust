@@ -26,6 +26,9 @@ fn main() {
     let round_path = source_dir.join("round.glsl");
     println!("cargo:rerun-if-changed={}", round_path.display());
     let round = fs::read_to_string(round_path).unwrap();
+    let gelu_path = source_dir.join("gelu.glsl");
+    println!("cargo:rerun-if-changed={}", gelu_path.display());
+    let gelu = fs::read_to_string(gelu_path).unwrap();
     for name in [
         "point",
         "packed_point",
@@ -49,6 +52,7 @@ fn main() {
         "gemv",
         "cooperative",
         "cooperative128",
+        "gelu128",
         "patch68",
         "attention",
         "causal_short",
@@ -75,6 +79,8 @@ fn main() {
             "stream.comp".to_owned()
         } else if name == "packed_vae96" {
             "cooperative.comp".to_owned()
+        } else if name == "gelu128" {
+            "cooperative128.comp".to_owned()
         } else if let Some(original) = name.strip_prefix("packed_") {
             format!("{original}.comp")
         } else if name == "patch68" {
@@ -109,6 +115,8 @@ fn main() {
                 )
                 .replace("VAE_96", if name == "packed_vae96" { "1" } else { "0" })
                 .replace("PATCH_INPUT", if name == "patch68" { "1" } else { "0" })
+                .replace("GELU_VARIANT", if name == "gelu128" { "1" } else { "0" })
+                .replace(r#"#include "gelu.glsl""#, &gelu)
                 .replace(r#"#include "math.glsl""#, &math)
                 .replace(r#"#include "round.glsl""#, &round)
                 .replace(r#"#include "weights.glsl""#, &weights),

@@ -18,6 +18,104 @@ fn gemm128_shape(m: usize, n: usize, k: usize) -> bool {
         && k.is_multiple_of(32)
 }
 
+// Only full, unsplit 128x128 DiT expansion tiles. Both CFG branches
+// are already present in M. The model requests GemmGelu only when all
+// weights are dense and neither bias nor online deltas are pending.
+fn gelu128_shape(m: usize, n: usize, k: usize) -> bool {
+    matches!(m, 512 | 768 | 1024 | 1536 | 2048) && (n, k) == (8192, 2048)
+}
+
+#[test]
+fn gelu128_requires_complete_dit_expansion_tiles() {
+    for m in [512, 768, 1024, 1536, 2048] {
+        assert!(gelu128_shape(m, 8192, 2048) && gemm128_shape(m, 8192, 2048));
+    }
+    for m in [0, 384, 511, 513, 687, 781, 2049] {
+        assert!(!gelu128_shape(m, 8192, 2048));
+    }
+    assert!(!gelu128_shape(2048, 2048, 8192));
+    assert!(!gelu128_shape(2048, 8192, 1024));
+}
+
+#[test]
+#[ignore = "requires Vulkan NVIDIA cooperative matrices, opt in with ANIMA_VK_FUSED_GELU=1 outside 0x2702"]
+fn gelu128_matches_separate_half_bits() -> Result<()> {
+    // Read raw words instead of multiplying by an identity: a second GEMM
+    // would obscure negative zero and could hide subnormal differences.
+    fn words(gpu: &Vulkan, data: &Buf) -> Result<Vec<u16>> {
+        gpu.check(data)?;
+        let bytes = data.0.len as u64 * 2;
+        ensure!(data.0.kind == Kind::Half && data.0.data.size == bytes);
+        let transfer = std::rc::Rc::new(
+            gpu.device
+                .allocate(bytes, gpu_allocator::MemoryLocation::GpuToCpu)?,
+        );
+        gpu.queue.borrow_mut().copy(
+            &data.0.data,
+            &transfer,
+            0,
+            bytes,
+            crate::queue::CopyKind::Download,
+        )?;
+        gpu.sync()?;
+        let mapped = transfer
+            .alloc
+            .as_ref()
+            .and_then(|a| a.mapped_slice())
+            .context("unmapped FP16 test transfer")?;
+        Ok(
+            bytemuck::try_cast_slice::<_, u16>(&mapped[..bytes as usize])
+                .map_err(|_| anyhow::anyhow!("unaligned FP16 test transfer"))?
+                .to_vec(),
+        )
+    }
+    fn signal(i: usize) -> f32 {
+        let x = (i as u32).wrapping_mul(0x9e37_79b9);
+        let h = (x ^ (x >> 16)).wrapping_mul(0x85eb_ca6b);
+        (h as i32 >> 16) as f32 / 32768.
+    }
+    let gpu = Vulkan::with_precision(0, false)?;
+    if !gpu.device.fused_gelu {
+        eprintln!("SKIP gelu128: device unsupported or ANIMA_VK_FUSED_GELU=1 absent");
+        return Ok(());
+    }
+    let (n, k) = (8192, 2048);
+    let mut weights = (0..n * k)
+        .map(|i| f16::from_f32(signal(i + 701) / 8.))
+        .collect::<Vec<_>>();
+    // Identity, halfway rounding and signed near-zero values, alongside
+    // dense products that span every fragment of the reduction.
+    weights[..5 * k].fill(f16::ZERO);
+    weights[0] = f16::ONE;
+    weights[k] = f16::ONE;
+    weights[k + 1] = f16::from_f32(1. / 2048.);
+    weights[3 * k - 1] = f16::ONE;
+    weights[4 * k - 1] = f16::from_f32(0.5);
+    weights[5 * k - 1] = f16::NEG_ONE;
+    let w = gpu.weight(&weights)?;
+    let mut input = (0..2048 * k).map(signal).collect::<Vec<_>>();
+    for (i, row) in input.chunks_exact_mut(k).enumerate() {
+        row[0] = [1., -1., 1.418, -1.418, 5.656, -5.656, 0., -0.][i % 8];
+        row[1] = 1.;
+        row[k - 1] = f16::from_bits(1 + (i % 1024) as u16).to_f32();
+    }
+    for m in [512, 768, 1024, 1536, 2048] {
+        let x = gpu.upload(&input[..m * k])?;
+        let args = [&x, &w];
+        let y = gpu.run(Op::Gemm { m, n, k }, &args, m * n)?;
+        let separate = gpu.run(Op::HalfGelu, &[&y], m * n)?;
+        let fused = gpu.run(Op::GemmGelu { m, n, k }, &args, m * n)?;
+        let expected = words(&gpu, &separate)?;
+        let actual = words(&gpu, &fused)?;
+        ensure!(actual.len() == m * n && expected.len() == m * n && expected[0] != 0);
+        for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "M={m} at ({}, {}): {a:04x} vs {b:04x}", i / n, i % n);
+        }
+        eprintln!("gelu128 M={m}: {} FP16 words matched", actual.len());
+    }
+    Ok(())
+}
+
 #[test]
 fn gemm128_requires_complete_large_tiles() {
     assert!(gemm128_shape(512, 640, 96));
@@ -230,7 +328,9 @@ impl Backend for Vulkan {
             } else {
                 "FP32 GEMM"
             },
-            packed_mlp: if self.device.gemm128 {
+            packed_mlp: if self.device.fused_gelu {
+                "cooperative 128x128, fused GELU for dense [512|768|1024|1536|2048,8192,2048], FP32 accumulation and FP16 stores"
+            } else if self.device.gemm128 {
                 "packed cooperative 128x128 where aligned"
             } else if coop {
                 "packed cooperative 64x64 where aligned"
@@ -465,6 +565,18 @@ impl Backend for Vulkan {
             other => other,
         };
         if let GemmGelu { m, n, k } = op {
+            if self.device.fused_gelu && gelu128_shape(m, n, k) {
+                let out = self.pool.get(&self.device, len, Kind::Half)?;
+                self.queue.borrow_mut().dispatch(
+                    "gelu128",
+                    include_bytes!(concat!(env!("OUT_DIR"), "/gelu128.spv")),
+                    &[&out.0.data, &args[0].0.data, &args[1].0.data],
+                    &[m as u32, n as u32, k as u32, 0, 0, 0, 0, 0],
+                    [(n / 128) as u32, (m / 128) as u32, 1],
+                    Some(op),
+                )?;
+                return Ok(out);
+            }
             // Preserve the cooperative/SIMT dispatch and the explicit FP16
             // rounding point in the existing packed GELU shader.
             let y = self.run(Gemm { m, n, k }, args, len)?;

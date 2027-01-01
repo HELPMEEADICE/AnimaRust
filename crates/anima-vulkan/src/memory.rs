@@ -21,7 +21,7 @@ struct Instance {
 }
 
 impl Instance {
-    fn supports_matrix(&self, gpu: vk::PhysicalDevice) -> Result<(bool, bool)> {
+    fn supports_matrix(&self, gpu: vk::PhysicalDevice) -> Result<(bool, bool, bool)> {
         use vk::ComponentTypeKHR as Component;
         let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut half = vk::PhysicalDeviceShaderFloat16Int8Features::default();
@@ -62,19 +62,23 @@ impl Instance {
             && stages
                 .cooperative_matrix_supported_stages
                 .contains(vk::ShaderStageFlags::COMPUTE);
-        let has = |dimensions| {
+        let has = |dimensions, accumulator| {
             enabled
                 && shapes.iter().any(|shape| {
                     shape.scope == vk::ScopeKHR::SUBGROUP
                         && (shape.m_size, shape.n_size, shape.k_size) == dimensions
                         && shape.a_type == Component::FLOAT16
                         && shape.b_type == Component::FLOAT16
-                        && shape.c_type == Component::FLOAT32
-                        && shape.result_type == Component::FLOAT32
+                        && shape.c_type == accumulator
+                        && shape.result_type == accumulator
                         && shape.saturating_accumulation == vk::FALSE
                 })
         };
-        Ok((has((16, 16, 16)), has((16, 8, 8))))
+        Ok((
+            has((16, 16, 16), Component::FLOAT32),
+            has((16, 8, 8), Component::FLOAT32),
+            has((16, 16, 16), Component::FLOAT16),
+        ))
     }
 
     fn new() -> Result<Self> {
@@ -142,6 +146,7 @@ pub(crate) struct Device {
     pub wide_subgroup32: bool,
     pub cooperative: bool,
     pub gemm128: bool,
+    pub fused_gelu: bool,
     pub shuffle: bool,
     pub stream_attention: bool,
     pub sdpa64: bool,
@@ -212,14 +217,14 @@ impl Device {
             ash::khr::vulkan_memory_model::NAME,
         ];
         let portable = std::env::var_os("ANIMA_VULKAN_PORTABLE").is_some_and(|v| v == "1");
-        let (cooperative, matrix_8) = if !portable
+        let (cooperative, matrix_8, half_store) = if !portable
             && (props.vendor_id == 0x10de || cfg!(feature = "cooperative-matrix"))
             && subgroup32
             && matrix_extensions.iter().all(|&name| has(name))
         {
             instance.supports_matrix(gpu)?
         } else {
-            (false, false)
+            (false, false, false)
         };
         let shuffle = cooperative
             && subgroup
@@ -228,6 +233,29 @@ impl Device {
         let available =
             shuffle && matrix_8 && props.limits.max_compute_shared_memory_size >= 20 * 1024;
         let precise = requested.unwrap_or(available);
+        // 256 threads are checked on entry. Cooperative implies a 32-lane
+        // subgroup and 16x16x16 FP16/FP32 support. Each operand reserves
+        // 128 rows of five padded uvec4 elements.
+        let gemm128 = cooperative
+            && !precise
+            && props.limits.max_compute_shared_memory_size >= 2 * 128 * 5 * 16
+            && props.vendor_id == 0x10de
+            && std::env::var_os("ANIMA_VULKAN_GEMM128").is_none_or(|v| v != "0");
+        // GELU converts the final FP32 fragment into a 16x16 FP16
+        // accumulator for storage. The MMA instructions still use FP32.
+        // Default only on the measured RTX 4080 SUPER. Other NVIDIA
+        // devices can opt into the same capability-checked path.
+        let request_gelu = std::env::var_os("ANIMA_VK_FUSED_GELU");
+        let fused_gelu = gemm128
+            && half_store
+            && request_gelu
+                .as_ref()
+                .map_or(props.device_id == 0x2702, |v| v == "1");
+        if request_gelu.is_some_and(|v| v == "1") {
+            eprintln!(
+                "Vulkan ANIMA_VK_FUSED_GELU=1: enabled={fused_gelu}, gemm128={gemm128}, FP16 fragment store={half_store}"
+            );
+        }
         ensure!(
             !precise || available,
             "precise Vulkan mode requires 32-lane subgroups with shuffle, 16x16x16 and 16x8x8 FP16 cooperative matrices with FP32 accumulators, and 20 KiB shared memory"
@@ -260,14 +288,8 @@ impl Device {
             // with the unrolled arithmetic shader. Use workgroup sums there.
             wide_subgroup32: subgroup32 && props.vendor_id != 0x8086,
             cooperative,
-            // 256 threads are checked on entry. Cooperative implies a
-            // 32-lane subgroup and 16x16x16 FP16/FP32 support. Each
-            // operand reserves 128 rows of five padded uvec4 elements.
-            gemm128: cooperative
-                && !precise
-                && props.limits.max_compute_shared_memory_size >= 2 * 128 * 5 * 16
-                && props.vendor_id == 0x10de
-                && std::env::var_os("ANIMA_VULKAN_GEMM128").is_none_or(|v| v != "0"),
+            gemm128,
+            fused_gelu,
             // The zero-stride cooperative broadcast is validated on NVIDIA.
             // Other vendors retain the shared-memory implementation.
             stream_attention: shuffle

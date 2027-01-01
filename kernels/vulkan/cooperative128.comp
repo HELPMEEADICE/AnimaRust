@@ -8,7 +8,11 @@
 // Dense and unsplit only. The host validates exact 128x128 output tiles,
 // K divisible by 32, 32-lane subgroups and 20 KiB of workgroup storage.
 layout(local_size_x=256) in;
+#if GELU_VARIANT
+layout(binding=0,std430) writeonly buffer Output { uvec4 packedOut[]; };
+#else
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+#endif
 #if PACKED_VARIANT
 layout(binding=1,std430) readonly buffer X { uvec4 packedX[]; };
 #else
@@ -23,6 +27,24 @@ shared uvec4 lhs[128*5], rhs[128*5];
 #define A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
 #define B coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
 #define C coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+
+#if GELU_VARIANT
+#include "round.glsl"
+#include "gelu.glsl"
+#define H coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+// MMA is always FP32-accumulating. Only the final store uses a half
+// fragment. The two binary16 boundaries match packed_point and require
+// no assumptions about the ordering of fragment elements across lanes.
+void store_gelu(C tile, uint start) {
+    for(uint i=0;i<tile.length();i++) {
+        float v=half_round(tile[i]);
+        float u=v*0.7071067811865475;
+        tile[i]=half_round(0.5*v*(1.0+accurate_erf(u)));
+    }
+    H result=H(tile);
+    coopMatStore(result,packedOut,start/8,n/8,gl_CooperativeMatrixLayoutRowMajor);
+}
+#endif
 
 void main(){
     uint r0=gl_WorkGroupID.y*128, c0=gl_WorkGroupID.x*128;
@@ -69,6 +91,16 @@ void main(){
         barrier();
     }
     uint r=r0+subr, c=c0+subc;
+#if GELU_VARIANT
+    store_gelu(c00,r*n+c);
+    store_gelu(c01,r*n+c+16);
+    store_gelu(c10,(r+16)*n+c);
+    store_gelu(c11,(r+16)*n+c+16);
+    store_gelu(c20,(r+32)*n+c);
+    store_gelu(c21,(r+32)*n+c+16);
+    store_gelu(c30,(r+48)*n+c);
+    store_gelu(c31,(r+48)*n+c+16);
+#else
     coopMatStore(c00,dst,r*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
     coopMatStore(c01,dst,r*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
     coopMatStore(c10,dst,(r+16)*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
@@ -77,4 +109,5 @@ void main(){
     coopMatStore(c21,dst,(r+32)*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
     coopMatStore(c30,dst,(r+48)*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
     coopMatStore(c31,dst,(r+48)*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
+#endif
 }
