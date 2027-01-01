@@ -19,7 +19,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from forge_bench import FILES, NEGATIVE, PROMPT, isolate
+from forge_bench import FILES, NEGATIVE, PROMPT, isolate, worker_command
 from benchmark_report import SOLVERS
 
 GPU_FIELDS = ("timestamp,name,uuid,driver_version,memory.used,memory.total,temperature.gpu,"
@@ -171,6 +171,8 @@ def native_command(c, backend, count, directory):
         command.append("--serial-cfg")
     if c["noise"]:
         command.extend(("--noise", c["noise"]))
+    if c.get("paired_requests"):
+        command.extend(("--benchmark-rgb-dir", str(directory / "rgb")))
     return command
 
 
@@ -378,6 +380,8 @@ def verify_previous(c):
     old = previous["config"]
     if "forge" not in old["engines"] or old.get("forge_results"):
         raise ValueError("Use the original Forge results directory")
+    if old.get("paired_requests") or c.get("paired_requests"):
+        raise ValueError("Paired request runs require fresh workers on both sides")
     if old.get("save_images", False) != c.get("save_images", False):
         raise ValueError("Do not combine image captures and timed benchmarks")
     for key in ("forge", "files", "lora", "prompt", "negative", "rng", "noise", "seed",
@@ -483,6 +487,142 @@ def pixel_checks(c, processes):
     return checks
 
 
+def check_request_config(c):
+    check_sage_config(c, automatic=True)
+    if (set(c["engines"]) != {"forge", "cuda"} or c["attention"] not in (None, "auto")
+            or c["solver"] != "dpmpp-2m" or c["steps"] != 12 or c["cfg"] != 4 or c["shift"] != 1
+            or c["noise"] or c["rng"] != "CPU" or not c["inputs"] or c["forge_results"]
+            or not c["prompt"] or not c["negative"] or c["prompt"] == c["negative"]
+            or c["smoke"] or c["save_images"]):
+        raise ValueError("--paired-requests needs fresh Forge and CUDA Auto, distinct prompts, CPU RNG, "
+                         "--inputs, 12-step DPM++ 2M, CFG 4, shift 1, no injection, smoke or PNG capture")
+
+
+def request_records(c, out, processes, errors):
+    """Bind measured calls to the original worker commands, models and process order."""
+    records, commands = {}, []
+    previous_end = 0
+    for (engine, launch, count), proc in zip(runs(c), processes, strict=True):
+        folder = out / f"{engine}-{launch}"
+        command = json.loads((folder / "launch.json").read_bytes())
+        commands.append(dict(engine=engine, launch=launch, **command))
+        if ((proc["engine"], proc["launch"]) != (engine, launch) or proc["started_ns"] < previous_end
+                or proc["warnings"] or proc["returncode"]):
+            errors.append(f"{folder.name}: overlapping, unexpected or incomplete process")
+        previous_end = proc["started_ns"] + round(proc["process_s"] * 1e9)
+        with (folder / "gpu.csv").open(encoding="utf-8") as file:
+            samples = list(csv.DictReader(file))
+        if not samples or any(s[k] != c["gpu"][k] for s in samples for k in ("uuid", "driver_version")):
+            errors.append(f"{folder.name}: GPU or driver mismatch")
+        raw = json.loads((folder / "results.json").read_bytes())
+        if engine == "forge":
+            expected = worker_command(Path(c["forge"]), folder, count, False, c["solver"],
+                                      worker_script=HERE / "precision_bench_forge.py",
+                                      extra_args=["--config", str(out / "config.json")])
+            commands[-1]["webui_argv"] = raw.get("webui_argv")
+            jobs = raw["images"]
+            if (raw.get("persistent_cond_cache") is not True or not raw.get("webui_argv")
+                    or raw["precision"]["dit"] != {"torch.bfloat16": 1_956_405_248}
+                    or raw.get("function") != "sample_dpmpp_2m"):
+                errors.append(f"{folder.name}: expected standard Forge, DPM++ 2M and persistent conditions")
+        else:
+            expected = native_command(c, engine, count, folder)
+            jobs = raw
+            plan = proc["precision"]
+            if (plan.get("sage") is not True or type(plan.get("dit_blocks")) is not int
+                    or plan["dit_blocks"] != 28):
+                errors.append(f"{folder.name}: expected the 28-block SM89 Sage route")
+        if command["argv"] != expected:
+            errors.append(f"{folder.name}: unexpected command")
+        if {p.name for p in (folder / "rgb").glob("*")} != {f"{i}.rgb" for i in range(count)}:
+            errors.append(f"{folder.name}: unexpected raw RGB files")
+        records[engine, launch] = folder, jobs, proc["first_rgb_sha256"]
+    return records, commands
+
+
+def request_report(c, out, processes, checks, inputs):
+    """Compare only complete groups. Retain all paired observations on a failed audit."""
+    import numpy as np
+    from compare import check, metrics
+
+    limits = HERE / "fp16-flow.json"
+    thresholds = json.loads(limits.read_bytes())
+    errors, pairs = [], []
+    if not inputs or inputs["errors"] or len(inputs["noise_sha256"]) != c["hot"] + c["warmup"] + 1:
+        errors.append("Missing or mismatched sampler grid or RNG replay")
+    if len(checks) != c["cold"] or any(item["errors"] for item in checks):
+        errors.append("First PNG checks did not all pass")
+    if json.loads((out / "config.json").read_bytes()) != c:
+        errors.append("Driver config changed during the run")
+    for name, digest in c["sha256"].items():
+        if sha256(Path(name)) != digest:
+            errors.append(f"Changed benchmark input: {name}")
+    records, commands = request_records(c, out, processes, errors)
+    for launch in range(1, c["cold"] + 1):
+        count = 1 if launch < c["cold"] else 1 + c["warmup"] + c["hot"]
+        for i in range(count):
+            seed = c["seed"] + i
+            phase = "cold" if not i else "warmup" if i <= c["warmup"] else "hot"
+            row = dict(launch=launch, index=i, seed=seed, phase=phase)
+            problems, rgb = [], {}
+            for engine in ("forge", "cuda"):
+                folder, jobs, first = records[engine, launch]
+                job = jobs[i]
+                seconds, hits = job.get("request_rgb_s"), job.get("condition_cache_hits")
+                row[engine + "_request_rgb_s"] = seconds
+                row[engine + "_condition_cache_hits"] = hits
+                row[engine + "_rgb_sha256"] = None
+                if (job["seed"] != seed or type(seconds) not in (int, float)
+                        or not 0 < seconds <= job["inference_s"]):
+                    problems.append(f"{engine} invalid seed or request timing")
+                if type(hits) is not int or hits != (2 if i else 0):
+                    problems.append(f"{engine} unexpected condition cache hits")
+                if engine == "forge":
+                    prefix = c["prompt"] + "\nNegative prompt: " + c["negative"] + "\n"
+                    if not job["infotext"].startswith(prefix):
+                        problems.append("Forge prompt changed")
+                try:
+                    data = (folder / "rgb" / f"{i}.rgb").read_bytes()
+                    rgb[engine] = np.frombuffer(data, dtype=np.uint8).reshape(c["height"], c["width"], 3)
+                    digest = row[engine + "_rgb_sha256"] = hashlib.sha256(data).hexdigest()
+                    if (not i and digest != first) or (engine == "forge" and digest != job["rgb_sha256"]):
+                        problems.append(f"{engine} RGB differs from the recorded image")
+                except (OSError, ValueError) as exc:
+                    problems.append(f"{engine} RGB unavailable: {exc}")
+            values, outside = {}, []
+            if len(rgb) == 2:
+                values = metrics(rgb["forge"], rgb["cuda"], image=True)
+                outside = check("rgb", values, thresholds)
+                problems.extend(outside)
+            row.update(rgb_passed=bool(values) and not outside,
+                       rgb_exact=len(rgb) == 2 and row["forge_rgb_sha256"] == row["cuda_rgb_sha256"])
+            if not row["rgb_exact"]:
+                problems.append("RGB bytes differ or are unavailable")
+            for key in ("max_abs", "mean_abs", "rmse", "relative_rmse", "cosine", "psnr_db", "ssim"):
+                row[key] = values.get(key)
+            row["errors"] = " | ".join(problems)
+            if problems:
+                errors.append(f"Launch {launch}, seed {seed}: {row['errors']}")
+            pairs.append(row)
+    result = dict(scope="Prepared request API call through returned host RGB, wall seconds",
+                  strict_comparison=False, eligible=not errors, errors=errors, pairs=pairs,
+                  commands=commands, driver_argv=c["driver_argv"], limits_sha256=sha256(limits),
+                  caveats=[
+                      "process_images and Engine.generate include different internal management and instrumentation.",
+                      "Both return host RGB. Request construction, outer teardown, explicit final sync, file I/O "
+                      "and hash checks are excluded. Between-request work can affect clocks and caches.",
+                      "Condition cache hits are observed. CUDA rebuilds cross K/V per image and reuses them across "
+                      "steps. Forge recomputes them. Matching RGB does not establish full-layer equivalence.",
+                      "Native sampler grid and noise were replayed outside timing. Stage and step clocks still differ.",
+                  ])
+    if not errors:
+        hot = [r for r in pairs if r["phase"] == "hot"]
+        result["hot"] = {engine: statistics_row([r[engine + "_request_rgb_s"] for r in hot])
+                         for engine in ("forge", "cuda")}
+        result["cuda_over_forge_median"] = result["hot"]["cuda"]["median"] / result["hot"]["forge"]["median"]
+    return result
+
+
 def configure(args):
     forge = args.forge.resolve()
     out = args.out.resolve()
@@ -492,7 +632,7 @@ def configure(args):
     if args.memory is None:
         args.memory = "high" if sage else "auto"
     if args.engines is None:
-        engines = ("forge", "cuda") if sage else ENGINES
+        engines = ("forge", "cuda") if sage or getattr(args, "paired_requests", False) else ENGINES
         args.engines = list(engines[1:] if args.forge_results else engines)
     if args.forge_results:
         if "forge" in args.engines or out.is_relative_to(args.forge_results.resolve()):
@@ -520,6 +660,9 @@ def configure(args):
         c["attention"] = "fp16"
     if sage:
         check_sage_config(c)
+    if c.get("paired_requests"):
+        check_request_config(c)
+        c["driver_argv"] = list(sys.orig_argv)
     c.update(forge=str(forge), out=str(out), scheduler=SOLVERS[args.solver], batch_size=1,
              cfg_batch=cfg_batch(c),
              forge_results=str(args.forge_results.resolve()) if args.forge_results else None,
@@ -580,6 +723,9 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="Diagnostic only, 1 cold and 1 subsequent image")
     parser.add_argument("--save-images", action="store_true",
                         help="Capture all PNGs for check_bench_images.py in a separate non-timing run")
+    parser.add_argument("--paired-requests", action="store_true", default=argparse.SUPPRESS,
+                        help="Compare warm prepared requests through host RGB return. Requires --inputs, "
+                             "standard 28-block SM89 Sage and a CLI with --benchmark-rgb-dir.")
     args = parser.parse_args()
     c = configure(args)
     if not shutil.which("nvidia-smi"):
@@ -588,7 +734,7 @@ def main():
     auto_cuda = ("cuda" in c["engines"] and c["attention"] in (None, "auto")
                  and c["forge_precision"] == "default" and c["precision"] == "auto")
     c["gpu"] = gpu_sample(capability=True) if explicit_sage or auto_cuda else gpu_sample()
-    if explicit_sage and c["gpu"].get("compute_cap") != "8.9":
+    if (explicit_sage or c.get("paired_requests")) and c["gpu"].get("compute_cap") != "8.9":
         raise ValueError("Sage requires an NVIDIA SM89 GPU")
     out = Path(c["out"])
     if c["forge_results"]:
@@ -661,10 +807,20 @@ def main():
         limits.append("Smoke run does not meet the sample count for a benchmark.")
     if args.save_images:
         limits.append("Image capture only. PNG output and progress change the workload. No performance comparison.")
-    write(out / "report.json", dict(config=c, native_routes=routes, processes=processes, images=rows, stats=stats,
-                                     first_rgb=checks, inputs=inputs, caveats=limits, strict_comparison=False))
+    report = dict(config=c, native_routes=routes, processes=processes, images=rows, stats=stats,
+                  first_rgb=checks, inputs=inputs, caveats=limits, strict_comparison=False)
+    if c.get("paired_requests"):
+        limits.append("Legacy inference_s retains its original boundaries. See paired_requests for host RGB calls.")
+        paired = report["paired_requests"] = request_report(c, out, processes, checks, inputs)
+        table(out / "paired-requests.csv", paired["pairs"])
+        write(out / "paired-requests.json", paired)
+    write(out / "report.json", report)
     if args.save_images:
         print("Captured all PNGs. Run check_bench_images.py for per-image comparisons.")
+    elif c.get("paired_requests"):
+        if not paired["eligible"]:
+            raise SystemExit("Paired request checks failed. See paired-requests.json for all errors.")
+        print(json.dumps(dict(scope=paired["scope"], hot=paired["hot"], strict_comparison=False), indent=2))
     else:
         print(json.dumps([s for s in stats if s["metric"] == "inference_s"], indent=2))
     if inputs and inputs["errors"]:

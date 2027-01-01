@@ -135,3 +135,14 @@ Vulkan 独立构建按相同的 256²、4 步和 seed 序列连续生成了 100 
 & $py -I -B tools/precision_bench.py --forge $forge --exe $exe --inputs target/release/examples/benchmark_inputs.exe --out $newDir --engines forge cuda --attention sage --forge-precision default --precision auto --memory high
 ```
 官方 2.9B 的 [A54 BF16 Sage 冷热测量](sage-40-performance.md)包含三次独立启动和十张热图。512²、DPM++ 2M、12 步下，Forge 和 CUDA 的热推理中位数分别为 1200.465 和 1068.492 ms。缓存行为、计时范围和显存管理有差别，报告单列这些条件及 VAE 差距。
+## A57 按请求逐张对照
+
+使用独立的 `--paired-requests`，要求 SM89、28 层标准版、默认 Forge、CUDA Auto、CPU RNG、512²、合批 CFG 4、DPM++ 2M Normal、Shift 1、12 步。至少三次独立冷启动，最后一个进程在首张后预热三次并测量十次。运行时两个程序串行独占推理任务。示例在仓库根目录用 PowerShell 7，变量分别指向 Forge 自带 Python、Forge 根目录和待验证的原生 CLI。
+
+```powershell
+& $py -I -B tools/precision_bench.py --forge $forge --exe $cli --inputs target/release/examples/benchmark_inputs.exe --out artifacts/mp/large/sage-requests-new --paired-requests --attention auto
+```
+
+新字段 `request_rgb_s` 从已构造请求进入 process_images 或 Engine::generate 开始，直到主机端 RGB 图像返回。两边的内部调度和采样回调仍有差异。CLI 可通过 `benchmark --benchmark-rgb-dir <新目录>` 在该计时范围外逐张写入从 0 开始编号的 RGB8 文件。首次 PNG 和这些 RGB 文件的磁盘耗时会影响进程总时间，不能与关闭逐张记录时的总时间混算。保留原有 `inference_s`、逐步和阶段数据。
+
+对照要求每个首图正负条件均未命中，后续全部命中。Rust 统计实际返回缓存的调用次数，Forge 记录与上次缓存对象的身份一致性。复核命令、种子、原生随机流、每张 RGB、输入哈希和实际精度。图片通过原阈值且字节相同、所有条件成立才给出配对热汇总。错误和单次数据写入 paired-requests.json 与 CSV。即使检查通过也保留 `strict_comparison=false`。

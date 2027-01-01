@@ -206,6 +206,7 @@ pub struct Engine<B: Backend> {
     tokenizers: Tokenizers,
     memory: Memory,
     conditions: Vec<(String, Mat<B>)>,
+    condition_cache_hits: usize,
 }
 impl<B: Backend> Engine<B> {
     pub fn open(
@@ -328,6 +329,7 @@ impl<B: Backend> Engine<B> {
             tokenizers: Tokenizers::new()?,
             memory,
             conditions: Vec::new(),
+            condition_cache_hits: 0,
         })
     }
     /// Resolve the actual per-request plan before benchmarking or logging.
@@ -508,11 +510,16 @@ impl<B: Backend> Engine<B> {
         self.conditions.clear();
         Ok(reports)
     }
-    fn condition(&mut self, text: &str, prefix: &str) -> Result<Mat<B>> {
+    /// Actual positive and negative condition lookups served from cache by
+    /// the most recent successful generation. Standalone encoding is excluded.
+    pub fn condition_cache_hits(&self) -> usize {
+        self.condition_cache_hits
+    }
+    fn condition(&mut self, text: &str, prefix: &str) -> Result<(Mat<B>, bool)> {
         if self.net.trace.0.is_none()
             && let Some((_, v)) = self.conditions.iter().find(|(s, _)| s == text)
         {
-            return Ok(v.clone());
+            return Ok((v.clone(), true));
         }
         let tokens = self.tokenizers.encode(text)?;
         ensure!(
@@ -532,7 +539,7 @@ impl<B: Backend> Engine<B> {
             self.conditions.remove(0);
         }
         self.conditions.push((text.to_owned(), cond.clone()));
-        Ok(cond)
+        Ok((cond, false))
     }
     /// Encode positive and negative prompts into separate row-major FP32
     /// conditioning tensors with 1024 channels and at least 512 rows. The
@@ -555,8 +562,8 @@ impl<B: Backend> Engine<B> {
         let previous = std::mem::replace(&mut self.net.trace.0, trace.map(Path::to_owned));
         let batch = std::mem::replace(&mut self.net.cfg_batch, 1);
         let result = (|| {
-            let p = self.condition(prompt, "")?;
-            let n = self.condition(negative, "neg_")?;
+            let (p, _) = self.condition(prompt, "")?;
+            let (n, _) = self.condition(negative, "neg_")?;
             Ok([self.net.read(&p)?, self.net.read(&n)?])
         })();
         self.net.trace.0 = previous;
@@ -663,9 +670,12 @@ impl<B: Backend> Engine<B> {
         self.net.trace.0 = req.trace.clone();
         self.net.cfg_batch = 1;
         let start = Instant::now();
-        let positive = self.condition(&req.prompt, "")?;
+        let (positive, positive_hit) = self.condition(&req.prompt, "")?;
+        let mut hits = usize::from(positive_hit);
         let negative = if req.cfg != 1. || self.net.trace.0.is_some() {
-            Some(self.condition(&req.negative, "neg_")?)
+            let (negative, negative_hit) = self.condition(&req.negative, "neg_")?;
+            hits += usize::from(negative_hit);
+            Some(negative)
         } else {
             None
         };
@@ -835,6 +845,7 @@ impl<B: Backend> Engine<B> {
         }
         let (live, peak) = self.memory();
         net.gpu.profile_label("image.end");
+        self.condition_cache_hits = hits;
         Ok(Image {
             rgb,
             width: w,

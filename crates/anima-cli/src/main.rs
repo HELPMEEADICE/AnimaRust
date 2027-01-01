@@ -110,6 +110,10 @@ struct Options {
     noise: Option<PathBuf>,
     #[arg(long)]
     dump: Option<PathBuf>,
+    /// Save each benchmark RGB8 buffer out of band for paired validation.
+    /// The destination must be new. Files are numbered from zero.
+    #[arg(long)]
+    benchmark_rgb_dir: Option<PathBuf>,
     #[arg(long)]
     reference: Option<PathBuf>,
     #[arg(long, default_value = "result.png")]
@@ -161,6 +165,14 @@ fn run<B: Backend>(
         opt.batch_size > 0 && (opt.batch_size == 1 || opt.dump.is_none()),
         "use --dump with a single image"
     );
+    if let Some(dir) = &opt.benchmark_rgb_dir {
+        ensure!(bench, "--benchmark-rgb-dir is only available for benchmark");
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir(dir)
+            .with_context(|| format!("expected new RGB directory {}", dir.display()))?;
+    }
     let memory = match opt.memory {
         Mode::Auto => Memory::Auto,
         Mode::High => Memory::High,
@@ -253,6 +265,7 @@ fn run<B: Backend>(
         req.seed = opt.seed.wrapping_add(i as u64);
         let now = Instant::now();
         let mut stamps = Vec::with_capacity(req.steps.min(10000));
+        let request_start = Instant::now();
         let image = engine.generate(&req, |step, total| {
             if step > 0 {
                 stamps.push(now.elapsed().as_secs_f64());
@@ -267,6 +280,7 @@ fn run<B: Backend>(
             }
             !STOP.load(Ordering::Relaxed)
         })?;
+        let request_rgb_s = request_start.elapsed().as_secs_f64();
         if !bench {
             eprintln!();
         }
@@ -329,12 +343,17 @@ fn run<B: Backend>(
         if let (Some(reference), Some(candidate)) = (&opt.reference, &req.trace) {
             validate::compare(reference, candidate)?;
         }
+        if let Some(dir) = &opt.benchmark_rgb_dir {
+            use std::io::Write;
+            std::fs::File::create_new(dir.join(format!("{i}.rgb")))?.write_all(&image.rgb)?;
+        }
         let s = &image.stats;
         println!(
             "{}",
             json!({"precision":precision,
                 "loras":loras.iter().map(|(p,w)| json!({"path":p,"strength":w})).collect::<Vec<_>>(),
                 "merge_lora":opt.merge_lora,"merged_matrices":engine.merged_matrices(),
+                "request_rgb_s":request_rgb_s,"condition_cache_hits":engine.condition_cache_hits(),
                 "cfg_batch":s.cfg_batch,"device_name":device_name,"memory":format!("{:?}",engine.memory_mode()),
                 "started_unix_ns":started_unix_ns,"gpu_init_s":gpu_init_s,"precision_init_s":precision_init_s,"model_open_s":model_open_s,
                 "steps_s":steps_s,"inference_s":inference_s,"png_s":png_s,"backend":opt.backend,"vulkan_precise":opt.vulkan_precise,"seed":req.seed,"load_s":load,"lora_s":switch,"text_s":s.text.as_secs_f64(),"denoise_s":s.denoise.as_secs_f64(),"vae_s":s.decode.as_secs_f64(),"image_s":now.elapsed().as_secs_f64(),"elapsed_s":start.elapsed().as_secs_f64(),"it_s":opt.steps as f64/s.denoise.as_secs_f64(),"live_mib":s.live as f64/1048576.,"peak_mib":s.peak as f64/1048576.})

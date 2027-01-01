@@ -15,6 +15,38 @@ import precision_bench as bench
 
 
 class TimingTests(unittest.TestCase):
+    def test_prepared_request_clock_and_cache_observation(self):
+        import precision_bench_forge as worker
+
+        p = Namespace(cached_c=[None, ["positive"]], cached_uc=[None, ["negative"]])
+        image = Namespace(mode="RGB")
+        result = Namespace(images=[image])
+
+        def process(request):
+            request.c = request.cached_c[1]
+            request.uc = list(request.cached_uc[1])  # Equal content, new conditioning.
+            return result
+
+        with patch.object(worker.time, "perf_counter", side_effect=[1., 1.75]):
+            self.assertEqual(worker.request_rgb(p, process), (result, .75, 1))
+        image.mode = "RGBA"
+        with self.assertRaisesRegex(ValueError, "RGB"):
+            worker.request_rgb(p, process)
+
+    def test_request_options_reject_uncertified_workloads(self):
+        c = dict(engines=["forge", "cuda"], forge_precision="default", precision="auto",
+                 dit_precision=None, text_precision=None, vae_precision=None, memory="auto",
+                 width=512, height=512, serial_cfg=False, cfg=4, lora=[], attention="auto",
+                 steps=12, solver="dpmpp-2m", shift=1, noise=None, rng="CPU", inputs="inputs",
+                 forge_results=None, prompt="p", negative="n", smoke=False, save_images=False)
+        bench.check_request_config(c)
+        for key, value in dict(engines=["forge"], solver="euler", steps=20, width=768, cfg=3, shift=2,
+                               attention="fp16", forge_precision="fp16", rng="NV", inputs=None,
+                               smoke=True, save_images=True, negative="p", noise="noise.bin",
+                               forge_results="old", lora=["a:1"]).items():
+            with self.subTest(option=key), self.assertRaises(ValueError):
+                bench.check_request_config(c | {key: value})
+
     def test_pin_new_fp16_launch_and_preserve_archived_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -251,7 +283,12 @@ class SageTests(unittest.TestCase):
             with self.subTest(attention=choice):
                 self.run_pair(choice)
 
-    def run_pair(self, choice):
+    def test_prepared_request_pairing_and_failure_retention(self):
+        self.plan["dit_blocks"] = 28
+        self.forge["precision"]["dit"] = {"torch.bfloat16": 1_956_405_248}
+        self.run_pair("auto", paired=True)
+
+    def run_pair(self, choice, paired=False):
         from PIL import Image
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -262,27 +299,46 @@ class SageTests(unittest.TestCase):
             image = Image.new("RGB", (512, 512))
             image.putpixel((3, 4), (255, 255, 255))
             digest = hashlib.sha256(image.tobytes()).hexdigest()
+            launches = []
 
             def records(folder, engine, count):
                 image.save(folder / bench.image_name(engine, 0, count))
-                bench.write(folder / "process.json", dict(started_ns=1, returncode=0))
+                launches.append(folder.name)
+                bench.write(folder / "process.json", dict(started_ns=len(launches), process_s=0, warnings=[], returncode=0))
                 bench.table(folder / "gpu.csv", [gpu])
-                return [dict(backend=engine, device_name="Test", seed=1234 + i,
+                jobs = [dict(backend=engine, device_name="Test", seed=1234 + i,
                              png_s=.1 if i == 0 else None, text_s=.1, denoise_s=.5,
                              vae_s=.2, it_s=24, inference_s=1, peak_mib=3, steps_s=[.04] * 12)
                         for i in range(count)]
+                if paired:
+                    (folder / "rgb").mkdir()
+                    for i, job in enumerate(jobs):
+                        job.update(condition_cache_hits=2 if i else 0, request_rgb_s=.95 if engine == "forge" else .9)
+                        (folder / "rgb" / f"{i}.rgb").write_bytes(image.tobytes())
+                return jobs
 
             def isolate(forge, folder, count, *args, **kwargs):
                 jobs = records(folder, "forge", count)
                 for job in jobs:
-                    job.update(cfg_batches=[2] * 12, rgb_sha256=digest)
+                    job.update(cfg_batches=[2] * 12, rgb_sha256=digest,
+                               infotext=f"{bench.PROMPT}\nNegative prompt: {bench.NEGATIVE}\n")
+                if paired:
+                    command = bench.worker_command(forge, folder, count, *args,
+                                                   worker_script=kwargs["worker_script"],
+                                                   extra_args=kwargs["extra_args"])
+                    bench.write(folder / "launch.json", dict(argv=command))
                 bench.write(folder / "results.json", dict(
-                    self.forge, images=jobs, started_unix_ns=2, initialize_seconds=1,
+                    self.forge, images=jobs, started_unix_ns=10, initialize_seconds=1,
+                    function="sample_dpmpp_2m", persistent_cond_cache=True, webui_argv=["webui.py"],
                     load_seconds=.5, lora_s=None, rng="CPU", models=[str(fake)] * 3))
 
             def monitor(folder, command, **kwargs):
                 self.assertEqual(command[1], "benchmark")
                 self.assertEqual("--attention" in command, choice is not None)
+                self.assertEqual("--benchmark-rgb-dir" in command, paired)
+                if paired:
+                    self.assertEqual(command[command.index("--benchmark-rgb-dir") + 1], str(folder / "rgb"))
+                    bench.write(folder / "launch.json", dict(argv=command))
                 if choice:
                     self.assertEqual(command[command.index("--attention") + 1], choice)
                 memory = "high" if choice == "sage" else "auto"
@@ -291,7 +347,7 @@ class SageTests(unittest.TestCase):
                 jobs = records(folder, "cuda", int(command[command.index("--batch-size") + 1]))
                 for job in jobs:
                     job.update(precision=self.plan, memory="High", cfg_batch=2,
-                               started_unix_ns=2, model_open_s=.5, gpu_init_s=.1)
+                               started_unix_ns=10, model_open_s=.5, gpu_init_s=.1)
                 (folder / "stdout.log").write_text("\n".join(map(json.dumps, jobs)), encoding="utf-8")
 
             out = root / "results"
@@ -300,13 +356,16 @@ class SageTests(unittest.TestCase):
                     "--text-encoder", str(fake), "--vae", str(fake), "--inputs", str(fake)]
             if choice:
                 argv.extend(["--attention", choice])
-            if choice != "sage":
+            if paired:
+                argv.append("--paired-requests")
+            elif choice != "sage":
                 argv.extend(["--engines", "forge", "cuda"])
+            inputs = dict(errors=[], noise_sha256={i: ["sha"] for i in range(1234, 1248)})
             with (patch.object(sys, "argv", argv), patch.object(bench, "gpu_sample", return_value=gpu),
                   patch.object(bench, "monitor", monitor), patch.object(bench, "isolate", isolate),
                   patch.object(bench.shutil, "which", return_value="mock"),
-                  patch.object(bench, "verify_inputs", return_value=dict(errors=[])), patch("builtins.print")):
-                if choice == "sage":
+                  patch.object(bench, "verify_inputs", return_value=inputs), patch("builtins.print")):
+                if choice == "sage" or paired:
                     with patch.dict(gpu, compute_cap="7.5"), self.assertRaisesRegex(ValueError, "SM89"):
                         bench.main()
                 self.assertFalse(out.exists())
@@ -321,12 +380,48 @@ class SageTests(unittest.TestCase):
             self.assertTrue(any(self.plan["memory_accounting"] in line for line in report["caveats"]))
             self.assertEqual(len(report["first_rgb"]), 3)
             self.assertEqual(len(report["processes"]), 6)
+            self.assertEqual("paired_requests" in report, paired)
+            self.assertEqual((out / "paired-requests.csv").exists(), paired)
+            if paired:
+                result = report["paired_requests"]
+                self.assertEqual(result, json.loads((out / "paired-requests.json").read_bytes()))
+                self.assertTrue(result["eligible"])
+                self.assertFalse(result["strict_comparison"])
+                self.assertEqual(len(result["commands"]), 6)
+                self.assertEqual(len(result["pairs"]), 16)
+                self.assertTrue(all(r["rgb_passed"] and r["rgb_exact"] for r in result["pairs"]))
+                self.assertEqual(result["hot"]["cuda"]["n"], 10)
+                self.assertEqual(result["hot"]["forge"]["median"], .95)
+                self.assertAlmostEqual(result["cuda_over_forge_median"], .9 / .95)
+                self.assertTrue(all(r["inference_s"] == 1 for r in report["images"]))
+                self.reject_bad_pairs(out, report)
             for engine in ("forge", "cuda"):
                 phases = Counter(r["phase"] for r in report["images"] if r["engine"] == engine)
                 self.assertEqual(phases, dict(cold=3, warmup=3, hot=10))
                 hot = [s for s in report["stats"] if s["engine"] == engine and s["phase"] == "hot"
                        and s["metric"] == "inference_s"]
                 self.assertEqual([s["n"] for s in hot], [10])
+
+    def reject_bad_pairs(self, out, report):
+        data = out / "cuda-3/results.json"
+        jobs = json.loads(data.read_bytes())
+        jobs[5]["condition_cache_hits"] = 1
+        jobs[6]["request_rgb_s"] = 2
+        data.write_text(json.dumps(jobs), encoding="utf-8")
+        (out / "cuda-3/launch.json").write_text('{"argv":[]}', encoding="utf-8")
+        (out / "cuda-3/rgb/7.rgb").write_bytes(b"short")
+        (out / "cuda-3/rgb/8.rgb").write_bytes(b"\xff" * (512*512*3))
+        report["inputs"]["errors"] = ["wrong grid"]
+        result = bench.request_report(report["config"], out, report["processes"],
+                                      report["first_rgb"], report["inputs"])
+        self.assertFalse(result["eligible"])
+        self.assertNotIn("hot", result)
+        self.assertNotIn("cuda_over_forge_median", result)
+        self.assertEqual(len(result["pairs"]), 16)
+        self.assertEqual([p["index"] for p in result["pairs"] if p["errors"]], [5, 6, 7, 8])
+        self.assertTrue(any("command" in e for e in result["errors"]))
+        self.assertTrue(any("RNG" in e for e in result["errors"]))
+        self.assertFalse(result["pairs"][10]["rgb_passed"])
 
 
 if __name__ == "__main__":

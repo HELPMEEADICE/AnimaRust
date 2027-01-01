@@ -16,6 +16,19 @@ from forge_lora import apply_loras
 from forge_precision import load
 
 
+def request_rgb(p, process_images):
+    # Forge returns cache[1] itself on a hit. Keep the actual objects alive so
+    # even an allocator reusing a freed address cannot be mistaken for a hit.
+    previous = p.cached_c[1], p.cached_uc[1]
+    start = time.perf_counter()
+    result = process_images(p)
+    elapsed = time.perf_counter() - start
+    if len(result.images) != 1 or result.images[0].mode != "RGB":
+        raise ValueError("Expected one host RGB image at Forge request return")
+    hits = sum(old is not None and old is value for old, value in zip(previous, (p.c, p.uc)))
+    return result, elapsed, hits
+
+
 def worker(args):
     c = json.loads(args.config.read_text("utf-8"))
     model, _, report = load(args.forge, args.out, c["forge_precision"], files=c["files"])
@@ -102,6 +115,12 @@ def worker(args):
     processing.decode_latent_batch = measured("vae", processing.decode_latent_batch)
     report.update(started_unix_ns=STARTED, lora_s=lora_s, function=function, rng=c["rng"],
                   sigmas=grid.tolist(), images=[])
+    paired = c.get("paired_requests", False)
+    if paired:
+        rgb_dir = args.out / "rgb"
+        rgb_dir.mkdir()
+        report["persistent_cond_cache"] = shared.opts.persistent_cond_cache
+        report["webui_argv"] = list(sys.argv)
     for i in range(args.count):
         for values in (draws, grids, times, starts, stages):
             values.clear()
@@ -119,7 +138,10 @@ def worker(args):
         p.sample = measured("denoise", p.sample)
         shared.state.begin()
         try:
-            result = processing.process_images(p)
+            if paired:
+                result, request_s, hits = request_rgb(p, processing.process_images)
+            else:
+                result = processing.process_images(p)
             image = result.images[0]
         finally:
             # A wrapper around a bound method closes over p. Break both cycles
@@ -160,6 +182,10 @@ def worker(args):
                    **{f"{k}_s": a.elapsed_time(b) / 1000 for k, (a, b) in stages.items()})
         if c["noise"] and row["noise_sha256"][0] != c["sha256"][c["noise"]]:
             raise RuntimeError("Injected Forge noise digest differs")
+        if paired:
+            row.update(request_rgb_s=request_s, condition_cache_hits=hits)
+            with (rgb_dir / f"{i}.rgb").open("xb") as file:
+                file.write(image.tobytes())
         report["images"].append(row)
         print(json.dumps(row, allow_nan=False))
         del result, p, image

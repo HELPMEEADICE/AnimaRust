@@ -39,6 +39,14 @@ FLAGS = [
 ]
 
 
+def worker_command(forge, out, count, split, solver, *, worker_script=None, extra_args=()):
+    command = [sys.executable, "-I", "-B", "-u", str(Path(worker_script or __file__).resolve()),
+               "--forge", str(forge), "--out", str(out), "--count", str(count), "--solver", solver, "--worker"]
+    if split:
+        command.append("--split-cfg")
+    return [*command, *extra_args]
+
+
 def isolate(forge, out, count, split, solver, *, worker_script=None, extra_args=(), runner=subprocess.run):
     if out.is_relative_to(forge.parent):
         raise ValueError("Use a separate benchmark directory outside the Forge installation")
@@ -71,25 +79,7 @@ def isolate(forge, out, count, split, solver, *, worker_script=None, extra_args=
             CUDA_CACHE_PATH=tmp,
             MPLCONFIGDIR=tmp,
         )
-        command = [
-            sys.executable,
-            "-I",
-            "-B",
-            "-u",
-            str(Path(worker_script or __file__).resolve()),
-            "--forge",
-            str(forge),
-            "--out",
-            str(out),
-            "--count",
-            str(count),
-            "--solver",
-            solver,
-            "--worker",
-        ]
-        if split:
-            command.append("--split-cfg")
-        command.extend(extra_args)
+        command = worker_command(forge, out, count, split, solver, worker_script=worker_script, extra_args=extra_args)
         start = time.perf_counter()
         runner(command, cwd=tmp, env=env, check=True)
         elapsed = time.perf_counter() - start
