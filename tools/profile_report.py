@@ -41,7 +41,7 @@ def validate(profile):
     copies = sum(row["count"] for row in rows if row["transfer_bytes"])
     expected = {"copies": copies}
     if profile["backend"] == "cuda":
-        blas = sum(row["count"] for row in rows if row["name"].startswith("cublas."))
+        blas = sum(row["count"] for row in rows if row["name"].startswith(("cublas.", "cublaslt.")))
         expected.update(blas_calls=blas, kernel_launches=commands - copies - blas)
     else:
         # Each recorded command uses one memory barrier. Host transfers

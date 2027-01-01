@@ -54,6 +54,15 @@ class ProfileReport(unittest.TestCase):
                 self.assertEqual([r["percent"] for r in stages], [60, 40])
                 self.assertEqual(stages[1]["transfer_bytes"], 48)
 
+    def test_cublaslt_is_a_library_command(self):
+        profile = capture()
+        profile["gpu"][2]["name"] = "cublaslt.mlp"
+        profile["gpu"][4]["name"] = "cublaslt.sgemm_bias"
+        profiler.validate(profile)
+        profile["counts"]["blas_calls"] -= 1
+        with self.assertRaisesRegex(ValueError, "blas_calls"):
+            profiler.validate(profile)
+
     def test_standalone_zero_and_empty_selection(self):
         profile = capture()
         profile.update(gpu=profile["gpu"][:1], host=[], stage_wall=[], counts=dict(copies=1))
