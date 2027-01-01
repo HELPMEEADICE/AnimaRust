@@ -4,6 +4,8 @@ The first reference may contain only hashes for most layers. Extra captures
 can supply the missing raw strips only if their full activation hashes match.
 Live tensors and pre-SiLU norm replays are counted separately. This is a
 fixed-latent diagnostic, independent of the image acceptance thresholds.
+For a large trace use the Forge interpreter with -I -B and also pass
+--large-reference pointing to its original full-network Forge capture.
 """
 
 import argparse
@@ -17,17 +19,22 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_sage_shapes import read
+from check_sage_shapes import exact, read
 from precision_bench import table, write
-from trace_sage_vae import DIGESTS, widen
+from trace_sage_vae import DIGESTS, LARGE_DIGESTS, bf16, check_runtime, verify_source, widen
+
+STANDARD = (512, 512)
+STRIP_ELEMS = 2**24  # Forge backend/nn/_wan_cache.py, pinned in trace_sage_vae.py.
 
 
-def specification(full):
+def specification(full, resolution=STANDARD):
     """Match the decoder's execution order, including the separate norm probes."""
+    if resolution != STANDARD and resolution not in LARGE_DIGESTS:
+        raise ValueError("Unsupported fixed-latent Wan resolution")
     expected = {}
 
     def add(key, channels, replay=False):
-        expected[key] = ([side, side, channels], "norm_replay" if replay else "live")
+        expected[key] = ([h, w, channels], "norm_replay" if replay else "live")
 
     def residual(prefix, cin, cout):
         for i in (0, 1, 2, 3, 4, 6):
@@ -36,7 +43,7 @@ def specification(full):
             add(prefix + ".shortcut", cout)
         add(prefix, cout)
 
-    side = 64
+    w, h = (n // 8 for n in resolution)
     add("conv2.in", 16)
     add("conv2", 16)
     add("decoder.conv1", 384)
@@ -50,7 +57,8 @@ def specification(full):
             key = f"decoder.upsamples.{i}"
             if i % 4 == 3:
                 channels //= 2
-                side *= 2
+                h *= 2
+                w *= 2
                 add(key + ".resample.1", channels)
                 add(key, channels)
             else:
@@ -60,15 +68,16 @@ def specification(full):
         add("decoder.head.0", 96, True)
         add("decoder.head.1", 96)
         add("decoder.head.2", 3)
-    side = 512
+    w, h = resolution
     add("decoder", 3)
     return expected
 
 
-def check_info(key, info):
+def check_info(key, info, resolution=STANDARD):
     shape = info["shape"]
+    w, h = resolution if resolution != STANDARD else (1152, 1152)
     if (info["layout"] != "HWC" or info["dtype"] != "bfloat16" or len(shape) != 3
-            or any(type(n) != int or not 1 <= n <= 1152 for n in shape)
+            or any(type(n) != int or not 1 <= n <= cap for n, cap in zip(shape, (h, w, 1152)))
             or type(info["bytes"]) != int or info["bytes"] != 2 * prod(shape)
             or ("file" in info and info["file"] != key + ".bin")):
         raise ValueError(f"Invalid BF16 HWC metadata for {key}")
@@ -92,17 +101,17 @@ def validate_files(root, nodes):
         raise ValueError(f"Binary file set differs from manifest in {root}")
 
 
-def native_manifest(root):
+def native_manifest(root, resolution=STANDARD):
     meta, digest = read(root / "manifest.json")
     if meta["backend"] != "cuda" or meta["byte_order"] != "little" or type(meta["all"]) != bool:
         raise ValueError("Expected native CUDA decoder trace")
-    spec = specification(meta["all"])
+    spec = specification(meta["all"], resolution)
     nodes = meta["nodes"]
     if set(nodes) != set(spec):
         raise ValueError(f"Native node set differs: {set(spec) ^ set(nodes)}")
     for i, (key, (shape, origin)) in enumerate(spec.items()):
         info = nodes[key]
-        check_info(key, info)
+        check_info(key, info, resolution)
         if (type(info["index"]) != int or info["index"] != i or info["shape"] != shape
                 or info["origin"] != origin or "file" not in info):
             raise ValueError(f"Native order, shape, file or origin differs: {key}")
@@ -110,28 +119,38 @@ def native_manifest(root):
     return {k: nodes[k] for k in spec}, dict(path=str(root), all=meta["all"], manifest_sha256=digest)
 
 
-def strip_plan(name, height):
+def strip_plan(name, height, resolution=STANDARD):
     """Return (stored start, owned start, owned end, stored end) in output rows.
 
     Wan strip_apply splits along input height before multiplying by the
     upsampling factor. In particular ceil(256/3)*2 is 172, not ceil(512/3).
     """
-    if name == "decoder.upsamples.7.resample.1":
-        count, halo, scale = 2, 1, 2
-    elif name == "decoder.upsamples.11.resample.1":
-        count, halo, scale = 3, 1, 2
+    # strip_apply uses the input channels and the scaled area, before
+    # halving channels in resample.1. A residual splits its input once for
+    # the entire chain. Its parent output is already assembled by Forge.
+    upsample = re.fullmatch(r"decoder\.upsamples\.(\d+)\.(resample\.1|residual\.\d|shortcut)", name)
+    if upsample:
+        index = int(upsample[1])
+        if upsample[2] == "resample.1":
+            channels, halo, scale = {3: 384, 7: 384, 11: 192}[index], 1, 2
+        else:
+            channels = (384, 384, 384, None, 192, 384, 384, None, 192, 192, 192, None, 96, 96, 96)[index]
+            halo, scale = 2, 1
     elif name.startswith("decoder.head."):
-        count, halo, scale = 2, 1, 1
-    elif re.fullmatch(r"decoder\.upsamples\.1[234]\.residual\.\d", name):
-        count, halo, scale = 2, 2, 1
+        channels, halo, scale = 96, 1, 1
     else:
         return [(0, 0, height, height)]
-    step = ((height // scale + count - 1) // count) * scale
+    w, h = resolution
+    width, remainder = divmod(height * w, h)
+    if remainder or height % scale or width % scale:
+        raise ValueError(f"Invalid strip geometry: {name}")
+    count = (height * width * channels + STRIP_ELEMS - 1) // STRIP_ELEMS
+    step = max(halo, (height // scale + count - 1) // count) * scale
     return [(max(0, a - halo * scale), a, min(a + step, height), min(a + step + halo * scale, height))
             for a in range(0, height, step)]
 
 
-def grouped(nodes):
+def grouped(nodes, resolution=STANDARD):
     groups = defaultdict(list)
     for key, info in nodes.items():
         groups[info["name"]].append(key)
@@ -141,8 +160,8 @@ def grouped(nodes):
             if (type(nodes[key]["call"]) != int or nodes[key]["call"] != i
                     or key != (name if i == 1 else f"{name}.call{i}")):
                 raise ValueError(f"Missing or repeated Forge strip: {key}")
-    for name, (shape, _) in specification(True).items():
-        plan = strip_plan(name, shape[0])
+    for name, (shape, _) in specification(True, resolution).items():
+        plan = strip_plan(name, shape[0], resolution)
         if len(groups[name]) != len(plan):
             raise ValueError(f"Missing or extra Forge calls: {name}")
         for key, (lo, _, _, hi) in zip(groups[name], plan):
@@ -151,24 +170,30 @@ def grouped(nodes):
     return groups
 
 
-def reference_manifests(roots):
+def reference_manifests(roots, large=None):
     paths, records = {}, []
     nodes = source = None
+    resolution = tuple(large[1]["resolution"]) if large else STANDARD
+    digests = large[1]["files"] if large else DIGESTS
     for root in roots:
         meta, digest = read(root / "manifest.json")
         result, _ = read(root / "results.json")
         data, runtime = meta["nodes"], meta["runtime"]
         if (result["manifest_sha256"] != digest or result["nodes"] != len(data)
-                or meta["source"]["files"] != DIGESTS or runtime["profile"] != "default"
+                or meta["source"]["files"] != digests or runtime["profile"] != "default"
                 or runtime["attention"]["vae"] != "pytorch_attention_vae"
                 or runtime["precision"]["vae"] != {"torch.bfloat16": 126892531}):
             raise ValueError(f"Incorrect reference provenance: {root}")
+        if large:
+            exact("large decoder source", meta["source"], large[1])
+            check_runtime(runtime, large[0], large=True)
+            check_endpoints(data, large[1])
         if nodes is None:
             nodes, source = data, meta["source"]
         if source != meta["source"] or set(nodes) != set(data):
             raise ValueError("Extra reference belongs to another run")
         for key, info in data.items():
-            check_info(key, info)
+            check_info(key, info, resolution)
             if (not re.fullmatch(r"[a-z0-9_.]+", key)
                     or not re.fullmatch(r"[0-9a-f]{64}", info["sha256"])
                     or any(info[k] != nodes[key][k] for k in ("name", "call", "shape", "op", "sha256"))):
@@ -178,10 +203,26 @@ def reference_manifests(roots):
                 paths.setdefault(key, (root, info))
         validate_files(root, data)
         records.append(dict(path=str(root), manifest_sha256=digest))
-    return nodes, grouped(nodes), paths, records
+    return nodes, grouped(nodes, resolution), paths, records
 
 
-def reference_values(name, x, nodes, keys, paths):
+def check_endpoints(nodes, source):
+    """Bind the independent decoder's BF16 input/output to the original full generation."""
+    w, h = source["resolution"]
+    for name, path, shape in (("conv2.in", "diag/vae.input.bin", (16, h//8, w//8)),
+                              ("decoder", "vae.bin", (h, w, 3))):
+        raw = (Path(source["reference"]) / path).read_bytes()
+        exact(path, hashlib.sha256(raw).hexdigest(), source["files"][path])
+        values = np.frombuffer(raw, "<f4").reshape(shape)
+        words = bf16(values)
+        if not np.isfinite(values).all() or widen(words).tobytes() != raw:
+            raise ValueError(f"Invalid BF16 source: {name}")
+        if name == "conv2.in":
+            words = np.ascontiguousarray(words.transpose(1, 2, 0))
+        exact(name + " BF16 digest", nodes[name]["sha256"], hashlib.sha256(words).hexdigest())
+
+
+def reference_values(name, x, nodes, keys, paths, resolution=STANDARD):
     """Return digest, optional contiguous HWC values, method.
 
     At an internal cut the convolution's strip-local padding can differ from
@@ -195,7 +236,7 @@ def reference_values(name, x, nodes, keys, paths):
     if len(keys) == 1:
         key = keys[0]
         return nodes[key]["sha256"], raw(key) if key in paths else None, "raw" if key in paths else "sha256"
-    plan = strip_plan(name, x.shape[0])
+    plan = strip_plan(name, x.shape[0], resolution)
     parent = None
     if name.endswith(".resample.1"):
         parent = name.removesuffix(".resample.1")
@@ -220,8 +261,8 @@ def reference_values(name, x, nodes, keys, paths):
     return None, None, "missing_raw_halos"
 
 
-def compare_node(name, info, x, nodes, keys, paths):
-    expected, y, method = reference_values(name, x, nodes, keys, paths)
+def compare_node(name, info, x, nodes, keys, paths, resolution=STANDARD):
+    expected, y, method = reference_values(name, x, nodes, keys, paths, resolution)
     actual = hashlib.sha256(x).hexdigest()
     if method == "missing_raw_halos":
         status = "unverified"
@@ -252,16 +293,42 @@ def summary(rows):
     return results
 
 
-def run(references, native, out):
+def run(references, native, out, large_reference=None):
     if (out.exists() or len(set(references)) != len(references)
             or any(out.is_relative_to(p) for p in [*references, native])):
         raise ValueError("Use distinct references and a fresh directory outside all captures")
-    actual, run_info = native_manifest(native)
-    nodes, groups, paths, provenance = reference_manifests(references)
+    large, resolution = None, STANDARD
+    if large_reference is not None:
+        forge = Path(read(large_reference / "manifest.json")[0]["args"]["forge"]).resolve(strict=True)
+        if out.is_relative_to(large_reference) or out.is_relative_to(forge.parent):
+            raise ValueError("Keep outputs outside both Forge and the large capture")
+        large = verify_source(large_reference, forge, large=True)
+        resolution = tuple(large[1]["resolution"])
+    actual, run_info = native_manifest(native, resolution)
+    nodes, groups, paths, provenance = reference_manifests(references, large)
     rows = []
+    endpoints = {}
     for name, info in actual.items():
         x = tensor(native, name, info)
-        rows.append(compare_node(name, info, x, nodes, groups[name], paths))
+        rows.append(compare_node(name, info, x, nodes, groups[name], paths, resolution))
+        if large and name == "conv2.in":
+            z = np.ascontiguousarray(widen(x).transpose(2, 0, 1))
+            endpoints["diag/vae.input.bin"] = hashlib.sha256(z).hexdigest()
+        if large and name == "decoder":
+            y = widen(x)
+            endpoints["vae.bin"] = hashlib.sha256(y).hexdigest()
+            # Diagnostic truncation of the raw decoder output. The actual CLI
+            # RGB bytes and PNG are checked separately by sage_matrix.
+            rgb = np.clip((y + 1.) * 127.5, 0, 255).astype(np.uint8)
+            endpoints["rgb.bin"] = hashlib.sha256(rgb.astype("<f4")).hexdigest()
+            endpoints["rgb_u8"] = hashlib.sha256(rgb).hexdigest()
+    failures = []
+    if large:
+        source = large[1]
+        expected = dict(source["files"], rgb_u8=source["rgb_sha256"])
+        failures = [k for k in ("diag/vae.input.bin", "vae.bin", "rgb.bin", "rgb_u8")
+                    if endpoints.get(k) != expected[k]]
+        run_info.update(source=source, endpoint_sha256=endpoints, endpoint_errors=failures)
     out.mkdir(parents=True, exist_ok=False)
     result = summary(rows)
     write(out / "results.json", dict(fixed_latent=True, native=run_info, references=provenance,
@@ -269,7 +336,7 @@ def run(references, native, out):
     table(out / "report.csv", rows)
     for origin, stats in result.items():
         print(origin, stats)
-    if any(s["different"] for s in result.values()):
+    if failures or any(s["different"] for s in result.values()):
         return 1
     return 2 if any(s["unverified"] for s in result.values()) else 0
 
@@ -280,9 +347,12 @@ def main():
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--extra-reference", type=Path, action="append", default=[],
                         help="Additional matching raw strips from another trace_sage_vae run")
+    parser.add_argument("--large-reference", type=Path,
+                        help="Original large Forge generation used with trace_sage_vae.py --large")
     args = parser.parse_args()
     refs = [p.resolve(strict=True) for p in [args.reference, *args.extra_reference]]
-    return run(refs, args.native.resolve(strict=True), args.out.resolve())
+    return run(refs, args.native.resolve(strict=True), args.out.resolve(),
+               args.large_reference.resolve(strict=True) if args.large_reference else None)
 
 
 if __name__ == "__main__":

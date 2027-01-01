@@ -100,3 +100,11 @@ $root = 'artifacts/mp/large'
 ```
 
 如需新采集，固定输入探针的参数为 `check_sage.exe <参考目录> --vae <新输出目录>`，在该进程设置 `ANIMA_SAGE_VAE_TRACE` 指向另一个新目录，`ANIMA_SAGE_VAE_TRACE_ALL=1` 启用全部 117 项。常规自由采样和计时需移除诊断环境变量。
+
+## A66 大图固定输入与卷积归约核对
+
+大图使用单独的四份 Forge 原始采样。先用 `tools/trace_sage_vae.py <原始采样> --large --save "*" --out <新目录>` 固定最后一步 latent。在 Forge Python 前加 `-I -B`。该模式锁定分辨率、模型、Forge 源文件、时间步、输入与输出摘要，检查原始轨迹及 112 次实际 Sage 调用。原先 512² 入口保留原有摘要。逐层验证使用 `tools/check_sage_vae.py --large-reference <原始采样> --reference <Forge 逐层目录> --native <Rust 逐层目录> --out <新目录>`，按宽高与每个模块的输入通道计算分条及重叠，另验端点。
+
+独立算子探针 `check_sage.exe <Forge 逐层目录> --conv-orders` 使用完整检查后的 Forge BF16 输入逐条运行原生卷积。输出 JSONL 列出各通道分组的首个差异、数量、最大绝对误差和归属于该条的像素误差。外侧重叠部分的差异同样会判失败。该命令只核对形状、字节长度和元数据，运行前另由 Python 检查所有 SHA256。固定输入结果不参与后续层或自由采样。
+
+768² 的 `artifacts/mp/large/forge-vae-a65-768x768-01` 共 263 份原始张量，清单 SHA256 为 `ce6061e75f414f1feb6486e940bec3a98e0cd221dcdec1f7240fd8da60b14303`。A64 原生解码前五个节点逐字节相同，首差 `decoder.middle.0.residual.2` 为 1178/3538944 个 BF16 值，第一个 HWC 坐标 (0,56,137)，最大绝对误差 0.015625。A66 的 37 层 73 次原始卷积中，10 次 96² 的 384→384 卷积均由 C32 变为 C64 后全等。另有 12 次 194×768 的 96→96 分条没有匹配项，首差均在第 192 行，即最后 1536 行 Lt 矩阵的开头。完整图 768² 的这一层刚好覆盖 72 个 8192 行矩阵。保留 `artifacts/mp/conv-orders-a66-768x768-01.jsonl` 全部失败，不能由此推断整图也使用 1536 行矩阵。

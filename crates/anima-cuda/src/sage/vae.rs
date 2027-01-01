@@ -1,5 +1,6 @@
 //! Single-frame Wan decoder. Packed BF16 parameters belong to one
 //! model and stream. Activations and decoded pixels are local to each call.
+pub(super) mod probe;
 use super::{
     config,
     lt::{Dtype, Session},
@@ -266,6 +267,27 @@ impl Decoder {
     }
 
     fn conv(&mut self, x: &Buf, prefix: &str, grid: Grid, up: bool) -> Result<Buf> {
+        self.conv_with_stripe(x, prefix, grid, up, None)
+    }
+
+    // Only the fixed-input probe supplies a channel order. Its spatial
+    // tiles may be individual Forge strips, not entire decoder stages.
+    fn conv_with_stripe(
+        &mut self,
+        x: &Buf,
+        prefix: &str,
+        grid: Grid,
+        up: bool,
+        override_stripe: Option<usize>,
+    ) -> Result<Buf> {
+        ensure!(
+            (1..=1216).contains(&grid.width)
+                && (1..=1216).contains(&grid.height)
+                && grid.width.is_multiple_of(8)
+                && grid.pixels() <= 1024 * 1024
+                && grid.pixels().is_multiple_of(64),
+            "invalid convolution grid"
+        );
         let name = format!("{prefix}.weight");
         let shape = self
             .model
@@ -297,8 +319,14 @@ impl Decoder {
         // A single frame observes just the last causal plane. Convert
         // [out,in,t,r,s] -> [out,r,s,in] by moving the raw BF16 words.
         let k = r * r * c;
-        let stripe = grid.stripe(r, c, n, up);
-        ensure!(c.is_multiple_of(stripe), "invalid Wan channel strip");
+        let stripe = override_stripe.unwrap_or_else(|| grid.stripe(r, c, n, up));
+        ensure!(
+            stripe > 0
+                && stripe.is_multiple_of(8)
+                && c.is_multiple_of(stripe)
+                && (stripe == c || (r == 3 && c != 16 && n != 3)),
+            "invalid Wan channel strip"
+        );
         if self.trace.is_some() {
             eprintln!(
                 "vae-conv {prefix} {}x{} C={c} N={n} R={r} up={up} stripe={stripe}",

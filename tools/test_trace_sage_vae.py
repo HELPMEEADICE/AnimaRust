@@ -162,6 +162,88 @@ class TraceTests(unittest.TestCase):
                     trace.verify_source(ref, forge)
                 path.write_bytes(saved)
 
+    def test_large_pins_are_separate_and_verified_before_launch(self):
+        import sage_matrix
+
+        forge = self.root / "installation/forge"
+        files = [str(forge / "models" / path) for path in trace.FILES]
+        sources = {}
+        for name in trace.SOURCES:
+            path = forge / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+            sources[name] = trace.sha256(path)
+        vae = Path(files[-1])
+        vae.parent.mkdir(parents=True)
+        vae.write_bytes(b"weights")
+        standard = dict(trace.DIGESTS)
+        for w, h in ((768, 768), (1024, 1024), (832, 1216), (1216, 832)):
+            ref = self.root / f"{w}x{h}"
+            (ref / "diag").mkdir(parents=True)
+            pins = {}
+            for name in trace.LARGE_FILES:
+                path = ref / name
+                path.write_bytes(f"{w} {h} {name}".encode())
+                pins[name] = trace.sha256(path)
+            args = dict(forge=str(forge), model=files[0], text_encoder=files[1], vae=files[2],
+                        width=w, height=h, steps=12, sampler="dpmpp-2m", scheduler="normal", seed=1234,
+                        prompt=trace.PROMPT, negative=trace.NEGATIVE, cfg=4., shift=1., serial=False,
+                        lora=[], dispatch=True, profile="default", rng="cpu")
+            latent = [1, 16, 1, h//8, w//8]
+            info = (f"{trace.PROMPT}\nNegative prompt: {trace.NEGATIVE}\nSteps: 12, Sampler: DPM++ 2M, "
+                    f"Schedule type: Normal, CFG scale: 4.0, Seed: 1234, Size: {w}x{h}, RNG: CPU, Shift: 1.0,")
+            counts = dict(dit=1_956_405_248, text=730_713_600, vae=126_892_531)
+            meta = dict(args=args, profile="default", engine="Anima", sm=[8, 9], models=files,
+                        precision={k: {"torch.bfloat16": v} for k, v in counts.items()},
+                        packed_parameters={k: {} for k in counts}, rng="CPU", infotext=info,
+                        attention=dict(vae="pytorch_attention_vae", dit="attention_sage", qwen="attention_pytorch"),
+                        sampler_function="sample_dpmpp_2m", cfg_batches=[[1, 0]] * 12,
+                        shapes=dict(step12=latent, vae=[h, w, 3]), sources=sources, rgb_sha256="a" * 64)
+            trace.write(ref / "manifest.json", meta)
+            trace.write(ref / "diag/tensors.json", dict(shapes={"vae.input": latent}, dtypes={
+                "step12": "torch.float32", "vae.input": "torch.bfloat16", "vae": "torch.bfloat16"}))
+            checks = dict(dit_blocks=28, nodes=55, model_sha256=dict(zip(files, trace.LARGE_WEIGHTS)),
+                          files_sha256={**pins, "manifest.json": trace.sha256(ref / "manifest.json")})
+            with (patch.dict(trace.DIGESTS, weights=trace.sha256(vae)),
+                  patch.dict(trace.LARGE_DIGESTS, {(w, h): pins}, clear=True),
+                  patch.object(trace, "LARGE_SOURCES", sources), patch.object(trace, "isolate") as launch,
+                  patch.object(sage_matrix, "preflight", return_value=checks) as audit):
+                with self.assertRaisesRegex(ValueError, "512x512"):
+                    trace.verify_source(ref, forge)
+                actual, source = trace.verify_source(ref, forge, large=True)
+                self.assertEqual(actual, meta)
+                self.assertEqual(source["resolution"], [w, h])
+                self.assertEqual(source["files"], dict(pins, weights=trace.sha256(vae)))
+                self.assertEqual(audit.call_args.args[2]["sha256"], checks["model_sha256"])
+                for key in ("nodes", "dit_blocks"):
+                    with patch.dict(checks, {key: 40}), self.assertRaises(ValueError):
+                        trace.verify_source(ref, forge, large=True)
+                for key in trace.LARGE_FILES:
+                    with patch.dict(pins, {key: "b" * 64}), self.assertRaisesRegex(ValueError, "SHA-256"):
+                        trace.verify_source(ref, forge, large=True)
+                with patch.dict(pins, {}, clear=True), self.assertRaisesRegex(ValueError, "No complete"):
+                    trace.verify_source(ref, forge, large=True)
+                with patch.dict(trace.LARGE_SOURCES, {"extra": "bad"}), self.assertRaises(ValueError):
+                    trace.verify_source(ref, forge, large=True)
+                launch.assert_not_called()
+                trace.main([str(ref), "--large", "--out", str(self.root / f"out-{w}")])
+                self.assertEqual(launch.call_args.kwargs["extra_args"], [str(ref), "--large"])
+        self.assertEqual(trace.DIGESTS, standard)
+
+    def test_large_recording_checks_bf16_hwc_against_locked_original(self):
+        import torch
+
+        x = torch.arange(24, dtype=torch.bfloat16).reshape(1, 3, 1, 2, 4)
+        hwc = x.float().numpy()[0, :, 0].transpose(1, 2, 0).copy()
+        pins = {"diag/vae.input.bin": hashlib.sha256(x.float().numpy()).hexdigest(),
+                "vae.bin": hashlib.sha256(hwc).hexdigest()}
+        rec = trace.Recorder(self.root, [], pins)
+        rec.save("conv2.in", x, "input")
+        rec.save("decoder", x, "output")
+        for name in ("conv2.in", "decoder"):
+            with self.assertRaisesRegex(ValueError, "Live Forge trace"):
+                trace.Recorder(self.root, [], pins).save(name, x + 1, "modified")
+
 
 if __name__ == "__main__":
     unittest.main()

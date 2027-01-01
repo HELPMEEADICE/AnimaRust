@@ -42,6 +42,65 @@ class WanTests(unittest.TestCase):
         self.assertEqual(spec["decoder.upsamples.4.shortcut"], ([128, 128, 384], "live"))
         self.assertEqual(spec["decoder.upsamples.11.resample.1"], ([512, 512, 96], "live"))
 
+    def test_large_strip_geometry_and_all_live_nodes(self):
+        for resolution, counts in (((512, 512), (1, 2, 3, 1, 1, 2, 2)),
+                                   ((768, 768), (1, 4, 7, 1, 2, 4, 4)),
+                                   ((1024, 1024), (2, 6, 12, 2, 3, 6, 6)),
+                                   ((832, 1216), (2, 6, 12, 2, 3, 6, 6)),
+                                   ((1216, 832), (2, 6, 12, 2, 3, 6, 6))):
+            w, h = resolution
+            spec = check.specification(True, resolution)
+            self.assertEqual(len(spec), 117)
+            self.assertEqual(spec["conv2.in"][0], [h//8, w//8, 16])
+            self.assertEqual(spec["decoder.upsamples.4.shortcut"][0], [h//4, w//4, 384])
+            self.assertEqual(spec["decoder"][0], [h, w, 3])
+            nodes = {}
+            for key, (shape, _) in spec.items():
+                plan = check.strip_plan(key, shape[0], resolution)
+                self.assertEqual(sum(b-a for _, a, b, _ in plan), shape[0])
+                for i, (lo, a, b, hi) in enumerate(plan, 1):
+                    name = key if i == 1 else f"{key}.call{i}"
+                    node = info([hi-lo, *shape[1:]], name=key, call=i)
+                    check.check_info(name, node, resolution)
+                    nodes[name] = node
+            groups = check.grouped(nodes, resolution)
+            stems = ("3.resample.1", "7.resample.1", "11.resample.1", "5.residual.2", "8.residual.3", "14.residual.6")
+            self.assertEqual(tuple(len(groups["decoder.upsamples." + s]) for s in stems)
+                             + (len(groups["decoder.head.2"]),), counts)
+            nodes.pop(groups["decoder.head.2"][-1])
+            with self.assertRaisesRegex(ValueError, "Missing or extra"):
+                check.grouped(nodes, resolution)
+        for height, row in ((1216, 102), (832, 70)):
+            strips = check.strip_plan("decoder.upsamples.11.resample.1", height, (2048-height, height))
+            self.assertEqual(strips[0], (0, 0, row, row+2))
+            self.assertEqual(strips[-1], (11*row-2, 11*row, height, height))
+        with self.assertRaises(ValueError):
+            check.specification(True, (1024, 768))
+        with self.assertRaises(ValueError):
+            check.check_info("decoder", info([1216, 832, 3]), (1216, 832))
+
+    def test_rectangular_crop_discards_halos_only(self):
+        size = (832, 1216)
+        name = "decoder.upsamples.8.residual.2"
+        x = np.arange(608 * 3, dtype="<u2").reshape(608, 3, 1)
+        keys, paths, nodes = [], {}, {}
+        plan = check.strip_plan(name, len(x), size)
+        self.assertEqual(plan, [(0, 0, 203, 205), (201, 203, 406, 408), (404, 406, 608, 608)])
+        for i, (lo, a, b, hi) in enumerate(plan, 1):
+            key = name if i == 1 else f"{name}.call{i}"
+            y = x[lo:hi].copy()
+            y[:a-lo] = 0x4000
+            y[b-lo:] = 0x4000
+            nodes[key] = info(y.shape, name=name, call=i, sha256=digest(y), file=key + ".bin")
+            (self.root / (key + ".bin")).write_bytes(y.tobytes())
+            keys.append(key)
+            paths[key] = self.root, nodes[key]
+        native = dict(index=0, origin="live")
+        self.assertEqual(check.compare_node(name, native, x, nodes, keys, paths, size)["status"], "equal")
+        x[203, 1, 0] = 0x4000
+        report = check.compare_node(name, native, x, nodes, keys, paths, size)
+        self.assertEqual((report["differing"], report["first_hwc"]), (1, [203, 1, 0]))
+
     def strips(self, name, value, corrupt_halo=False):
         nodes, keys, paths = {}, [], {}
         plan = check.strip_plan(name, len(value))
@@ -171,6 +230,61 @@ class WanTests(unittest.TestCase):
                 file.write(b" ")
             with self.assertRaisesRegex(ValueError, "provenance"):
                 check.reference_manifests([ref])
+
+    def test_large_source_binding_and_native_output_digests(self):
+        # Exercise the real layout, RGB truncation and provenance checks while
+        # keeping this fixture to the two endpoints. Inventory is tested above.
+        w, h = 832, 1216
+        forge = self.root / "install/forge"
+        forge.mkdir(parents=True)
+        capture = self.root / "full"
+        (capture / "diag").mkdir(parents=True)
+        ref, native = self.root / "decoder", self.root / "native"
+        ref.mkdir()
+        native.mkdir()
+        runtime = dict(profile="default", precision=dict(vae={"torch.bfloat16": 126892531}),
+                       attention=dict(vae="pytorch_attention_vae"))
+        full = dict(runtime, args=dict(forge=str(forge)))
+        check.write(capture / "manifest.json", full)
+        inp = np.zeros((h//8, w//8, 16), "<u2")
+        inp[2, 1, 5] = 0x3f80
+        out = np.zeros((h, w, 3), "<u2")
+        out[3, 5] = [0x3f80, 0x4000, 0xbf80]
+        rgb = np.full(out.shape, 127, np.uint8)
+        rgb[3, 5] = [255, 255, 0]
+        z = check.widen(inp).transpose(2, 0, 1).copy()
+        vae = check.widen(out)
+        files = {"diag/vae.input.bin": digest(z), "vae.bin": digest(vae), "rgb.bin": digest(rgb.astype("<f4"))}
+        z.tofile(capture / "diag/vae.input.bin")
+        vae.tofile(capture / "vae.bin")
+        source = dict(files=files, resolution=[w, h], reference=str(capture), rgb_sha256=digest(rgb))
+        spec, nodes, actual = {}, {}, {}
+        for i, (name, x) in enumerate((("conv2.in", inp), ("decoder", out))):
+            spec[name] = (list(x.shape), "live")
+            nodes[name] = info(x.shape, name=name, call=1, sha256=digest(x), op="test")
+            actual[name] = info(x.shape, file=name + ".bin", origin="live", index=i)
+            x.tofile(native / (name + ".bin"))
+        check.write(ref / "manifest.json", dict(nodes=nodes, source=source, runtime=runtime))
+        check.write(ref / "results.json", dict(nodes=2, manifest_sha256=digest((ref / "manifest.json").read_bytes())))
+        check.write(native / "manifest.json", dict(backend="cuda", byte_order="little", nodes=actual, all=False))
+        with (patch.object(check, "verify_source", return_value=(full, source)) as verify,
+              patch.object(check, "check_runtime") as runtime_check,
+              patch.object(check, "specification", return_value=spec), redirect_stdout(StringIO())):
+            self.assertEqual(check.run([ref], native, self.root / "exact", capture), 0)
+            verify.assert_called_once_with(capture, forge, large=True)
+            runtime_check.assert_called_once_with(runtime, full, large=True)
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                check.reference_manifests([ref])
+            with patch.dict(source, resolution=[h, w]), self.assertRaisesRegex(ValueError, "source"):
+                check.reference_manifests([ref], (full, source))
+            out[10, 5, 2] = 0x3f80
+            out.tofile(native / "decoder.bin")
+            self.assertEqual(check.run([ref], native, self.root / "diff", capture), 1)
+            result = json.loads((self.root / "diff/results.json").read_bytes())
+            self.assertEqual(result["native"]["endpoint_errors"], ["vae.bin", "rgb.bin", "rgb_u8"])
+            out.astype("<u2").tofile(capture / "vae.bin")
+            with self.assertRaisesRegex(ValueError, "vae.bin"):
+                check.run([ref], native, self.root / "tamper", capture)
 
 
 if __name__ == "__main__":

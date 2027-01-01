@@ -607,6 +607,9 @@ pub fn probe(path: &std::ffi::OsStr, option: Option<std::ffi::OsString>) -> Resu
                 x == "--prediction",
             );
         }
+        Some(x) if x == "--conv-orders" => {
+            return vae::probe::run(&stream, Path::new(path));
+        }
         Some(x) if x == "--tune-bf16" => {
             return projection::tune(&stream, Path::new(path), lt::Dtype::BF16);
         }
@@ -618,7 +621,7 @@ pub fn probe(path: &std::ffi::OsStr, option: Option<std::ffi::OsString>) -> Resu
         Some(x) if x == "--bench" => Mode::Profile,
         Some(x) if x == "--compare" => Mode::Compare,
         _ => anyhow::bail!(
-            "expected --prediction, --block, --stack, --chain, --bench, --compare, --tune-bf16 or --tune-fp16"
+            "expected --prediction, --block, --stack, --chain, --bench, --compare, --conv-orders, --tune-bf16 or --tune-fp16"
         ),
     };
     let module = ctx.load_module(Ptx::from_src(source))?;
