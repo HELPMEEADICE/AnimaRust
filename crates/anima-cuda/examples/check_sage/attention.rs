@@ -11,12 +11,16 @@ fn regs(name: &str, start: usize, n: usize) -> String {
 }
 
 pub fn ptx() -> String {
+    variant(false) + &variant(true)
+}
+
+fn variant(mask: bool) -> String {
     let mut s = String::from(
         r#"
 .visible .entry sage_attention(
     .param .u64 q, .param .u64 k, .param .u64 v,
     .param .u64 qs, .param .u64 ks, .param .u64 vs,
-    .param .u64 output, .param .u32 keys
+    .param .u64 output, .param .u32 keys, .param .u32 valid_k
 )
 .reqntid 128, 1, 1
 {
@@ -26,7 +30,8 @@ pub fn ptx() -> String {
     .reg .b32 %n,%row,%group,%t,%head,%i,%j,%a<16>,%b<4>,%val<4>,%score<4>,%prob<8>,%result<2>,%pair;
     .reg .b16 %h<2>;
     .reg .f32 %qscale,%kscale,%factor,%x,%y,%tmp,%c,%alpha<2>,%m<2>,%sum<2>,%mx<2>,%p<32>,%z<64>;
-    .reg .pred %more;
+    .reg .pred %more,%masked;
+    .reg .u32 %valid,%stride;
     ld.param.u64 %q,[q];
     ld.param.u64 %k,[k];
     ld.param.u64 %v,[v];
@@ -35,6 +40,9 @@ pub fn ptx() -> String {
     ld.param.u64 %vs,[vs];
     ld.param.u64 %out,[output];
     ld.param.u32 %n,[keys];
+    ld.param.u32 %valid,[valid_k];
+    mov.u32 %stride,%nctaid.x;
+    shl.b32 %stride,%stride,2;
     mov.u32 %head,%ctaid.y;
     mov.u32 %row,%ctaid.x;
     mov.u32 %th,%tid.x;
@@ -67,13 +75,13 @@ pub fn ptx() -> String {
     and.b32 %i,%j,3;
     xor.b32 %i,%th,%i;
     mad.lo.u32 %dstv,%i,16,%dstv;
-    mad.lo.u32 %j,%head,64,%row;
+    mad.lo.u32 %j,%head,%stride,%row;
     mad.lo.u32 %j,%j,16,%group;
     mad.lo.u32 %j,%j,128,%t;
     mad.lo.u32 %j,%t,3,%j;
     cvt.u64.u32 %off,%j;
     add.u64 %q,%q,%off;
-    mad.lo.u32 %j,%head,64,%row;
+    mad.lo.u32 %j,%head,%stride,%row;
     shr.u32 %j,%j,1;
     mad.lo.u32 %j,%j,8,%group;
     mul.wide.u32 %off,%j,4;
@@ -101,7 +109,7 @@ pub fn ptx() -> String {
     mad.lo.u32 %j,%t,2,%j;
     mul.wide.u32 %off,%j,4;
     add.u64 %vs,%vs,%off;
-    mad.lo.u32 %j,%head,64,%row;
+    mad.lo.u32 %j,%head,%stride,%row;
     mad.lo.u32 %j,%j,16,%group;
     mul.lo.u32 %j,%j,128;
     mad.lo.u32 %j,%t,2,%j;
@@ -114,6 +122,9 @@ pub fn ptx() -> String {
     mov.u32 %i,0;
 "#,
     );
+    if mask {
+        s = s.replace(".entry sage_attention(", ".entry sage_attention_tail(");
+    }
     for i in 0..64 {
         writeln!(s, "    mov.f32 %z{i},0f00000000;").unwrap();
     }
@@ -160,6 +171,9 @@ tile:
     @%more mul.rn.f32 %c,%factor,%c;"#
     )
     .unwrap();
+    if mask {
+        s.push_str("    mad.lo.u32 %lane,%t,2,%i;\n");
+    }
     let score = regs("score", 0, 4);
     for tile in 0..8 {
         for d in 0..4 {
@@ -183,6 +197,11 @@ tile:
                 "    cvt.rn.f32.s32 %p{p},%score{d};\n    @!%more mul.rn.f32 %p{p},%p{p},%factor;"
             )
             .unwrap();
+            if mask {
+                // Mask synthetic storage padding only. All real conditioning
+                // rows (including model-supplied zero keys) enter softmax.
+                writeln!(s, "    add.u32 %j,%lane,{};\n    setp.ge.u32 %masked,%j,%valid;\n    @%masked mov.f32 %p{p},0fff800000;", tile*8+d%2).unwrap();
+            }
         }
     }
     let offset = (-8.807f32).to_bits();

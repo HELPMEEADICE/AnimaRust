@@ -8,9 +8,37 @@ use anyhow::{Context, Result, ensure};
 use cudarc::{driver::*, nvrtc::Ptx};
 use std::{fs, path::Path};
 
-const BATCH: usize = 2;
-const HEADED: usize = BATCH * 16;
-const CHANNELS: usize = HEADED * 128;
+#[derive(Clone, Copy)]
+struct Shape {
+    batch: usize,
+    queries: usize,
+    keys: usize,
+}
+
+impl Shape {
+    fn checked(batch: usize, queries: usize, keys: usize) -> Result<Self> {
+        ensure!(
+            matches!(batch, 1 | 2) && (1..=32768).contains(&queries) && (1..=32768).contains(&keys),
+            "expected B=1 or 2, Q and K in 1..=32768"
+        );
+        Ok(Self {
+            batch,
+            queries,
+            keys,
+        })
+    }
+}
+
+fn unpad<T: Copy>(mut values: Vec<T>, heads: usize, rows: usize, pitch: usize) -> Vec<T> {
+    if rows != pitch {
+        for h in 1..heads {
+            let start = h * pitch * 128;
+            values.copy_within(start..start + rows * 128, h * rows * 128);
+        }
+        values.truncate(heads * rows * 128);
+    }
+    values
+}
 
 fn bytes(dir: &Path, name: &str, size: usize) -> Result<Vec<u8>> {
     let path = dir.join(format!("{name}.bin"));
@@ -25,7 +53,7 @@ fn bytes(dir: &Path, name: &str, size: usize) -> Result<Vec<u8>> {
 }
 
 fn bf(dir: &Path, name: &str, n: usize) -> Result<Vec<u16>> {
-    let data = bytes(dir, name, n * CHANNELS * 2)?;
+    let data = bytes(dir, name, n * 2)?;
     let values: Vec<_> = data
         .as_chunks::<2>()
         .0
@@ -78,28 +106,44 @@ fn run(
     stream: &std::sync::Arc<CudaStream>,
     module: &std::sync::Arc<CudaModule>,
     dir: &Path,
-    n: usize,
+    shape: Shape,
     mode: Mode,
 ) -> Result<usize> {
-    const M: usize = 1024;
-    ensure!(matches!(n, 512 | 1024), "unsupported K length");
-    let q = stream.clone_htod(&bf(dir, "q", M)?)?;
-    let k = stream.clone_htod(&bf(dir, "k", n)?)?;
-    let v = stream.clone_htod(&bf(dir, "v", n)?)?;
-    let mut km = stream.alloc_zeros::<u16>(CHANNELS)?;
-    let mut centered = stream.alloc_zeros::<u16>(n * CHANNELS)?;
-    let mut qi = stream.alloc_zeros::<u8>(M * CHANNELS)?;
-    let mut ki = stream.alloc_zeros::<u8>(n * CHANNELS)?;
-    let mut vf = stream.alloc_zeros::<u8>(n * CHANNELS)?;
-    let mut qs = stream.alloc_zeros::<f32>(HEADED * M / 4)?;
-    let mut ks = stream.alloc_zeros::<f32>(HEADED * n / 16)?;
-    let mut vs = stream.alloc_zeros::<f32>(CHANNELS)?;
+    let Shape {
+        batch,
+        queries: m,
+        keys: n,
+    } = shape;
+    let headed = batch * 16;
+    let channels = headed * 128;
+    let mp = m.next_multiple_of(128);
+    let np = n.next_multiple_of(64);
+    let q = stream.clone_htod(&bf(dir, "q", m * channels)?)?;
+    let k = stream.clone_htod(&bf(dir, "k", n * channels)?)?;
+    let v = stream.clone_htod(&bf(dir, "v", n * channels)?)?;
+    let mut km = stream.alloc_zeros::<u16>(channels)?;
+    let mut centered = stream.alloc_zeros::<u16>(n * channels)?;
+    let mut qi = stream.alloc_zeros::<u8>(mp * channels)?;
+    let mut ki = stream.alloc_zeros::<u8>(np * channels)?;
+    let mut vf = stream.alloc_zeros::<u8>(np * channels)?;
+    let mut qs = stream.alloc_zeros::<f32>(headed * mp / 4)?;
+    let mut ks = stream.alloc_zeros::<f32>(headed * np / 16)?;
+    let mut vs = stream.alloc_zeros::<f32>(channels)?;
     let mean = module.load_function("mean_k")?;
     let q8 = module.load_function("quant_q")?;
     let k8 = module.load_function("quant_k")?;
-    let v8 = module.load_function("sage_v_bf16")?;
-    let attn = module.load_function("sage_attention")?;
-    let mut output = stream.alloc_zeros::<u16>(M * CHANNELS)?;
+    let (v_name, v_launch) = if matches!(n, 512 | 1024) {
+        ("sage_v_bf16", config(16, 16, batch, n as u32 / 4))
+    } else {
+        ("sage_v_tail", config(128, 16, batch, 256))
+    };
+    let v8 = module.load_function(v_name)?;
+    let attn = module.load_function(if np == n {
+        "sage_attention"
+    } else {
+        "sage_attention_tail"
+    })?;
+    let mut output = stream.alloc_zeros::<u16>(mp * channels)?;
     let stamp = || stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT));
     let bench = mode == Mode::Profile;
     let phases: &[&str] = if mode == Mode::Compare {
@@ -133,18 +177,19 @@ fn run(
                 }
                 // SAFETY: module, stream and disjoint device allocations belong to this
                 // context. Driver allocations satisfy 2/4-byte scalar alignment. Every
-                // mean CTA owns 32 columns of one head, 16 warps split N/16 rows each. Quant CTAs cover a single group
-                // of 4/16 rows and 128 columns. Both supported N are multiples of 64,
-                // M of 128. Products fit u32. Each V CTA reads 16-byte-aligned vectors and writes eight packed rows
-                // with N entries. All launches, readbacks and releases are ordered on
-                // this stream and no buffer or module is dropped before synchronization.
+                // mean CTA owns 32 columns. Masked Q/K loads and the mean
+                // stop at the true length. INT8 storage uses padded pitches.
+                // The V fast path reads 16-byte aligned vectors for N=512/1024,
+                // otherwise each CTA writes one channel of N padded to 64.
+                // Shape::checked bounds offsets below u32::MAX. Resources
+                // are held on the same stream until synchronization below.
                 unsafe {
                     stream
                         .launch_builder(&mean)
                         .arg(&k)
                         .arg(&mut km)
                         .arg(&(n as u32))
-                        .launch(config(HEADED * 4, 1, 1, 512))?;
+                        .launch(config(headed * 4, 1, 1, 512))?;
                     if bench {
                         times.push(stamp()?);
                     }
@@ -155,8 +200,9 @@ fn run(
                         .arg(&mut qs)
                         .arg(&km)
                         .arg(&mut centered)
-                        .arg(&(M as u32))
-                        .launch(config(M / 4, HEADED, 1, 128))?;
+                        .arg(&(m as u32))
+                        .arg(&(mp as u32))
+                        .launch(config(mp / 4, headed, 1, 128))?;
                     if bench {
                         times.push(stamp()?);
                     }
@@ -168,7 +214,8 @@ fn run(
                         .arg(&km)
                         .arg(&mut centered)
                         .arg(&(n as u32))
-                        .launch(config(n / 16, HEADED, 1, 128))?;
+                        .arg(&(np as u32))
+                        .launch(config(np / 16, headed, 1, 128))?;
                     if bench {
                         times.push(stamp()?);
                     }
@@ -179,7 +226,7 @@ fn run(
                         .arg(&mut vs)
                         .arg(&(n as u32))
                         .arg(&2.25f32)
-                        .launch(config(16, 16, BATCH, n as u32 / 4))?;
+                        .launch(v_launch)?;
                 }
                 if bench {
                     times.push(stamp()?);
@@ -188,8 +235,9 @@ fn run(
             if phase != "quantize" {
                 // SAFETY: contiguous, driver-aligned HND tensors share the same live
                 // stream. Each CTA covers four 16-row warps of one head. K/V copies
-                // are 16-byte aligned, bounded by 8192 bytes each and fenced before reuse. M=1024, N=512 or
-                // 1024, and D=128 are exact multiples of the 16/64/32 MMA tiles. All
+                // are 16-byte aligned and bounded by 8192 bytes each. Barriers
+                // guard tile reuse. Q/K storage pitches are multiples of 128/64
+                // and synthetic keys are masked before the maximum. All
                 // offsets fit u32, and each lane owns disjoint pairs of BF16 outputs.
                 // No allocation or module is released until the stream synchronizes.
                 unsafe {
@@ -202,8 +250,9 @@ fn run(
                         .arg(&ks)
                         .arg(&vs)
                         .arg(&mut output)
+                        .arg(&(np as u32))
                         .arg(&(n as u32))
-                        .launch(config(M / 64, HEADED, 1, 128))?;
+                        .launch(config(mp / 64, headed, 1, 128))?;
                 }
                 if bench {
                     times.push(stamp()?);
@@ -260,18 +309,23 @@ fn run(
             stream.clone_dtoh(t)?.into_iter().map(f32::to_le_bytes),
         )?;
     }
-    for (key, t) in [("q_int8", &qi), ("k_int8", &ki), ("v_fp8", &vf)] {
+    for (key, t, rows, pitch) in [
+        ("q_int8", &qi, m, mp),
+        ("k_int8", &ki, n, np),
+        ("v_fp8", &vf, np, np),
+    ] {
         errors += check(
             dir,
             key,
-            stream.clone_dtoh(t)?.into_iter().map(u8::to_le_bytes),
+            unpad(stream.clone_dtoh(t)?, headed, rows, pitch)
+                .into_iter()
+                .map(u8::to_le_bytes),
         )?;
     }
     errors += check(
         dir,
         "out",
-        stream
-            .clone_dtoh(&output)?
+        unpad(stream.clone_dtoh(&output)?, headed, m, mp)
             .into_iter()
             .map(u16::to_le_bytes),
     )?;
@@ -304,10 +358,71 @@ fn main() -> Result<()> {
     let module = ctx.load_module(Ptx::from_src(source))?;
     println!("device={}", ctx.name()?);
     let mut errors = 0;
-    for (scope, n) in [("self", 1024), ("cross", 512)] {
-        println!("{scope} Q=1024 K={n}");
-        errors += run(&stream, &module, &Path::new(&path).join(scope), n, mode)?;
+    let root = Path::new(&path);
+    let cases = if let Some(key) = root.file_name().and_then(|s| s.to_str()).filter(|s| {
+        s.matches('x').count() == 2 && s.chars().all(|c| c.is_ascii_digit() || c == 'x')
+    }) {
+        let dims = key
+            .split('x')
+            .map(str::parse::<usize>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let shape = Shape::checked(dims[0], dims[1], dims[2])?;
+        vec![(
+            if shape.queries == shape.keys {
+                "self"
+            } else {
+                "cross"
+            },
+            shape,
+        )]
+    } else {
+        vec![
+            ("self", Shape::checked(2, 1024, 1024)?),
+            ("cross", Shape::checked(2, 1024, 512)?),
+        ]
+    };
+    for (scope, shape) in cases {
+        println!(
+            "{scope} Q={} K={} batch={}",
+            shape.queries, shape.keys, shape.batch
+        );
+        errors += run(&stream, &module, &root.join(scope), shape, mode)?;
     }
     ensure!(errors == 0, "{errors} bit mismatches");
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bound_sage_offsets() {
+        for (b, m, n) in [
+            (0, 1, 1),
+            (3, 1, 1),
+            (1, 0, 1),
+            (1, 2, 0),
+            (2, 32769, 1),
+            (2, 1, usize::MAX),
+        ] {
+            assert!(Shape::checked(b, m, n).is_err());
+        }
+        let shape = Shape::checked(2, 32768, 32768).unwrap();
+        for rows in [shape.queries, shape.keys] {
+            assert!(u32::try_from(shape.batch * 16 * rows * 128 * 2).is_ok());
+        }
+    }
+
+    #[test]
+    fn unpad_keeps_head_boundaries() {
+        for (rows, pitch) in [(1, 128), (64, 64), (687, 704), (1008, 1024)] {
+            let input: Vec<u32> = (0..4 * pitch * 128).map(|x| x as u32).collect();
+            let actual = unpad(input, 4, rows, pitch);
+            assert_eq!(actual.len(), 4 * rows * 128);
+            for (i, x) in actual.into_iter().enumerate() {
+                let head = i / (rows * 128);
+                assert_eq!(x as usize, i + head * (pitch - rows) * 128);
+            }
+        }
+    }
 }
