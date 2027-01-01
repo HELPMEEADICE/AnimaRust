@@ -282,7 +282,7 @@ impl Backend for Cuda {
             } else {
                 "online FP32"
             },
-            mixed_attention: "FP16 MMA m16n8k16, online FP32 softmax",
+            mixed_attention: "FP16 MMA m16n8k16, tiled KV for aligned self-attention, online FP32 softmax",
         }
     }
     fn device_name(&self) -> String {
@@ -651,6 +651,42 @@ impl Backend for Cuda {
                             .arg(&(q as i32))
                             .arg(&(heads as i32))
                             .arg(&extent)
+                            .launch(cfg)?;
+                        return Ok(self.track(Data::Float(out)));
+                    }
+                    if dim == 128 && q == k && k.is_multiple_of(64) {
+                        // SAFETY: validation bounds batch*q*heads*128 by i32.
+                        // Each 128-thread block reads eight complete aligned rows
+                        // and initializes exactly 512 disjoint u32 pairs in each
+                        // scratch slice. Stream-ordered ownership retains them
+                        // through the MMA kernel and frees them on all exits.
+                        let mut kt = self.stream_alloc::<u32>(len / 2)?;
+                        let mut vt = self.stream_alloc::<u32>(len / 2)?;
+                        let pack = self.module.load_function("tile_kv128")?;
+                        let event = self.measure("tile_kv128", Some(op), 0)?;
+                        s.launch_builder(&pack)
+                            .arg(input(1)?)
+                            .arg(input(2)?)
+                            .arg(&mut kt)
+                            .arg(&mut vt)
+                            .arg(&(k as i32))
+                            .arg(&(heads as i32))
+                            .launch(LaunchConfig {
+                                grid_dim: ((len / 1024) as u32, 1, 1),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
+                        drop(event);
+                        let fun = self.module.load_function("mixed_tiled128")?;
+                        let _event = self.measure("mixed_tiled128", Some(op), 0)?;
+                        s.launch_builder(&fun)
+                            .arg(x)
+                            .arg(&kt)
+                            .arg(&vt)
+                            .arg(&mut out)
+                            .arg(&(q as i32))
+                            .arg(&(k as i32))
+                            .arg(&(heads as i32))
                             .launch(cfg)?;
                         return Ok(self.track(Data::Float(out)));
                     }

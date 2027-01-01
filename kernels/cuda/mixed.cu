@@ -39,16 +39,36 @@ __device__ __forceinline__ void mma16(float *o,unsigned a,unsigned b,unsigned c,
                  : "+f"(o[0]),"+f"(o[1]),"+f"(o[2]),"+f"(o[3])
                  : "r"(a),"r"(b),"r"(c),"r"(d),"r"(e),"r"(f));
 }
+// Reorder an 8x128 K/V tile into the warp's mma operand order. K pairs
+// adjacent channels, V pairs adjacent rows. Both tiles then load as 32
+// consecutive words per warp, independent of the original head stride.
+extern "C" __global__ void tile_kv128(const float*k,const float*v,
+        unsigned*kt,unsigned*vt,int n,int heads){
+    int g=blockIdx.x, i=threadIdx.x, d=4*(i%32), row=2*(i/32);
+    int h=g/(n/8), r=8*(g%(n/8))+row;
+    int off=((h/heads*n+r)*heads+h%heads)*128+d;
+    float4 x=*(const float4*)(k+off), y=*(const float4*)(k+off+heads*128);
+    float4 a=*(const float4*)(v+off), b=*(const float4*)(v+off+heads*128);
+    int p=g*512+(d/8)*32;
+    int j=p+4*row+(d%8)/2;
+    kt[j]=pair16(x.x,x.y);kt[j+1]=pair16(x.z,x.w);
+    kt[j+4]=pair16(y.x,y.y);kt[j+5]=pair16(y.z,y.w);
+    j=p+4*(d%8)+row/2;
+    vt[j]=pair16(a.x,b.x);vt[j+4]=pair16(a.y,b.y);
+    vt[j+8]=pair16(a.z,b.z);vt[j+12]=pair16(a.w,b.w);
+}
 // Warp-local Flash-style SDPA. A 16 x T score tile stays in registers.
 // Each group of four lanes owns two query rows. No sequence-squared buffer.
-template<int D,int T> __device__ void mixed_attention(const float *q,const float *k,
+template<int D,int T,bool Tiled=false> __device__ void mixed_attention(const float *q,const float *k,
         const float *v,float *out,int M,int N,int heads,int padding=0) {
     int warp=4*blockIdx.x+threadIdx.x/32, first=16*(warp/heads);
     if(first>=M)return;
     int x=(threadIdx.x%32)/4, y=threadIdx.x%4;
     int base=first+x, stride=heads*D, head=(warp%heads)*D;
     int qo=blockIdx.z*M*stride+head,ko=blockIdx.z*(N+padding)*stride+head;
-    q+=qo;k+=ko;v+=ko;out+=qo;
+    q+=qo;out+=qo;
+    int tile=(blockIdx.z*heads+warp%heads)*N*(D/2)+threadIdx.x%32;
+    if(!Tiled){k+=ko;v+=ko;}
     const float neg=-__int_as_float(0x7f800000);
     float mx[2]={neg,neg}, sum[2]={};
     float acc[D/8][4]={};
@@ -64,7 +84,12 @@ template<int D,int T> __device__ void mixed_attention(const float *q,const float
             #pragma unroll
             for(int j=0;j<T/8;j++) {
                 int col=start+j*8+x;
-                mma16(score[j],a,b,c,d,loadpair(k,col,N,stride,lane),loadpair(k,col,N,stride,lane+8));
+                if(Tiled){
+                    int off=tile+(start/8+j)*(D*4)+z*4;
+                    mma16(score[j],a,b,c,d,((const unsigned*)k)[off],((const unsigned*)k)[off+32]);
+                }else{
+                    mma16(score[j],a,b,c,d,loadpair(k,col,N,stride,lane),loadpair(k,col,N,stride,lane+8));
+                }
             }
         }
         #pragma unroll
@@ -112,8 +137,14 @@ template<int D,int T> __device__ void mixed_attention(const float *q,const float
             #pragma unroll
             for(int j=0;j<D/8;j++) {
                 int col=j*8+x;
-                unsigned e=pair16(pos<N?v[pos*stride+col]:0.f,pos+1<N?v[(pos+1)*stride+col]:0.f);
-                unsigned f=pair16(pos+8<N?v[(pos+8)*stride+col]:0.f,pos+9<N?v[(pos+9)*stride+col]:0.f);
+                unsigned e,f;
+                if(Tiled){
+                    int off=tile+(start/8+z)*(D*4)+j*32;
+                    e=((const unsigned*)v)[off];f=((const unsigned*)v)[off+D*4];
+                }else{
+                    e=pair16(pos<N?v[pos*stride+col]:0.f,pos+1<N?v[(pos+1)*stride+col]:0.f);
+                    f=pair16(pos+8<N?v[(pos+8)*stride+col]:0.f,pos+9<N?v[(pos+9)*stride+col]:0.f);
+                }
                 mma16(acc[j],a,b,c,d,e,f);
             }
         }
@@ -146,6 +177,9 @@ template<int D,int T> __device__ void mixed_attention(const float *q,const float
             out[off+1]=half_round(acc[j][2*r+1]*inv);
         }
     }
+}
+extern "C" __global__ void mixed_tiled128(const float*q,const float*k,const float*v,float*o,int m,int n,int h){
+    mixed_attention<128,64,true>(q,k,v,o,m,n,h);
 }
 extern "C" __global__ void mixed64(const float*q,const float*k,const float*v,float*o,int m,int n,int h){
     mixed_attention<64,64>(q,k,v,o,m,n,h);
