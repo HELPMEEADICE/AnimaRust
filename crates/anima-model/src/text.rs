@@ -13,6 +13,9 @@ impl<B: Backend> Network<B> {
             data: self.gpu.text_rope(rows, cols, theta)?,
         })
     }
+    fn trace_text_layer(trace: bool, index: usize) -> bool {
+        trace && (index == 0 || std::env::var_os("ANIMA_TRACE_ALL_TEXT").is_some_and(|v| v == "1"))
+    }
     fn qwen(&self, ids: &[u32], trace: bool) -> Result<Mat<B>> {
         let mut x = self.tensor(&self.te().rows("model.embed_tokens.weight", ids)?, 1024)?;
         let rope = self.text_table(ids.len(), 128, 1e6)?;
@@ -24,7 +27,7 @@ impl<B: Backend> Network<B> {
                 &h,
                 &format!("{p}.self_attn"),
                 Some((&rope, &rope)),
-                trace && i == 0,
+                Self::trace_text_layer(trace, i),
                 None,
             )?;
             x = self.add(&x, &a)?;
@@ -61,7 +64,7 @@ impl<B: Backend> Network<B> {
                 &h,
                 &format!("{p}.self_attn"),
                 Some((&qr, &qr)),
-                trace && i == 0,
+                Self::trace_text_layer(trace, i),
                 None,
             )?;
             x = self.add(&x, &a)?;
@@ -72,7 +75,7 @@ impl<B: Backend> Network<B> {
                 &ctx,
                 &format!("{p}.cross_attn"),
                 Some((&qr, &kr)),
-                trace && i == 0,
+                Self::trace_text_layer(trace, i),
                 None,
             )?;
             x = self.add(&x, &a)?;
