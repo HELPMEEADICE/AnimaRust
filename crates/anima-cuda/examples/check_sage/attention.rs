@@ -21,9 +21,9 @@ pub fn ptx() -> String {
 .reqntid 128, 1, 1
 {
     .shared .align 16 .b8 kv[16384];
-    .reg .b32 %th,%sk,%sv,%dstk,%dstv,%lane,%warp;
+    .reg .b32 %th,%sk,%sk2,%sv,%dstk,%dstv,%lane,%warp;
     .reg .b64 %q,%k,%v,%qs,%ks,%vs,%out,%ptr,%off,%step;
-    .reg .b32 %n,%row,%group,%t,%head,%i,%j,%a<16>,%b<2>,%val<2>,%score<4>,%prob<8>,%result<2>,%pair;
+    .reg .b32 %n,%row,%group,%t,%head,%i,%j,%a<16>,%b<4>,%val<4>,%score<4>,%prob<8>,%result<2>,%pair;
     .reg .b16 %h<2>;
     .reg .f32 %qscale,%kscale,%factor,%x,%y,%tmp,%c,%alpha<2>,%m<2>,%sum<2>,%mx<2>,%p<32>,%z<64>;
     .reg .pred %more;
@@ -44,19 +44,29 @@ pub fn ptx() -> String {
     shr.u32 %group,%lane,2;
     and.b32 %t,%lane,3;
     mov.u32 %sk,kv;
-    mad.lo.u32 %sk,%lane,4,%sk;
-    add.u32 %sv,%sk,8192;
+    and.b32 %i,%lane,7;
+    shr.u32 %j,%lane,3;
+    xor.b32 %j,%j,%i;
+    mad.lo.u32 %sk,%i,128,%sk;
+    mad.lo.u32 %sk,%j,16,%sk;
+    xor.b32 %sk2,%sk,64;
+    mov.u32 %sv,kv;
+    add.u32 %sv,%sv,8192;
+    shr.u32 %j,%lane,3;
+    mad.lo.u32 %sv,%i,64,%sv;
+    shr.u32 %i,%i,1;
+    xor.b32 %j,%j,%i;
+    mad.lo.u32 %sv,%j,16,%sv;
     mov.u32 %dstk,kv;
     shr.u32 %j,%th,3;
-    mad.lo.u32 %dstk,%j,16,%dstk;
-    and.b32 %j,%th,7;
-    mad.lo.u32 %dstk,%j,1024,%dstk;
+    and.b32 %i,%j,7;
+    xor.b32 %i,%th,%i;
+    mad.lo.u32 %dstk,%i,16,%dstk;
     mov.u32 %dstv,kv;
     add.u32 %dstv,%dstv,8192;
-    shr.u32 %j,%th,2;
-    mad.lo.u32 %dstv,%j,16,%dstv;
-    and.b32 %j,%th,3;
-    mad.lo.u32 %dstv,%j,2048,%dstv;
+    and.b32 %i,%j,3;
+    xor.b32 %i,%th,%i;
+    mad.lo.u32 %dstv,%i,16,%dstv;
     mad.lo.u32 %j,%head,64,%row;
     mad.lo.u32 %j,%j,16,%group;
     mad.lo.u32 %j,%j,128,%t;
@@ -113,24 +123,24 @@ pub fn ptx() -> String {
         writeln!(s, "    ld.global.u32 %a{j},[%q+{offset}];").unwrap();
     }
     // Four warps reuse the key and value tile. Store 16-byte vectors
-    // in column groups so the 32 lane-specific words occupy distinct
+    // with row-dependent XOR offsets so ldmatrix loads occupy distinct
     // banks. The last barrier in the loop guards tile reuse.
     s.push_str(
         r#"
 tile:
     cp.async.cg.shared.global [%dstk],[%k],16;
-    cp.async.cg.shared.global [%dstk+256],[%k+2048],16;
-    cp.async.cg.shared.global [%dstk+512],[%k+4096],16;
-    cp.async.cg.shared.global [%dstk+768],[%k+6144],16;
+    cp.async.cg.shared.global [%dstk+2048],[%k+2048],16;
+    cp.async.cg.shared.global [%dstk+4096],[%k+4096],16;
+    cp.async.cg.shared.global [%dstk+6144],[%k+6144],16;
     cp.async.commit_group;
     mov.u64 %ptr,%v;
     cp.async.cg.shared.global [%dstv],[%ptr],16;
     add.u64 %ptr,%ptr,%step;
-    cp.async.cg.shared.global [%dstv+512],[%ptr],16;
+    cp.async.cg.shared.global [%dstv+2048],[%ptr],16;
     add.u64 %ptr,%ptr,%step;
-    cp.async.cg.shared.global [%dstv+1024],[%ptr],16;
+    cp.async.cg.shared.global [%dstv+4096],[%ptr],16;
     add.u64 %ptr,%ptr,%step;
-    cp.async.cg.shared.global [%dstv+1536],[%ptr],16;
+    cp.async.cg.shared.global [%dstv+6144],[%ptr],16;
     cp.async.commit_group;
     ld.global.f32 %kscale,[%ks];
     mul.rn.f32 %factor,%qscale,%kscale;
@@ -153,18 +163,16 @@ tile:
     let score = regs("score", 0, 4);
     for tile in 0..8 {
         for d in 0..4 {
-            let offset = tile * 8 * 16 + d * 2048;
-            let a = regs("a", d * 4, 4);
+            let a = regs("a", 4 * d, 4);
             let c = if d == 0 { "{0,0,0,0}" } else { &score };
+            if d % 2 == 0 {
+                let addr = if d == 0 { "sk" } else { "sk2" };
+                writeln!(s,"    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%b0,%b1,%b2,%b3}},[%{addr}+{}];",tile*1024).unwrap();
+            }
+            let b = regs("b", d % 2 * 2, 2);
             writeln!(
                 s,
-                "    ld.shared.u32 %b0,[%sk+{offset}];\n    ld.shared.u32 %b1,[%sk+{}];",
-                offset + 1024
-            )
-            .unwrap();
-            writeln!(
-                s,
-                "    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {score},{a},{{%b0,%b1}},{c};"
+                "    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {score},{a},{b},{c};"
             )
             .unwrap();
         }
@@ -243,10 +251,11 @@ tile:
                 s.push_str("    mov.b32 %result0,0;\n    mov.b32 %result1,0;\n");
             }
             let c = "{%result0,%result1}";
-            writeln!(s,r#"
-    ld.shared.u32 %val0,[%sv+{}];
-    ld.shared.u32 %val1,[%sv+{}];
-    mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {{%result0,%result1}},{a},{{%val0,%val1}},{c};"#,128*d+4096*j,128*d+4096*j+2048).unwrap();
+            if j == 0 {
+                writeln!(s,"    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%val0,%val1,%val2,%val3}},[%sv+{}];",d*512).unwrap();
+            }
+            let val = regs("val", j * 2, 2);
+            writeln!(s,"    mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {{%result0,%result1}},{a},{val},{c};").unwrap();
         }
         for r in 0..2 {
             writeln!(s, "    mov.b32 {{%h0,%h1}},%result{r};").unwrap();
