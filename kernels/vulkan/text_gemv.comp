@@ -1,0 +1,38 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Single-row FP32 GEMV and SGEMM for a small number of rows. Each
+// subgroup handles complete, disjoint teams of 8, 16 or 32 lanes.
+layout(local_size_x=128) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+layout(binding=1,std430) readonly buffer X { float x[]; };
+layout(binding=2,std430) readonly buffer W { float w[]; };
+layout(binding=3,std430) readonly buffer Bias { float bias[]; };
+layout(push_constant) uniform Params { uint m,n,k,hasBias,lanes; };
+
+void main() {
+    uint lane=gl_SubgroupInvocationID%lanes;
+    uint col=(gl_WorkGroupID.x*128+gl_SubgroupID*32+gl_SubgroupInvocationID)/lanes;
+    uint row=gl_WorkGroupID.y;
+    if(col>=n||row>=m) return;
+    precise float sum=0.0;
+    if(m==1) {
+        for(uint i=lane;i<k;i+=lanes)
+            sum=fma(x[i],w[col*k+i],sum);
+        for(uint d=lanes/2;d>0;d>>=1)
+            sum+=subgroupShuffleXor(sum,d);
+    } else {
+        // Split into contiguous 256-feature slices. Sum the partials
+        // on each lane before folding the sixteen lanes in index order.
+        precise float acc=0.0;
+        for(uint p=0;p<k;p+=256) {
+            precise float part=0.0;
+            for(uint i=p+lane;i<min(p+256,k);i+=lanes)
+                part=fma(x[row*k+i],w[col*k+i],part);
+            acc+=part;
+        }
+        uint base=gl_SubgroupInvocationID-lane;
+        for(uint j=0;j<lanes;j++)
+            sum+=subgroupShuffle(acc,base+j);
+    }
+    if(lane==0)dst[row*n+col]=hasBias!=0 ? sum+bias[col] : sum;
+}

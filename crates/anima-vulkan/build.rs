@@ -43,6 +43,7 @@ fn main() {
         "norm_vector",
         "rms_rope",
         "text_gemm",
+        "text_gemv",
         "gemm",
         "gemv",
         "cooperative",
