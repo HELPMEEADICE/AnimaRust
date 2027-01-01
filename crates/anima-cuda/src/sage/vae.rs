@@ -9,7 +9,15 @@ use anima_loader::Weights;
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::*;
 use half::bf16;
-use std::{collections::HashMap, rc::Rc, sync::Arc};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::Write,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+};
 
 const MEAN: [f32; 16] = [
     -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134, -0.0715, 0.5517,
@@ -22,7 +30,90 @@ const STD: [f32; 16] = [
 const TILE: usize = 8192;
 type Buf = CudaSlice<u16>;
 
+/// Single-decode debug capture compatible with tools/trace_sage_vae.py.
+/// Copies only live HWC tensors, except for explicitly labelled norm probes.
+/// The manifest is written last so an interrupted dump has no success marker.
+struct Trace {
+    dir: PathBuf,
+    all: bool,
+    nodes: Map<String, Value>,
+}
+
+impl Trace {
+    fn open() -> Result<Option<Self>> {
+        let Some(path) = std::env::var_os("ANIMA_SAGE_VAE_TRACE") else {
+            return Ok(None);
+        };
+        let dir = PathBuf::from(path);
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::create_dir(&dir).with_context(|| {
+            format!(
+                "ANIMA_SAGE_VAE_TRACE requires a new directory: {}",
+                dir.display()
+            )
+        })?;
+        Ok(Some(Self {
+            dir,
+            all: std::env::var_os("ANIMA_SAGE_VAE_TRACE_ALL").is_some_and(|v| v == "1"),
+            nodes: Map::new(),
+        }))
+    }
+
+    fn selected(&self, name: &str) -> bool {
+        self.all
+            || matches!(name, "conv2.in" | "conv2" | "decoder.conv1" | "decoder")
+            || name.starts_with("decoder.middle.0")
+            || name.starts_with("decoder.middle.1")
+    }
+
+    fn write(&mut self, name: &str, side: usize, words: &[u16], replay: bool) -> Result<()> {
+        ensure!(
+            matches!(side, 64 | 128 | 256 | 512)
+                && !words.is_empty()
+                && words.len().is_multiple_of(side * side),
+            "invalid HWC shape for {name}"
+        );
+        ensure!(
+            words.iter().all(|x| x & 0x7f80 != 0x7f80),
+            "nonfinite BF16 {name}"
+        );
+        let file = format!("{name}.bin");
+        let mut out = File::create_new(self.dir.join(&file))?;
+        // Keep host staging bounded even for full-size feature maps.
+        let mut bytes = Vec::with_capacity(1 << 16);
+        for chunk in words.chunks(1 << 15) {
+            bytes.clear();
+            bytes.extend(chunk.iter().flat_map(|v| v.to_le_bytes()));
+            out.write_all(&bytes)?;
+        }
+        let index = self.nodes.len();
+        self.nodes.insert(
+            name.to_owned(),
+            json!({
+                "file": file, "index": index, "shape": [side, side, words.len() / (side * side)],
+                "dtype": "bfloat16", "layout": "HWC", "bytes": size_of_val(words),
+                "origin": if replay { "norm_replay" } else { "live" }
+            }),
+        );
+        Ok(())
+    }
+
+    fn finish(self) -> Result<()> {
+        let out = File::create_new(self.dir.join("manifest.json"))?;
+        serde_json::to_writer_pretty(
+            out,
+            &json!({
+                "backend": "cuda", "all": self.all, "byte_order": "little", "nodes": self.nodes
+            }),
+        )?;
+        Ok(())
+    }
+}
+
 pub(super) struct Decoder {
+    trace: Option<Trace>,
     stream: Arc<CudaStream>,
     capture: Capture,
     model: Weights,
@@ -45,6 +136,7 @@ impl Decoder {
         );
         stream.context().bind_to_thread()?;
         Ok(Self {
+            trace: None,
             stream: stream.clone(),
             capture,
             model,
@@ -52,6 +144,19 @@ impl Decoder {
             ops,
             cache: HashMap::new(),
         })
+    }
+
+    fn dump(&mut self, name: &str, side: usize, data: &Buf, replay: bool) -> Result<()> {
+        if let Some(t) = &mut self.trace
+            && t.selected(name)
+        {
+            self.capture.stage("sage.vae.trace");
+            let words = self
+                .capture
+                .download(&self.stream, "sage.vae.trace", data)?;
+            t.write(name, side, &words, replay)?;
+        }
+        Ok(())
     }
 
     /// Device parameter payloads plus this decoder's private cuBLASLt workspace.
@@ -215,11 +320,37 @@ impl Decoder {
                     .launch(config(rows * n / 256, 1, 1, 256))?;
             }
         }
+        // Save the entire post-bias tensor before any subsequent in-place add.
+        self.dump(prefix, if up { side * 2 } else { side }, &y, false)?;
         Ok(y)
     }
 
     fn norm(&mut self, x: &Buf, prefix: &str, side: usize, silu: bool) -> Result<Buf> {
         self.capture.stage("sage.vae.norm");
+        let y = self.norm_kernel(x, prefix, side, silu)?;
+        if self.trace.as_ref().is_some_and(|t| t.selected(prefix)) {
+            if silu {
+                // The fused launch only materializes the activation. Observe
+                // the pre-SiLU BF16 output with the same input and weights,
+                // without replacing the live result or reusing this probe.
+                self.capture.stage("sage.vae.trace");
+                let probe = self.norm_kernel(x, prefix, side, false)?;
+                self.dump(prefix, side, &probe, true)?;
+                let (parent, index) = prefix.rsplit_once('.').context("invalid Wan norm key")?;
+                let activation = match index {
+                    "0" => "1",
+                    "3" => "4",
+                    _ => anyhow::bail!("unexpected fused norm {prefix}"),
+                };
+                self.dump(&format!("{parent}.{activation}"), side, &y, false)?;
+            } else {
+                self.dump(prefix, side, &y, false)?;
+            }
+        }
+        Ok(y)
+    }
+
+    fn norm_kernel(&mut self, x: &Buf, prefix: &str, side: usize, silu: bool) -> Result<Buf> {
         ensure!(matches!(side, 64 | 128 | 256 | 512), "invalid VAE side");
         let rows = side * side;
         let c = x.len() / rows;
@@ -286,11 +417,14 @@ impl Decoder {
         y = self.conv(&y, &format!("{prefix}.residual.2"), side, false)?;
         y = self.norm(&y, &format!("{prefix}.residual.3"), side, true)?;
         y = self.conv(&y, &format!("{prefix}.residual.6"), side, false)?;
-        if x.len() != y.len() {
+        let out = if x.len() != y.len() {
             let skip = self.conv(&x, &format!("{prefix}.shortcut"), side, false)?;
-            return self.add(&skip, y);
-        }
-        self.add(&x, y)
+            self.add(&skip, y)?
+        } else {
+            self.add(&x, y)?
+        };
+        self.dump(prefix, side, &out, false)?;
+        Ok(out)
     }
 
     fn attention(&mut self, x: Buf) -> Result<Buf> {
@@ -313,8 +447,11 @@ impl Decoder {
                 .arg(&mut y)
                 .launch(config(64, 3, 1, 128))?;
         }
+        self.dump("decoder.middle.1.proj.in", 64, &y, false)?;
         let y = self.conv(&y, "decoder.middle.1.proj", 64, false)?;
-        self.add(&x, y)
+        let out = self.add(&x, y)?;
+        self.dump("decoder.middle.1", 64, &out, false)?;
+        Ok(out)
     }
 
     /// Decode channel-major latent values to interleaved RGB in Wan's native range.
@@ -325,6 +462,7 @@ impl Decoder {
             "invalid VAE latent"
         );
         self.stream.context().bind_to_thread()?;
+        self.trace = Trace::open()?;
         let mut input = vec![0u16; 65_536];
         for (i, pixel) in input.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             for c in 0..16 {
@@ -334,6 +472,7 @@ impl Decoder {
         let mut x = self
             .capture
             .upload(&self.stream, "sage.vae.input", &input)?;
+        self.dump("conv2.in", 64, &x, false)?;
         x = self.conv(&x, "conv2", 64, false)?;
         x = self.conv(&x, "decoder.conv1", 64, false)?;
         x = self.resnet(x, "decoder.middle.0", 64)?;
@@ -345,6 +484,7 @@ impl Decoder {
             if i % 4 == 3 {
                 x = self.conv(&x, &format!("{prefix}.resample.1"), side, true)?;
                 side *= 2;
+                self.dump(&prefix, side, &x, false)?;
             } else {
                 x = self.resnet(x, &prefix, side)?;
             }
@@ -353,9 +493,12 @@ impl Decoder {
         x = self.conv(&x, "decoder.head.2", side, false)?;
         ensure!(x.len() == 512 * 512 * 3, "invalid VAE output");
         self.capture.stage("sage.vae.output");
-        let image: Vec<_> = self
-            .capture
-            .download(&self.stream, "sage.vae.output", &x)?
+        let words = self.capture.download(&self.stream, "sage.vae.output", &x)?;
+        if let Some(mut trace) = self.trace.take() {
+            trace.write("decoder", 512, &words, false)?;
+            trace.finish()?;
+        }
+        let image: Vec<_> = words
             .into_iter()
             .map(|b| bf16::from_bits(b).to_f32())
             .collect();
