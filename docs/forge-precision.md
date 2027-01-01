@@ -159,3 +159,13 @@ $style = Join-Path $forge 'models/Lora/Style/jinchi_style_anima_v1.safetensors'
 - Qwen eager 的两个旋转乘积先各自舍入 FP32，再相加。修改后 CUDA 的正负文本嵌入均逐位一致，仍有 adapter 差异。严格 FP32 cuBLASLt 的 bias epilogue 配合 4 MiB 工作空间时，31 行 adapter 的两次 MLP 投影差了 117486/126976 和 802/31744 个值，9 行第二次差 7959/9216。限制到本机参考使用的 1 MiB 后，四个投影全等。见 `artifacts/mp/lt12-test.log`、`mlp-a11.log`。
 - DiT 首块的自注意力、交叉注意力和 8388608 个 GELU 输出全等后，第二次 MLP 投影仍有 65801/2097152 处不同。cuBLAS 将 K 拆成三段累加。对 13 个行数、5 组投影形状进行独立比较，见 `artifacts/mp/dit-gemm12.log`。对 K=8192、N=2048、M≥1024 的打包投影使用零工作空间 cuBLASLt，FP16 输入、FP32 累加和输出，再按模型边界舍入。A12 四组无 LoRA CUDA 自由采样的全部 latent 逐字节一致。未改 Precise 的矩阵分段。
 Vulkan 混合文本投影复测了 M=2..1024、八种 N/K 与偏置组合。最初 8184 组中 8171 组能用一条累加链或四条交替累加链描述。各段长度为 K 除以分段数向上取整，四路每 8 项轮换一次，最后合并两个二元和。部分带偏置的原地归约在首段完成时加偏置。实测范围由 `crates/anima-vulkan/src/text_reduction.rs` 记录，未覆盖的形状仍执行完整 FP32 投影。A14 的两端完整轨迹见[独立验证](mixed-matrix.md)。实测离线 LoRA 舍入和 VAE 偏置的核验见[合并回归](mixed-matrix.md)和[卷积探针](vae-benchmark.md)。
+## Qwen 长序列的后端切换
+
+本机 `backend/operations.py` 在 Q 元素数小于 131072 时沿用 PyTorch 短路径。单图、16 头、每头 128 个值时分界为 64 词元。29 行实测首行就是对应 V。687 行的首行有 862/2048 个值与直接取 V 不同。采用截断高位与舍入低位两部分后，首行全等。这项测量只覆盖本机显式 PyTorch 注意力和 FP32 文本。
+
+| 层 | 权重 | 输入与输出 | 累加及临时量 | Forge 实测 | 原生对应与差异 |
+|---|---|---|---|---|---|
+| 长 Qwen 首层因果 GQA | 无投影权重 | FP32 Q/K/V 与输出 | FP32 分数、分母与分块输出 | 捕获结果与强制 Efficient SDPA 逐位相同 | CUDA 采用 TF32 补偿乘积，Vulkan 以 FP16 协作矩阵配合二次幂缩放模拟。A23 的 1406976 个输出分别有 0、2 个值不同 |
+| 512×384 串行 DiT 方阵投影 | FP16 | FP16 乘数，模型边界舍入 FP16 | FP32 | 本机 M=768、K=N=2048 没有分段 | CUDA 混合模式 M 为 384、768、1536 时使用无工作空间 cuBLASLt，Vulkan 用完整 K 归约 |
+
+用 Forge 解释器运行 `python -I -B tools/check_text_sdpa.py --gpu --sweep`，从独立转储读取首层 Q/K/V。A23 的完整 687 行和 14 个 64 至 513 行的前缀与指定 Efficient SDPA 的结果逐位一致。前缀复用固定输入，仅验证算子。原始 JSON 存于 `artifacts/mp/check-text-a23.json`。短文本和 Precise 保留独立路径。此处的 64 行分界不适用于不同头数、精度或注意力后端。

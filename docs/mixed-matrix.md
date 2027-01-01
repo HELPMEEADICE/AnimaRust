@@ -106,3 +106,9 @@ A15 在此基础上改进解码器。双端合批 DPM++ 2M [完整 110 节点](b
 - [A16 完整结果](benchmark/mp-matrix-v16.csv) 中 2.9B、社区模型两端通过。双 LoRA 均从第 11 步超限。CUDA 首块 Q 投影有 1586/2097152 个元素不同。第二个适配器是 rank 48 的 BF16 文件，首块 Q 投影中 down 的 17 个、up 的 494 个低幅值在转换到 FP16 时发生舍入。模型中的 BF16 文件与 LoRA 源矩阵有各自的计算路径。
 - [A17 矩阵分块实验](benchmark/mp-matrix-v17.csv) 的 Vulkan 合批样例各 55 项均通过，与 A15 的全部 65 份张量文件同字节，含附加诊断。
 - [A18 复测](benchmark/mp-matrix-v18.csv) 离线合并按源类型直接读取 FP32 因子，保留缩放前的低幅值。首层 Q 投影不再有差异，双端 110 项均通过，106 项逐字节一致。历史分支仍以半精度读取原来的因子。
+## A20 至 A23 的长提示与非单位 Shift
+
+两份隔离参考位于 `artifacts/mp-forge/long-fp16-3-{dpmpp-2m,euler-a}`。标准版，512×384，正向 Qwen 687 行、T5 781 行，串行 CFG 4，CPU 种子 9876，Shift 3，12 步。求解器使用 DPM++ 2M / Normal 和 Euler A / Simple。Rust 仅接收种子。参考采集同时检查训练网格、预测器和实际步骤，`tools/mixed_matrix.py` 核对独立的原生随机流。
+
+- [A20 包](benchmark/mp-matrix-v20-long.csv) 四组均超限。CUDA 首块 Q 投影有 15139 个元素不同。[A21](benchmark/mp-matrix-v21.csv) 和 [A22](benchmark/mp-matrix-v22.csv) 将混合 DiT 的 M=768 方阵投影改成无拆分累加，首块 Q 全等，长提示仍超限。诊断模式 `ANIMA_TRACE_PROJECTIONS=1` 配合单图 `--dump` 额外导出首层正向文本、适配器及 DiT 投影，不用于计时。
+- [A23](benchmark/mp-matrix-v23.csv) CUDA 两组各通过 55 项，其中 53 项逐字节一致，包括每一步 latent。另两项是 VAE 和 RGB。DPM++ 2M 和 Euler A 的 RGB PSNR 分别为 60.60 与 47.54 dB。Vulkan 仍从第 11 步和 VAE 开始超限，保留失败数据。固定输入的结果另见[精度映射](forge-precision.md)。

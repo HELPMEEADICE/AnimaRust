@@ -2,6 +2,12 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 混合精度 A23
+
+提交 `2b1488b`。A20 包已验证，见[清单与校验](docs/release-a20.md)。原有精确模式基线未改。A21 至 A23 的 [Shift 3 长提示](docs/mixed-matrix.md) 引入独立 Forge 参考，修正 CUDA M=768 的投影归约与长 Qwen GQA。A23 双端 4 个文本实卡测试和两个混合测试通过。格式、clippy 与工作区测试通过。CUDA 110/110 个节点通过，106 个同字节。Vulkan 两组仍超限，首层 Qwen 注意力差两个值，适配器自注意力和末层投影待修复。详见 `artifacts/mp/x23-vulkan` 与 `artifacts/mp-matrix-v23`。A23 初版语法错误记录于 `text-a23.log`，修正后见 `text-a23b.log`。
+
+K 盘不足 9 GiB，新大文件保存在已忽略的 `artifacts/mp/large`，本机联接到 `E:/AnimaRust-artifacts/2027-01-01`。不覆盖先前实验。当前仍为开发版，默认 BF16/SageAttention、量化原生路径、跨硬件与发布矩阵待验。
+
 ## 2027-01-01 混合精度 A20
 
 写入本节前 HEAD 为 `f450b1f`，A19 的 Windows 包对应 `b4cf56f`。之前的[开发快照校验结果](docs/release-a19.md)和 `artifacts/mp/packages-a19` 保留。A19 双端与单端共 4 次隔离 Precise 真实出图全部通过，同后端 PNG 一致。完整 26 项显式硬件测试通过。实际 48 张 PNG 在 32 对 RGB 比较中全部通过。CUDA-only、Vulkan-only、双端 clippy 和 Linux 两种目标 check 均通过。

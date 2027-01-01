@@ -6,6 +6,8 @@
 
 验证分为独立的算子测试、固定初始噪声下的逐层对照、最终 PNG 对照。所有阈值按同一份权重、同一采样参数比较。切换权重或精度时重新建立对应的参考。
 
+固定输入的长 Qwen 检查使用 `python -I -B tools/check_text_sdpa.py --gpu --sweep`。完整验证运行 `python -I -B tools/mixed_matrix.py --cases long-fp16-3-dpmpp-2m long-fp16-3-euler-a --devices cuda vulkan --out artifacts/new-long-run`，需先完成独立参考采集和构建。选择未使用的输出目录。两种验证的输入边界和历史失败见[逐层结果](mixed-matrix.md)。
+
 ## 回归范围
 
 新构建使用同一份 `tools/fp16-flow.json` 和原有 CLI 校验器。[同权重回归](regression.md)固定噪声，检查 22 组配置，另用 Python 重算全部指标并核对解码像素。[采样器回归](solver-matrix.md)只提供种子，原生生成每一步所需的随机数。CUDA 专项另有[注意力核逐值测试](sdpa.md)。[固定速度场回放](solver-replay.md)单独检查积分器。仅通过速度场回放或图像指标不能替代全轨迹通过。
