@@ -18,9 +18,11 @@ pub fn ptx() -> String {
     .param .u64 qs, .param .u64 ks, .param .u64 vs,
     .param .u64 output, .param .u32 keys
 )
-.reqntid 32, 1, 1
+.reqntid 128, 1, 1
 {
-    .reg .b64 %q,%k,%v,%qs,%ks,%vs,%out,%ptr,%off;
+    .shared .align 16 .b8 kv[16384];
+    .reg .b32 %th,%sk,%sv,%dstk,%dstv,%lane,%warp;
+    .reg .b64 %q,%k,%v,%qs,%ks,%vs,%out,%ptr,%off,%step;
     .reg .b32 %n,%row,%group,%t,%head,%i,%j,%a<16>,%b<2>,%val<2>,%score<4>,%prob<8>,%result<2>,%pair;
     .reg .b16 %h<2>;
     .reg .f32 %qscale,%kscale,%factor,%x,%y,%tmp,%c,%alpha<2>,%m<2>,%sum<2>,%mx<2>,%p<32>,%z<64>;
@@ -35,9 +37,26 @@ pub fn ptx() -> String {
     ld.param.u32 %n,[keys];
     mov.u32 %head,%ctaid.y;
     mov.u32 %row,%ctaid.x;
-    mov.u32 %i,%tid.x;
-    shr.u32 %group,%i,2;
-    and.b32 %t,%i,3;
+    mov.u32 %th,%tid.x;
+    and.b32 %lane,%th,31;
+    shr.u32 %warp,%th,5;
+    mad.lo.u32 %row,%row,4,%warp;
+    shr.u32 %group,%lane,2;
+    and.b32 %t,%lane,3;
+    mov.u32 %sk,kv;
+    mad.lo.u32 %sk,%lane,4,%sk;
+    add.u32 %sv,%sk,8192;
+    mov.u32 %dstk,kv;
+    shr.u32 %j,%th,3;
+    mad.lo.u32 %dstk,%j,16,%dstk;
+    and.b32 %j,%th,7;
+    mad.lo.u32 %dstk,%j,1024,%dstk;
+    mov.u32 %dstv,kv;
+    add.u32 %dstv,%dstv,8192;
+    shr.u32 %j,%th,2;
+    mad.lo.u32 %dstv,%j,16,%dstv;
+    and.b32 %j,%th,3;
+    mad.lo.u32 %dstv,%j,2048,%dstv;
     mad.lo.u32 %j,%head,64,%row;
     mad.lo.u32 %j,%j,16,%group;
     mad.lo.u32 %j,%j,128,%t;
@@ -50,9 +69,9 @@ pub fn ptx() -> String {
     mul.wide.u32 %off,%j,4;
     add.u64 %qs,%qs,%off;
     ld.global.f32 %qscale,[%qs];
-    mad.lo.u32 %j,%head,%n,%group;
+    mul.lo.u32 %j,%head,%n;
     mul.lo.u32 %j,%j,128;
-    mad.lo.u32 %j,%t,4,%j;
+    mad.lo.u32 %j,%th,16,%j;
     cvt.u64.u32 %off,%j;
     add.u64 %k,%k,%off;
     mul.lo.u32 %j,%head,%n;
@@ -60,9 +79,12 @@ pub fn ptx() -> String {
     add.u32 %j,%j,%t;
     mul.wide.u32 %off,%j,4;
     add.u64 %ks,%ks,%off;
-    mad.lo.u32 %j,%head,128,%group;
+    shr.u32 %j,%th,2;
+    mad.lo.u32 %j,%head,128,%j;
     mul.lo.u32 %j,%j,%n;
-    mad.lo.u32 %j,%t,4,%j;
+    and.b32 %i,%th,3;
+    mad.lo.u32 %j,%i,16,%j;
+    mul.wide.u32 %step,%n,32;
     cvt.u64.u32 %off,%j;
     add.u64 %v,%v,%off;
     mul.lo.u32 %j,%head,128;
@@ -90,8 +112,31 @@ pub fn ptx() -> String {
         let offset = j / 4 * 32 + (j % 2) * 8 * 128 + (j / 2 % 2) * 16;
         writeln!(s, "    ld.global.u32 %a{j},[%q+{offset}];").unwrap();
     }
+    // Four warps reuse the key and value tile. Store 16-byte vectors
+    // in column groups so the 32 lane-specific words occupy distinct
+    // banks. The last barrier in the loop guards tile reuse.
     s.push_str(
-        "tile:\n    ld.global.f32 %kscale,[%ks];\n    mul.rn.f32 %factor,%qscale,%kscale;\n",
+        r#"
+tile:
+    cp.async.cg.shared.global [%dstk],[%k],16;
+    cp.async.cg.shared.global [%dstk+256],[%k+2048],16;
+    cp.async.cg.shared.global [%dstk+512],[%k+4096],16;
+    cp.async.cg.shared.global [%dstk+768],[%k+6144],16;
+    cp.async.commit_group;
+    mov.u64 %ptr,%v;
+    cp.async.cg.shared.global [%dstv],[%ptr],16;
+    add.u64 %ptr,%ptr,%step;
+    cp.async.cg.shared.global [%dstv+512],[%ptr],16;
+    add.u64 %ptr,%ptr,%step;
+    cp.async.cg.shared.global [%dstv+1024],[%ptr],16;
+    add.u64 %ptr,%ptr,%step;
+    cp.async.cg.shared.global [%dstv+1536],[%ptr],16;
+    cp.async.commit_group;
+    ld.global.f32 %kscale,[%ks];
+    mul.rn.f32 %factor,%qscale,%kscale;
+    cp.async.wait_group 1;
+    bar.sync 0;
+"#,
     );
     // SM89 fuses the log2 scale with the Q/K scales except for the
     // final two tiles. Their FP32 rounding points are observable in BF16.
@@ -108,13 +153,13 @@ pub fn ptx() -> String {
     let score = regs("score", 0, 4);
     for tile in 0..8 {
         for d in 0..4 {
-            let offset = tile * 8 * 128 + d * 32;
+            let offset = tile * 8 * 16 + d * 2048;
             let a = regs("a", d * 4, 4);
             let c = if d == 0 { "{0,0,0,0}" } else { &score };
             writeln!(
                 s,
-                "    ld.global.u32 %b0,[%k+{offset}];\n    ld.global.u32 %b1,[%k+{}];",
-                offset + 16
+                "    ld.shared.u32 %b0,[%sk+{offset}];\n    ld.shared.u32 %b1,[%sk+{}];",
+                offset + 1024
             )
             .unwrap();
             writeln!(
@@ -190,7 +235,7 @@ pub fn ptx() -> String {
         )
         .unwrap();
     }
-    s.push_str("    mov.u64 %ptr,%v;\n    mul.wide.u32 %off,%n,8;\n");
+    s.push_str("    cp.async.wait_group 0;\n    bar.sync 0;\n");
     for d in 0..16 {
         for j in 0..2 {
             let a = regs("prob", 4 * j, 4);
@@ -199,9 +244,9 @@ pub fn ptx() -> String {
             }
             let c = "{%result0,%result1}";
             writeln!(s,r#"
-    ld.global.u32 %val0,[%ptr+{}];
-    ld.global.u32 %val1,[%ptr+{}];
-    mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {{%result0,%result1}},{a},{{%val0,%val1}},{c};"#,32*j,32*j+16).unwrap();
+    ld.shared.u32 %val0,[%sv+{}];
+    ld.shared.u32 %val1,[%sv+{}];
+    mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {{%result0,%result1}},{a},{{%val0,%val1}},{c};"#,128*d+4096*j,128*d+4096*j+2048).unwrap();
         }
         for r in 0..2 {
             writeln!(s, "    mov.b32 {{%h0,%h1}},%result{r};").unwrap();
@@ -214,10 +259,10 @@ pub fn ptx() -> String {
                 .unwrap();
             }
         }
-        s.push_str("    add.u64 %ptr,%ptr,%off;\n");
     }
     s.push_str(
         r#"
+    bar.sync 0;
     add.u32 %i,%i,64;
     add.u64 %k,%k,8192;
     add.u64 %v,%v,64;

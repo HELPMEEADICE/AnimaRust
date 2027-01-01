@@ -153,7 +153,8 @@ fn run(
             times.push(stamp()?);
         }
         // SAFETY: contiguous, driver-aligned HND tensors share the same live
-        // stream. One warp covers 16 rows of a single head. M=1024, N=512 or
+        // stream. Each CTA covers four 16-row warps of one head. K/V copies
+        // are 16-byte aligned, bounded by 8192 bytes each and fenced before reuse. M=1024, N=512 or
         // 1024, and D=128 are exact multiples of the 16/64/32 MMA tiles. All
         // offsets fit u32, and each lane owns disjoint pairs of BF16 outputs.
         // No allocation or module is released until the stream synchronizes.
@@ -168,7 +169,7 @@ fn run(
                 .arg(&vs)
                 .arg(&mut output)
                 .arg(&(n as u32))
-                .launch(config(M / 16, HEADED, 1, 32))?;
+                .launch(config(M / 64, HEADED, 1, 128))?;
         }
         if bench {
             times.push(stamp()?);
