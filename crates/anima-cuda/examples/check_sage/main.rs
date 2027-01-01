@@ -245,7 +245,7 @@ fn execute(
                 // The V fast path reads 16-byte aligned vectors for N=512/1024,
                 // otherwise each CTA writes one channel of N padded to 64.
                 // Shape::checked bounds offsets below u32::MAX. Resources
-                // are held on the same stream until synchronization below.
+                // use stream guards that order release after the final kernel.
                 unsafe {
                     stream
                         .launch_builder(&mean)
@@ -302,7 +302,7 @@ fn execute(
                 // guard tile reuse. Q/K storage pitches are multiples of 128/64
                 // and synthetic keys are masked before the maximum. All
                 // offsets fit u32, and each lane owns disjoint pairs of BF16 outputs.
-                // No allocation or module is released until the stream synchronizes.
+                // All buffers use cudarc guards for ordered reuse and release.
                 unsafe {
                     stream
                         .launch_builder(&attn)
@@ -325,7 +325,9 @@ fn execute(
                 end.record(stream)?;
             }
         }
-        stream.synchronize()?;
+        if reference.is_some() || mode != Mode::Check {
+            stream.synchronize()?;
+        }
         if mode == Mode::Compare {
             let mut samples = Vec::new();
             for (a, b) in &pairs {
@@ -418,6 +420,13 @@ fn main() -> Result<()> {
     ensure!(ctx.compute_capability()? == (8, 9), "probe requires SM89");
     let stream = ctx.default_stream();
     let mode = match std::env::args_os().nth(2) {
+        Some(x) if x == "--sample" => {
+            let out = std::env::args_os()
+                .nth(3)
+                .context("expected a new output directory")?;
+            let module = ctx.load_module(Ptx::from_src(source))?;
+            return block::sample(&stream, &module, Path::new(&path), Path::new(&out));
+        }
         Some(x) if x == "--block" || x == "--stack" || x == "--prediction" => {
             let module = ctx.load_module(Ptx::from_src(source))?;
             return block::validate(
@@ -439,7 +448,7 @@ fn main() -> Result<()> {
         Some(x) if x == "--bench" => Mode::Profile,
         Some(x) if x == "--compare" => Mode::Compare,
         _ => anyhow::bail!(
-            "expected --prediction, --block, --stack, --chain, --bench, --compare, --tune-bf16 or --tune-fp16"
+            "expected --sample, --prediction, --block, --stack, --chain, --bench, --compare, --tune-bf16 or --tune-fp16"
         ),
     };
     let module = ctx.load_module(Ptx::from_src(source))?;

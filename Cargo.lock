@@ -65,6 +65,8 @@ name = "anima-cuda"
 version = "0.1.0-dev"
 dependencies = [
  "anima-loader",
+ "anima-model",
+ "anima-sampler",
  "anima-tensor",
  "anyhow",
  "cudarc",
