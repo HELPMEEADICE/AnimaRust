@@ -287,6 +287,27 @@ fn sage_auto() -> Result<()> {
         auto.memory().0 == live_base,
         "resident bytes changed after merge unload"
     );
+    // The optional mixed file has 280 DiT and 196 Qwen projections.
+    // Commit the new set off device before dropping the resident Sage plan.
+    let text_mix = if let Some(path) = env::var_os("ANIMA_TEXT_LORA") {
+        let specs = [(PathBuf::from(path), 0.8)];
+        let report = auto.merge_loras(&specs)?;
+        ensure!(report[0].matched == 476 && report[0].unmatched.is_empty());
+        ensure!(auto.merged_matrices() == 476 && !auto.precision().sage);
+        auto.trim()?;
+        let deferred = auto.memory().0;
+        ensure!(
+            deferred < 1024 * 1024 * 1024,
+            "fallback merge eagerly uploaded projections ({deferred} bytes)"
+        );
+        let rgb = draw(&mut auto, &a, Attention::Fp16)?;
+        auto.merge_loras(&[])?;
+        compare(&mut auto, &a, Attention::Sage, &first, "text mix unload")?;
+        eprintln!("476 mixed targets, before draw {deferred} tracked device bytes");
+        Some((specs, rgb))
+    } else {
+        None
+    };
     drop(auto);
 
     // Keep a single set of weights on the device. Compare actual pixels to
@@ -383,6 +404,17 @@ fn sage_auto() -> Result<()> {
         &merged_cfg1,
         "explicit merged CFG=1",
     )?;
+    if let Some((specs, rgb)) = text_mix {
+        fp16.merge_loras(&specs)?;
+        compare(
+            &mut fp16,
+            &a,
+            Attention::Fp16,
+            &rgb,
+            "explicit text mixture",
+        )?;
+        ensure!(locked != rgb);
+    }
     println!(
         "Sage and Auto single/double merge matched ({} / {} unique targets), including CFG=1 recovery",
         one.targets, both.targets

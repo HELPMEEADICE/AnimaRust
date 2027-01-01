@@ -40,3 +40,6 @@ cargo build --release --manifest-path tools/text_lora/Cargo.toml --target-dir ta
 ```
 
 输出内的 `report.json` 保存逐张量结果、维度与阈值。样本、原始张量和本地路径不随仓库分发。
+## 独立工具维护
+
+A59 将独立工具接到新 `LoraMode::Online`，避免主工作区测试遗漏路径引用的接口变化。该工具有自己的 Cargo 工作区，单独执行 `cargo test --release --manifest-path tools/text_lora/Cargo.toml --no-run` 和 `cargo build --release --manifest-path tools/text_lora/Cargo.toml`。仅引入网络的一部分，独立构建会报告未使用的投影和缓存入口。双端的 base、active、zero 三次文本回归实测通过，报告 `artifacts/mp/large/qwen-oracle-01/report.json`。两端清理空闲池后都从 1,084,700,672 字节升至 1,094,793,216 字节，再恢复到原值。

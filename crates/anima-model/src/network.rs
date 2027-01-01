@@ -40,6 +40,15 @@ impl Trace {
     }
 }
 
+/// Adaptive engines defer uploading a proposed set until the old plan has
+/// been released. A mixed text/DiT set still needs the base FP16 plan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoraMode {
+    Online,
+    Device,
+    Deferred { sage: bool },
+}
+
 pub(crate) struct Network<B: Backend> {
     pub gpu: B,
     pub plan: crate::Plan,
@@ -50,7 +59,8 @@ pub(crate) struct Network<B: Backend> {
     cache: RefCell<HashMap<String, B::Buf>>,
     adapters: HashMap<String, Vec<Delta<B::Buf>>>,
     merged: HashMap<String, B::Buf>,
-    pub merged_dit: anima_tensor::MergedDit,
+    pub deferred: anima_tensor::MergedDit,
+    deferred_requires_base: bool,
     host: RefCell<HashMap<String, Vec<half::f16>>>,
     scratch: RefCell<Vec<half::f16>>,
     pub cpu_offload: bool,
@@ -80,7 +90,8 @@ impl<B: Backend> Network<B> {
             cache: RefCell::default(),
             adapters: HashMap::new(),
             merged: HashMap::new(),
-            merged_dit: Default::default(),
+            deferred: Default::default(),
+            deferred_requires_base: false,
             host: RefCell::default(),
             scratch: RefCell::default(),
             cpu_offload: false,
@@ -126,7 +137,7 @@ impl<B: Backend> Network<B> {
             &self.dit
         }
     }
-    pub fn set_loras(&mut self, loras: Vec<Lora>, merge: bool, share_dit: bool) -> Result<()> {
+    pub fn set_loras(&mut self, loras: Vec<Lora>, mode: LoraMode) -> Result<()> {
         let mut adapters: HashMap<String, Vec<Delta<B::Buf>>> = HashMap::new();
         let mut groups: HashMap<String, Vec<anima_loader::Layer>> = HashMap::new();
         for lora in loras {
@@ -145,7 +156,7 @@ impl<B: Backend> Network<B> {
                     "incompatible LoRA target {}",
                     l.name
                 );
-                if merge {
+                if mode != LoraMode::Online {
                     ensure!(
                         !self.plan.source_text_weights
                             || !(l.name.starts_with("model.")
@@ -163,7 +174,7 @@ impl<B: Backend> Network<B> {
                 });
             }
         }
-        let mut merged_dit = HashMap::new();
+        let mut deferred = HashMap::new();
         let mut merged = HashMap::new();
         for (name, layers) in groups {
             let source = self.source(&name);
@@ -173,7 +184,14 @@ impl<B: Backend> Network<B> {
                     && source.packed_fp8(&name)?.is_none(),
                 "use runtime adapters to keep {name} quantized"
             );
-            let base = source.f16(&name)?;
+            let mut base = Vec::new();
+            base.try_reserve_exact(
+                layers[0]
+                    .input
+                    .checked_mul(layers[0].output)
+                    .context("LoRA base length overflow")?,
+            )?;
+            source.fill_f16(&name, &mut base)?;
             let text = name.starts_with("model.") || name.starts_with("llm_adapter.");
             let mixed = if text {
                 self.plan.float_text
@@ -181,10 +199,10 @@ impl<B: Backend> Network<B> {
                 self.plan.mixed_dit
             };
             let combined = crate::merge::merge(&base, &layers, mixed)?;
-            if share_dit {
+            if matches!(mode, LoraMode::Deferred { .. }) {
                 // Keep one immutable temporary. Only the selected precision
                 // uploads it, avoiding two full sets of device projections.
-                merged_dit.insert(name, combined);
+                deferred.insert(name, combined);
                 continue;
             }
             let weight = if text && self.plan.float_text {
@@ -194,19 +212,21 @@ impl<B: Backend> Network<B> {
             };
             merged.insert(name, weight);
         }
-        if !self.merged_dit.is_empty() || !merged_dit.is_empty() {
+        if !self.deferred.is_empty() || !deferred.is_empty() {
             self.clear_cache();
         }
-        self.merged_dit = merged_dit.into();
+        self.deferred_requires_base =
+            mode == LoraMode::Deferred { sage: false } && !deferred.is_empty();
+        self.deferred = deferred.into();
         self.merged = merged;
         self.adapters = adapters;
         Ok(())
     }
     pub fn merged_matrices(&self) -> usize {
-        self.merged.len() + self.merged_dit.len()
+        self.merged.len() + self.deferred.len()
     }
     pub fn needs_adapter_fallback(&self) -> bool {
-        !self.adapters.is_empty() || !self.merged.is_empty()
+        self.deferred_requires_base || !self.adapters.is_empty() || !self.merged.is_empty()
     }
     pub fn clear_cache(&self) {
         self.cache.borrow_mut().clear();
@@ -498,6 +518,9 @@ impl<B: Backend> Network<B> {
             // Forge widens its stored low-precision parameters to match the FP32
             // token stream. Never round the activation before the dot product.
             let w = self.cached(&name, || {
+                if let Some(data) = self.deferred.get(&name) {
+                    return self.gpu.upload(&data.to_f32_vec());
+                }
                 if self.plan.source_text_weights {
                     return self.gpu.upload(&src.f32(&name)?);
                 }
@@ -509,7 +532,7 @@ impl<B: Backend> Network<B> {
             project_text(&w, &mut biased)?
         } else {
             let w = self.cached(&name, || {
-                if let Some(data) = self.merged_dit.get(&name) {
+                if let Some(data) = self.deferred.get(&name) {
                     return self.gpu.weight(data);
                 }
                 if self.cpu_offload {

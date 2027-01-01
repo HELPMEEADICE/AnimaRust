@@ -46,7 +46,7 @@ fn run<B: Backend>(backend: B) -> Result<()> {
             ensure!(adapter.layers.len() == 196);
             let names: BTreeSet<_> = adapter.layers.iter().map(|l| &l.name).collect();
             ensure!(names.len() == 196, "duplicate Qwen target");
-            net.set_loras(vec![adapter], false)?;
+            net.set_loras(vec![adapter], network::LoraMode::Online)?;
         }
         net.trace.0 = Some(output.join(case));
         for (prefix, prompt) in &prompts {

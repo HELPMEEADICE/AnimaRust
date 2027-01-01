@@ -74,7 +74,9 @@ pub(crate) fn merge(base: &[f16], layers: &[Layer], mixed: bool) -> Result<Vec<f
     // Each worker owns at most 128 KiB of FP32 accumulator for normal Anima
     // shapes. Keep a full row hot and vectorize across input channels.
     let tile = (32768 / k).max(1) * k;
-    let mut out = vec![f16::ZERO; base.len()];
+    let mut out = Vec::new();
+    out.try_reserve_exact(base.len())?;
+    out.resize(base.len(), f16::ZERO);
     out.par_chunks_mut(tile)
         .enumerate()
         .try_for_each(|(idx, dst)| -> Result<()> {

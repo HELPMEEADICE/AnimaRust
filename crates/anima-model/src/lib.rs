@@ -14,7 +14,7 @@ use anima_loader::{Weights, load_lora};
 use anima_sampler::{CpuRng, NvRng};
 use anima_tensor::{Backend, SagePipeline};
 use anyhow::{Context, Result, ensure};
-use network::{Mat, Network};
+use network::{LoraMode, Mat, Network};
 use prompt::Tokenizers;
 use std::{
     fs::File,
@@ -399,7 +399,7 @@ impl<B: Backend> Engine<B> {
                 .sage_pipeline(&self.net.dit, self.net.decoder())
             {
                 Ok(mut pipeline) => {
-                    pipeline.replace_merged(self.net.merged_dit.clone());
+                    pipeline.replace_merged(self.net.deferred.clone());
                     self.sage = Some(pipeline);
                     self.net.plan = choice.mixed;
                 }
@@ -496,7 +496,14 @@ impl<B: Backend> Engine<B> {
         if let Some(choice) = &self.adaptive {
             self.net.plan = choice.base;
         }
-        let result = self.net.set_loras(loaded, merge, share_dit);
+        let mode = if !merge {
+            LoraMode::Online
+        } else if self.adaptive.is_some() || share_dit {
+            LoraMode::Deferred { sage: share_dit }
+        } else {
+            LoraMode::Device
+        };
+        let result = self.net.set_loras(loaded, mode);
         self.net.plan = previous;
         result?;
         self.clear_prepared_precision();
@@ -505,7 +512,7 @@ impl<B: Backend> Engine<B> {
                 "Sage requires offline merged dense DiT projection LoRA",
             ));
         } else if let Some(sage) = self.sage.as_mut() {
-            sage.replace_merged(self.net.merged_dit.clone());
+            sage.replace_merged(self.net.deferred.clone());
         }
         self.conditions.clear();
         Ok(reports)
