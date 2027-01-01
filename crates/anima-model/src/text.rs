@@ -44,12 +44,15 @@ impl<B: Backend> Network<B> {
                 &ids.iter().map(|&i| i as f32).collect::<Vec<_>>(),
             )?;
         }
+        self.gpu.profile_label("qwen");
         let ctx = self.qwen(&qwen)?;
         self.dump(&format!("{prefix}text"), &ctx)?;
+        self.gpu.profile_label("adapter");
         let mut x = self.tensor(&self.dit.rows("llm_adapter.embed.weight", &t5)?, 1024)?;
         let qr = self.text_table(t5.len(), 64, 1e4)?;
         let kr = self.text_table(qwen.len(), 64, 1e4)?;
         for i in 0..self.dit.blocks("llm_adapter.blocks.") {
+            self.gpu.profile_label("adapter.self");
             let p = format!("llm_adapter.blocks.{i}");
             let h = self.norm(&x, &format!("{p}.norm_self_attn.weight"))?;
             let a = self.attention(
@@ -61,6 +64,7 @@ impl<B: Backend> Network<B> {
                 None,
             )?;
             x = self.add(&x, &a)?;
+            self.gpu.profile_label("adapter.cross");
             let h = self.norm(&x, &format!("{p}.norm_cross_attn.weight"))?;
             let a = self.attention(
                 &h,
@@ -71,10 +75,12 @@ impl<B: Backend> Network<B> {
                 None,
             )?;
             x = self.add(&x, &a)?;
+            self.gpu.profile_label("adapter.mlp");
             let h = self.norm(&x, &format!("{p}.norm_mlp.weight"))?;
             let act = self.unary(Op::Gelu, &self.linear(&h, &format!("{p}.mlp.0"))?)?;
             x = self.add(&x, &self.linear(&act, &format!("{p}.mlp.2"))?)?;
         }
+        self.gpu.profile_label("adapter.output");
         x = self.norm(
             &self.linear(&x, "llm_adapter.out_proj")?,
             "llm_adapter.norm.weight",

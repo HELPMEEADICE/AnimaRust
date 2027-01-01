@@ -63,10 +63,12 @@ def run(args):
     for name, params, ref in inputs(args):
         for device in args.devices:
             folder = args.out / name / f"{device}-{params['sampler']}"
-            folder.mkdir(parents=True, exist_ok=True)
+            folder.mkdir(parents=True, exist_ok=False)
             opts = [str(args.exe.resolve()), "validate", "--backend", device,
                     "--dump", str(folder / "trace"), "--output", str(folder / "result.png"),
                     "--reference", str(ref)]
+            if device=="cuda" or not (args.vulkan_precise or args.vulkan_fast):
+                opts += ["--precision", "precise"]
             if args.vulkan_precise and device == "vulkan":
                 opts.append("--vulkan-precise")
             if args.vulkan_fast and device == "vulkan":

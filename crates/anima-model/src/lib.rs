@@ -2,6 +2,8 @@
 //! weight/conditioning caches. Keep the input files immutable while mapped.
 pub use anima_sampler::{Sampler, Scheduler};
 mod dit;
+mod precision;
+pub use precision::{Attention, Plan, Precision, PrecisionPolicy};
 mod merge;
 mod network;
 pub mod prompt;
@@ -119,6 +121,16 @@ impl<B: Backend> Engine<B> {
         vae: Option<&Path>,
         memory: Memory,
     ) -> Result<Self> {
+        Self::open_with_precision(gpu, model, text, vae, memory, PrecisionPolicy::default())
+    }
+    pub fn open_with_precision(
+        gpu: B,
+        model: &Path,
+        text: Option<&Path>,
+        vae: Option<&Path>,
+        memory: Memory,
+        policy: PrecisionPolicy,
+    ) -> Result<Self> {
         let mut net = Network::new(
             gpu,
             Weights::open(model)?,
@@ -126,6 +138,7 @@ impl<B: Backend> Engine<B> {
             vae.map(Weights::open).transpose()?,
             matches!(memory, Memory::Low | Memory::CpuOffload),
         )?;
+        net.plan = policy.resolve(net.gpu.capabilities(), net.dit.is_quantized())?;
         let memory = if memory == Memory::Auto {
             let gib = 1u64 << 30;
             let depth = net.dit.blocks("blocks.");
@@ -150,6 +163,12 @@ impl<B: Backend> Engine<B> {
             memory,
             conditions: Vec::new(),
         })
+    }
+    pub fn precision(&self) -> Plan {
+        self.net.plan
+    }
+    pub fn memory_mode(&self) -> Memory {
+        self.memory
     }
     pub fn memory(&self) -> (u64, u64) {
         self.net.gpu.memory()
@@ -213,6 +232,45 @@ impl<B: Backend> Engine<B> {
         self.conditions.push((text.to_owned(), cond.clone()));
         Ok(cond)
     }
+    /// Apply the pixel convention of the selected VAE profile.
+    pub fn quantize_rgb(&self, y: &[f32]) -> Vec<u8> {
+        y.iter()
+            .map(|v| {
+                let value = (v.clamp(-1., 1.) + 1.) * 127.5;
+                if self.net.plan.mixed_vae {
+                    value as u8
+                } else {
+                    value.round_ties_even() as u8
+                }
+            })
+            .collect()
+    }
+    /// Decode a single NCHW flow latent into the unclamped HWC RGB tensor.
+    /// Dimensions refer to output pixels. This uses the same decoder and
+    /// precision policy as generation, without running the denoiser.
+    pub fn decode_latent(&mut self, z: &[f32], width: usize, height: usize) -> Result<Vec<f32>> {
+        ensure!(
+            [width, height]
+                .iter()
+                .all(|n| (16..=4096).contains(n) && n.is_multiple_of(16))
+                && z.len() == width * height / 4
+                && z.iter().all(|v| v.is_finite()),
+            "invalid VAE input"
+        );
+        self.net.gpu.profile_label("image.begin");
+        let result = self.net.decode(z, height / 8, width / 8);
+        self.net.gpu.profile_label("image.end");
+        if self.memory == Memory::Normal {
+            self.net.clear_cache();
+        }
+        let rgb = result?;
+        ensure!(
+            rgb.iter().all(|v| v.is_finite()),
+            "non-finite decoder output"
+        );
+        Ok(rgb)
+    }
+
     /// Callback receives (completed steps, total). Return false to cancel.
     pub fn generate(
         &mut self,
@@ -235,6 +293,7 @@ impl<B: Backend> Engine<B> {
             "invalid steps, CFG or shift"
         );
         ensure!(progress(0, req.steps), "cancelled");
+        self.net.gpu.profile_label("image.begin");
         self.net.trace.0 = req.trace.clone();
         let start = Instant::now();
         let positive = self.condition(&req.prompt, "")?;
@@ -249,6 +308,7 @@ impl<B: Backend> Engine<B> {
             self.net.clear_cache();
         }
         let net = &self.net;
+        net.gpu.profile_label("sampler");
         let len = h * w / 4;
         let mut cpu = CpuRng::new(req.seed);
         let mut nv = NvRng::new(req.seed);
@@ -283,7 +343,8 @@ impl<B: Backend> Engine<B> {
             rows: phases.len() / 64,
             cols: 128,
         };
-        let x = anima_sampler::sample_with_math(
+        let clean = net.plan.mixed_dit;
+        let x = anima_sampler::sample_predictions(
             req.sampler,
             req.scheduler,
             req.steps,
@@ -296,18 +357,35 @@ impl<B: Backend> Engine<B> {
                     .into_iter();
                 let p = estimates.next().context("missing positive prediction")?;
                 let Some(n) = estimates.next() else {
+                    net.gpu.profile_label("sampler");
                     first = false;
-                    return Ok(p);
+                    return Ok(if clean {
+                        p.into_iter().zip(x).map(|(p, &x)| x - t * p).collect()
+                    } else {
+                        p
+                    });
                 };
                 if first {
                     net.trace.save("pred", &p)?;
                     net.trace.save("neg_pred", &n)?;
                     first = false;
                 }
-                Ok(p.into_iter()
+                net.gpu.profile_label("cfg");
+                let blended = p
+                    .into_iter()
                     .zip(n)
-                    .map(|(p, n)| n + req.cfg * (p - n))
-                    .collect())
+                    .zip(x)
+                    .map(|((p, n), &x)| {
+                        let (p, n) = if clean {
+                            (x - t * p, x - t * n)
+                        } else {
+                            (p, n)
+                        };
+                        n + req.cfg * (p - n)
+                    })
+                    .collect();
+                net.gpu.profile_label("sampler");
+                Ok(blended)
             },
             &mut |step, x| {
                 ensure!(
@@ -319,6 +397,7 @@ impl<B: Backend> Engine<B> {
                 Ok(())
             },
             |grid| net.gpu.dpm_coefficients(grid),
+            clean,
         )?;
         drop((branches, rope));
         let denoise = start.elapsed();
@@ -329,10 +408,7 @@ impl<B: Backend> Engine<B> {
         let y = net.decode(&x, h / 8, w / 8).context("decoding image")?;
         ensure!(y.iter().all(|v| v.is_finite()), "non-finite decoder output");
         net.trace.save("vae", &y)?;
-        let rgb: Vec<u8> = y
-            .iter()
-            .map(|v| ((v.clamp(-1., 1.) + 1.) * 127.5).round_ties_even() as u8)
-            .collect();
+        let rgb = self.quantize_rgb(&y);
         if net.trace.0.is_some() {
             net.trace
                 .save("rgb", &rgb.iter().map(|&v| v as f32).collect::<Vec<_>>())?;
@@ -342,6 +418,7 @@ impl<B: Backend> Engine<B> {
             net.clear_cache();
         }
         let (live, peak) = net.gpu.memory();
+        net.gpu.profile_label("image.end");
         Ok(Image {
             rgb,
             width: w,

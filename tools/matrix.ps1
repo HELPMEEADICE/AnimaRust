@@ -12,7 +12,7 @@ foreach ($backend in $Backends) {
         $params=(Get-Content "$ref/manifest.json" -Raw | ConvertFrom-Json).args
         $dst=Join-Path $Out "$backend$id"
         [void](New-Item -ItemType Directory -Force $dst)
-        $flags=@("validate","--model",$params.model,"--backend",$backend,"--prompt",$params.prompt,
+        $flags=@("validate","--precision","precise","--model",$params.model,"--backend",$backend,"--prompt",$params.prompt,
              "--negative",$params.negative,"--width",$params.width,"--height",$params.height,
              "--steps",$params.steps,"--cfg",$params.cfg,"--seed",$params.seed,"--shift",$params.shift,
              "--noise","$ref/noise.bin","--dump","$dst/trace","--output","$dst/result.png",

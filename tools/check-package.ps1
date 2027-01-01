@@ -50,7 +50,7 @@ foreach ($flavor in "dual","cuda","vulkan") {
         if ($backend -eq "cuda") { $info.Environment["PATH"] += ";$libs" }
         $flags = @("validate","--backend",$backend,"--dump","$d/trace","--reference",$ref,
                    "--output","$d/result.png")
-        if ($backend -eq "vulkan") { $flags += "--vulkan-precise" }
+        if ($backend -eq "vulkan") { $flags += "--vulkan-precise" } else { $flags += @("--precision","precise") }
         foreach ($field in "model","text_encoder","vae","prompt","negative","steps","sampler",
                            "scheduler","width","height","shift","cfg","seed") {
             $flags += @(("--"+$field.Replace("_","-")),[string]$params.$field)

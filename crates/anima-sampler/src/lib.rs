@@ -234,4 +234,4 @@ mod tests {
     }
 }
 mod solver;
-pub use solver::{Sampler, Scheduler, sample, sample_with_math, sigmas};
+pub use solver::{Sampler, Scheduler, sample, sample_predictions, sample_with_math, sigmas};

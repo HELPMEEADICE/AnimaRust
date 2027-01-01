@@ -38,6 +38,7 @@ impl Trace {
 
 pub(crate) struct Network<B: Backend> {
     pub gpu: B,
+    pub plan: crate::Plan,
     pub dit: Weights,
     pub text: Option<Weights>,
     pub vae: Option<Weights>,
@@ -58,7 +59,13 @@ impl<B: Backend> Network<B> {
         vae: Option<Weights>,
         stream: bool,
     ) -> Result<Self> {
+        let plan = crate::PrecisionPolicy {
+            mode: crate::Precision::Precise,
+            ..Default::default()
+        }
+        .resolve(gpu.capabilities(), dit.is_quantized())?;
         let net = Self {
+            plan,
             gpu,
             dit,
             text,
@@ -203,6 +210,13 @@ impl<B: Backend> Network<B> {
     pub fn unary(&self, op: Op, x: &Mat<B>) -> Result<Mat<B>> {
         self.op(op, &[&x.data], x.rows, x.cols)
     }
+    pub fn rounded(&self, x: Mat<B>, enabled: bool) -> Result<Mat<B>> {
+        if enabled {
+            self.unary(Op::RoundF16, &x)
+        } else {
+            Ok(x)
+        }
+    }
     pub fn add(&self, x: &Mat<B>, y: &Mat<B>) -> Result<Mat<B>> {
         ensure!(
             x.cols == y.cols && x.rows == y.rows,
@@ -220,7 +234,22 @@ impl<B: Backend> Network<B> {
     }
     pub fn vector(&self, name: &str, len: usize) -> Result<B::Buf> {
         self.cached(name, || {
-            let v = self.source(name).f32(name)?;
+            let mixed = if name.starts_with("model.") || name.starts_with("llm_adapter.") {
+                self.plan.float_text
+            } else if name.starts_with("decoder.") || name.starts_with("conv2.") {
+                self.plan.mixed_vae
+            } else {
+                self.plan.mixed_dit
+            };
+            let v = if mixed {
+                self.source(name)
+                    .f16(name)?
+                    .into_iter()
+                    .map(half::f16::to_f32)
+                    .collect()
+            } else {
+                self.source(name).f32(name)?
+            };
             ensure!(v.len() == len, "wrong size for {name}");
             self.gpu.upload(&v)
         })
@@ -292,6 +321,7 @@ impl<B: Backend> Network<B> {
             anyhow::bail!("invalid matrix {name}")
         };
         ensure!(x.cols == k, "{name}: expected {k} features, got {}", x.cols);
+        let text = name.starts_with("model.") || name.starts_with("llm_adapter.");
         let result = if let Some(w) = self.merged.get(&name) {
             self.gemm(x, w, n)?
         } else if let Some(ty) = src.ggml(&name) {
@@ -335,6 +365,15 @@ impl<B: Backend> Network<B> {
                 x.rows,
                 n,
             )?
+        } else if text && self.plan.float_text {
+            // Forge widens its stored low-precision parameters to match the FP32
+            // token stream. Never round the activation before the dot product.
+            let w = self.cached(&name, || {
+                let stored = src.f16(&name)?;
+                let floats: Vec<_> = stored.into_iter().map(half::f16::to_f32).collect();
+                self.gpu.upload(&floats)
+            })?;
+            self.op(Op::TextGemm { m: x.rows, n, k }, &[&x.data, &w], x.rows, n)?
         } else {
             let w = self.cached(&name, || {
                 if self.cpu_offload {
@@ -357,7 +396,11 @@ impl<B: Backend> Network<B> {
                     self.gpu.weight(&scratch)
                 }
             })?;
-            self.gemm(x, &w, n)?
+            if self.packed_mlp(prefix) {
+                self.op(Op::HalfGemm { m: x.rows, n, k }, &[&x.data, &w], x.rows, n)?
+            } else {
+                self.gemm(x, &w, n)?
+            }
         };
         let mut y = self.bias(result, prefix)?;
         if let Some(layers) = self.adapters.get(&name) {
@@ -374,7 +417,18 @@ impl<B: Backend> Network<B> {
                 )?;
             }
         }
-        Ok(y)
+        self.rounded(
+            y,
+            self.plan.mixed_dit && !text && !prefix.ends_with(".mlp.layer1"),
+        )
+    }
+    pub fn packed_mlp(&self, prefix: &str) -> bool {
+        self.plan.mixed_dit
+            && self.plan.packed
+            && !self.plan.quantized
+            && prefix.ends_with(".mlp.layer2")
+            && self.adapters.is_empty()
+            && self.merged.is_empty()
     }
     pub fn rotate(&self, x: &Mat<B>, freqs: &Mat<B>) -> Result<Mat<B>> {
         ensure!(
@@ -401,6 +455,13 @@ impl<B: Backend> Network<B> {
         cache: Option<&mut Kv<B>>,
     ) -> Result<Mat<B>> {
         let dit = name.starts_with("blocks.");
+        if dit {
+            self.gpu.profile_label(if rot.is_some() {
+                "dit.self.qkv"
+            } else {
+                "dit.cross.qkv"
+            });
+        }
         let dim = if name.starts_with("llm_adapter.") {
             64
         } else {
@@ -408,6 +469,9 @@ impl<B: Backend> Network<B> {
         };
         let project = |input, which, table: Option<&Mat<B>>| -> Result<Mat<B>> {
             let p = self.linear(input, &format!("{name}.{which}_proj"))?;
+            if trace {
+                self.dump(&format!("{which}_proj"), &p)?;
+            }
             let key = format!("{name}.{which}_norm.weight");
             if let Some(table) = table {
                 if dit {
@@ -430,11 +494,12 @@ impl<B: Backend> Network<B> {
             }
             self.norm(&p, &key)
         };
-        let q = project(x, "q", rot.map(|pair| pair.0))?;
+        let mixed = dit && self.plan.mixed_dit;
+        let q = self.rounded(project(x, "q", rot.map(|pair| pair.0))?, mixed)?;
         let (k, v) = if let Some(pair) = cache.as_deref().and_then(|c| c.get(name)) {
             pair.clone()
         } else {
-            let k = project(ctx, "k", rot.map(|pair| pair.1))?;
+            let k = self.rounded(project(ctx, "k", rot.map(|pair| pair.1))?, mixed)?;
             let v = self.linear(ctx, &format!("{name}.v_proj"))?;
             if let Some(cache) = cache {
                 cache.insert(name.to_owned(), (k.clone(), v.clone()));
@@ -444,20 +509,44 @@ impl<B: Backend> Network<B> {
 
         if trace {
             self.dump("rope", &q)?;
+            self.dump("key", &k)?;
+            self.dump("value", &v)?;
         }
         ensure!(
             q.cols.is_multiple_of(dim) && k.cols.is_multiple_of(dim) && k.cols == v.cols,
             "invalid attention projections"
         );
-        let op = Op::Attention {
-            q: q.rows,
-            k: k.rows,
-            heads: q.cols / dim,
-            kv: k.cols / dim,
-            dim,
-            causal: name.starts_with("model."),
+        let op = if dit && self.plan.half_attention {
+            Op::HalfAttention {
+                q: q.rows,
+                k: k.rows,
+                heads: q.cols / dim,
+                dim,
+            }
+        } else {
+            Op::Attention {
+                q: q.rows,
+                k: k.rows,
+                heads: q.cols / dim,
+                kv: k.cols / dim,
+                dim,
+                causal: name.starts_with("model."),
+            }
         };
+        if dit {
+            self.gpu.profile_label(if rot.is_some() {
+                "dit.self.attention"
+            } else {
+                "dit.cross.attention"
+            });
+        }
         let result = self.op(op, &[&q.data, &k.data, &v.data], q.rows, q.cols)?;
+        if dit {
+            self.gpu.profile_label("dit.attention.output");
+        }
+        if trace {
+            self.dump("sdpa", &result)?;
+        }
         let proj = if dit { "output_proj" } else { "o_proj" };
         let out = self.linear(&result, &format!("{name}.{proj}"))?;
         if trace {

@@ -38,7 +38,7 @@ def run(cli, common, backend, injected):
     folder = cli.output / tag
     folder.mkdir()
     png, dump = folder / "result.png", folder / "trace"
-    command = [cli.exe, "validate" if injected else "generate", "--backend", backend,
+    command = [cli.exe, "validate" if injected else "generate", "--precision", "precise", "--backend", backend,
                *common, "--dump", dump, "--output", png]
     if injected:
         command.extend(["--noise", cli.reference / "noise.bin", "--reference", cli.reference])

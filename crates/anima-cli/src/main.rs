@@ -1,6 +1,6 @@
 mod validate;
 use anima_loader::{Weights, parse_tags};
-use anima_model::{Engine, Memory, Request};
+use anima_model::{Attention, Engine, Memory, Precision, PrecisionPolicy, Request};
 use anima_tensor::Backend;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -48,6 +48,18 @@ struct Options {
     vae: Option<PathBuf>,
     #[arg(long,default_value=if cfg!(feature="cuda") {"cuda"} else {"vulkan"})]
     backend: String,
+    /// auto = mixed Forge FP16 profile, precise = regression, fast = throughput.
+    #[arg(long,conflicts_with_all=["vulkan_precise","vulkan_fast"])]
+    precision: Option<Precision>,
+    #[arg(long)]
+    dit_precision: Option<Precision>,
+    #[arg(long)]
+    text_precision: Option<Precision>,
+    #[arg(long)]
+    vae_precision: Option<Precision>,
+    /// DiT SDPA kernel selection (auto, fp16 or reference).
+    #[arg(long, default_value = "auto")]
+    attention: Attention,
     /// Use compensated Vulkan attention and reference projection reductions.
     /// Returns an error on devices without the required matrix capabilities.
     #[arg(long)]
@@ -134,7 +146,10 @@ fn run<B: Backend>(
     bench: bool,
     validate: bool,
     start: Instant,
+    started_unix_ns: u64,
 ) -> Result<()> {
+    let gpu_init_s = start.elapsed().as_secs_f64();
+    let device_name = gpu.device_name();
     ensure!(
         opt.batch_size > 0 && (opt.batch_size == 1 || opt.dump.is_none()),
         "use --dump with a single image"
@@ -146,13 +161,25 @@ fn run<B: Backend>(
         Mode::Low => Memory::Low,
         Mode::CpuOffload => Memory::CpuOffload,
     };
-    let mut engine = Engine::open(
+    let policy = PrecisionPolicy {
+        mode: opt.precision.unwrap_or_default(),
+        dit: opt.dit_precision,
+        text: opt.text_precision,
+        vae: opt.vae_precision,
+        attention: opt.attention,
+    };
+    let open = Instant::now();
+    let mut engine = Engine::open_with_precision(
         gpu,
         &opt.model,
         opt.text_encoder.as_deref(),
         opt.vae.as_deref(),
         memory,
+        policy,
     )?;
+    let model_open_s = open.elapsed().as_secs_f64();
+    let precision = engine.precision().report();
+    eprintln!("{device_name} precision: {precision}");
     let load = start.elapsed().as_secs_f64();
     let (prompt, loras) = adapters(opt)?;
     let switch = Instant::now();
@@ -210,7 +237,11 @@ fn run<B: Backend>(
     for i in 0..opt.batch_size {
         req.seed = opt.seed.wrapping_add(i as u64);
         let now = Instant::now();
+        let mut stamps = Vec::with_capacity(req.steps.min(10000));
         let image = engine.generate(&req, |step, total| {
+            if step > 0 {
+                stamps.push(now.elapsed().as_secs_f64());
+            }
             if !bench {
                 eprint!(
                     "\rImage {} / {}   {step}/{total}   {:.2}s   ",
@@ -224,6 +255,16 @@ fn run<B: Backend>(
         if !bench {
             eprintln!();
         }
+        let inference_s = now.elapsed().as_secs_f64();
+        let mut last = image.stats.text.as_secs_f64();
+        let steps_s: Vec<_> = stamps
+            .into_iter()
+            .map(|v| {
+                let d = v - last;
+                last = v;
+                d
+            })
+            .collect();
         let mut path = opt.output.clone();
         if opt.batch_size > 1 {
             path.set_file_name(format!(
@@ -263,21 +304,30 @@ fn run<B: Backend>(
             },
             env!("CARGO_PKG_VERSION")
         );
-        if !bench || i == 0 {
+        let png_s = if !bench || i == 0 {
+            let save = Instant::now();
             image.save(&path, &metadata)?;
-        }
+            Some(save.elapsed().as_secs_f64())
+        } else {
+            None
+        };
         if let (Some(reference), Some(candidate)) = (&opt.reference, &req.trace) {
             validate::compare(reference, candidate)?;
         }
         let s = &image.stats;
         println!(
             "{}",
-            json!({"backend":opt.backend,"vulkan_precise":opt.vulkan_precise,"seed":req.seed,"load_s":load,"lora_s":switch,"text_s":s.text.as_secs_f64(),"denoise_s":s.denoise.as_secs_f64(),"vae_s":s.decode.as_secs_f64(),"image_s":now.elapsed().as_secs_f64(),"elapsed_s":start.elapsed().as_secs_f64(),"it_s":opt.steps as f64/s.denoise.as_secs_f64(),"live_mib":s.live as f64/1048576.,"peak_mib":s.peak as f64/1048576.})
+            json!({"precision":precision,"device_name":device_name,"memory":format!("{:?}",engine.memory_mode()),
+                "started_unix_ns":started_unix_ns,"gpu_init_s":gpu_init_s,"model_open_s":model_open_s,
+                "steps_s":steps_s,"inference_s":inference_s,"png_s":png_s,"backend":opt.backend,"vulkan_precise":opt.vulkan_precise,"seed":req.seed,"load_s":load,"lora_s":switch,"text_s":s.text.as_secs_f64(),"denoise_s":s.denoise.as_secs_f64(),"vae_s":s.decode.as_secs_f64(),"image_s":now.elapsed().as_secs_f64(),"elapsed_s":start.elapsed().as_secs_f64(),"it_s":opt.steps as f64/s.denoise.as_secs_f64(),"live_mib":s.live as f64/1048576.,"peak_mib":s.peak as f64/1048576.})
         );
     }
     Ok(())
 }
 fn main() -> Result<()> {
+    let started_unix_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos() as u64;
     let action = Cli::parse().command;
     let bench = matches!(action, Action::Benchmark(_));
     let validate = matches!(action, Action::Validate(_));
@@ -316,6 +366,11 @@ fn main() -> Result<()> {
                 !(opt.vulkan_precise || opt.vulkan_fast) || opt.backend == "vulkan",
                 "Vulkan precision flags require --backend vulkan"
             );
+            let mut opt = opt;
+            // Legacy Vulkan switches retain their historical arithmetic.
+            if opt.vulkan_precise || opt.vulkan_fast {
+                opt.precision = Some(Precision::Precise);
+            }
             ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
             let start = Instant::now();
             match opt.backend.as_str() {
@@ -326,24 +381,24 @@ fn main() -> Result<()> {
                     bench,
                     validate,
                     start,
+                    started_unix_ns,
                 )?,
                 #[cfg(feature = "vulkan")]
                 "vulkan" => {
                     use anima_vulkan::Vulkan;
-                    let mut opt = opt;
                     let configured = std::env::var_os("ANIMA_VULKAN_SDPA");
-                    let sensitive = matches!(
-                        opt.sampler,
-                        anima_model::Sampler::EulerA | anima_model::Sampler::Dpm2m
-                    );
-                    let gpu = if opt.vulkan_precise || opt.vulkan_fast {
-                        Vulkan::with_precision(opt.device, opt.vulkan_precise)?
+                    let precise = opt.precision == Some(Precision::Precise) && !opt.vulkan_fast;
+                    let sensitive = opt.dit_precision == Some(Precision::Precise)
+                        || opt.attention == Attention::Reference;
+                    let gpu = if precise || opt.vulkan_fast {
+                        Vulkan::with_precision(opt.device, precise)?
                     } else if sensitive && configured.is_none() {
                         Vulkan::prefer_precision(opt.device)?
                     } else {
                         Vulkan::new(opt.device)?
                     };
-                    opt.vulkan_precise = gpu.compensated_attention(128);
+                    opt.vulkan_precise = gpu.compensated_attention(128)
+                        && (precise || sensitive || !gpu.capabilities().half_attention);
                     eprintln!(
                         "Vulkan DiT attention: {}",
                         if opt.vulkan_precise {
@@ -352,7 +407,7 @@ fn main() -> Result<()> {
                             "standard"
                         }
                     );
-                    run(gpu, &opt, bench, validate, start)?
+                    run(gpu, &opt, bench, validate, start, started_unix_ns)?
                 }
                 _ => bail!("unavailable backend {}", opt.backend),
             }

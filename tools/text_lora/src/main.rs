@@ -8,7 +8,7 @@ mod network;
 mod text;
 
 use anima_loader::{Weights, load_lora};
-use anima_model::prompt;
+use anima_model::{prompt, Plan, Precision, PrecisionPolicy};
 use anima_tensor::Backend;
 use anyhow::{Context, Result, bail, ensure};
 use network::Network;

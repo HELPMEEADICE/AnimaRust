@@ -30,6 +30,13 @@ impl<B: Backend> Network<B> {
             x.cols == c && x.rows == h * w && matches!(r, 1 | 3) && n > 0,
             "{name} shape mismatch"
         );
+        self.gpu.profile_label(if r == 1 {
+            "vae.conv1"
+        } else if factor == 1 {
+            "vae.conv3"
+        } else {
+            "vae.upsample"
+        });
         let kernel = self.cached(&name, || {
             // Frame zero observes only the last temporal slice, all history is zero.
             let raw = vae.f16(&name)?;
@@ -43,61 +50,88 @@ impl<B: Backend> Network<B> {
             }
             self.gpu.weight(&buf)
         })?;
+        let finish = |y| self.rounded(self.bias(y, p)?, self.plan.mixed_vae);
         if r == 1 {
-            return self.bias(self.gemm(x, &kernel, n)?, p);
+            return finish(self.gemm(x, &kernel, n)?);
         }
         let pixels = h * w * factor * factor;
         let tile = if self.stream { 4096 } else { 16384 };
         let mut chunks = vec![];
         for offset in (0..pixels).step_by(tile) {
             let rows = (pixels - offset).min(tile);
+            let packed = self.plan.mixed_vae && self.plan.packed && c.is_multiple_of(2);
             let col = self.op(
-                Op::Im2Col {
-                    h,
-                    w,
-                    c,
-                    factor,
-                    offset,
+                if packed {
+                    Op::HalfIm2Col {
+                        h,
+                        w,
+                        c,
+                        factor,
+                        offset,
+                    }
+                } else {
+                    Op::Im2Col {
+                        h,
+                        w,
+                        c,
+                        factor,
+                        offset,
+                    }
                 },
                 &[&x.data],
                 rows,
                 9 * c,
             )?;
-            let y = self.gemm(&col, &kernel, n)?;
+            let y = if packed {
+                self.op(
+                    Op::HalfGemm {
+                        m: rows,
+                        n,
+                        k: 9 * c,
+                    },
+                    &[&col.data, &kernel],
+                    rows,
+                    n,
+                )?
+            } else {
+                self.gemm(&col, &kernel, n)?
+            };
             if pixels <= tile {
-                return self.bias(y, p);
+                return finish(y);
             }
             chunks.push((y.data, rows * n));
         }
         let parts = chunks.iter().map(|(a, n)| (a, *n)).collect::<Vec<_>>();
         let data = self.gpu.concat(&parts)?;
         drop(chunks);
-        self.bias(
-            Matrix {
-                data,
-                rows: pixels,
-                cols: n,
-            },
-            p,
-        )
+        finish(Matrix {
+            data,
+            rows: pixels,
+            cols: n,
+        })
     }
     fn act(&self, x: &Mat<B>, p: &str) -> Result<Mat<B>> {
-        self.unary(Op::Silu, &self.norm(x, &format!("{p}.gamma"))?)
+        self.gpu.profile_label("vae.activation");
+        let norm = self.rounded(self.norm(x, &format!("{p}.gamma"))?, self.plan.mixed_vae)?;
+        self.unary(Op::Silu, &norm)
     }
     fn resnet(&self, x: &Mat<B>, p: &str, hw: (usize, usize)) -> Result<Mat<B>> {
         let a = self.act(x, &format!("{p}.residual.0"))?;
         let a = self.conv(&a, &format!("{p}.residual.2"), hw, 1)?;
         let a = self.act(&a, &format!("{p}.residual.3"))?;
         let a = self.conv(&a, &format!("{p}.residual.6"), hw, 1)?;
-        if a.cols == x.cols {
+        let result = if a.cols == x.cols {
             self.add(&a, x)
         } else {
             self.add(&a, &self.conv(x, &format!("{p}.shortcut"), hw, 1)?)
-        }
+        }?;
+        self.rounded(result, self.plan.mixed_vae)
     }
     fn spatial_attention(&self, x: &Mat<B>, hw: (usize, usize)) -> Result<Mat<B>> {
+        self.gpu.profile_label("vae.attention");
         let norm = self.norm(x, "decoder.middle.1.norm.gamma")?;
         let qkv = self.conv(&norm, "decoder.middle.1.to_qkv", hw, 1)?;
+        self.gpu.profile_label("vae.attention");
         let split = |start| {
             self.op(
                 Op::Slice {
@@ -124,9 +158,13 @@ impl<B: Backend> Network<B> {
             x.rows,
             x.cols,
         )?;
-        self.add(x, &self.conv(&a, "decoder.middle.1.proj", hw, 1)?)
+        self.rounded(
+            self.add(x, &self.conv(&a, "decoder.middle.1.proj", hw, 1)?)?,
+            self.plan.mixed_vae,
+        )
     }
     pub fn decode(&self, z: &[f32], mut h: usize, mut w: usize) -> Result<Vec<f32>> {
+        self.gpu.profile_label("vae.input");
         let mut hwc = vec![0.; h * w * 16];
         for (i, row) in hwc.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             for c in 0..16 {
@@ -151,6 +189,7 @@ impl<B: Backend> Network<B> {
         x = self.act(&x, "decoder.head.0")?;
         let y = self.conv(&x, "decoder.head.2", (h, w), 1)?;
         ensure!(y.cols == 3, "expected RGB channels");
+        self.gpu.profile_label("vae.output");
         self.read(&y)
     }
 }

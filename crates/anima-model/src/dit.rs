@@ -55,7 +55,7 @@ impl<B: Backend> Network<B> {
     fn modulation(&self, t: &Mat<B>, global: &Mat<B>, prefix: &str) -> Result<Mat<B>> {
         let down = self.linear(t, &format!("{prefix}.1"))?;
         let local = self.linear(&down, &format!("{prefix}.2"))?;
-        self.op(
+        let m = self.op(
             Op::Add {
                 width: local.cols,
                 alpha: 1.,
@@ -63,7 +63,8 @@ impl<B: Backend> Network<B> {
             &[&local.data, &global.data],
             1,
             local.cols,
-        )
+        )?;
+        self.rounded(m, self.plan.mixed_dit)
     }
     pub fn predict(
         &self,
@@ -79,22 +80,33 @@ impl<B: Backend> Network<B> {
             (1..=2).contains(&branches.len()),
             "invalid CFG branch count"
         );
+        self.gpu.profile_label("dit.patch");
         let input = self.linear(
             &self.tensor(&patchify(latent, h, w), 68)?,
             "x_embedder.proj.1",
         )?;
         let mut states = vec![input];
+        self.gpu.profile_label("dit.time");
         let time = crate::network::Matrix {
             data: self.gpu.time_features(t)?,
             rows: 1,
             cols: 2048,
         };
+        let mixed = self.plan.mixed_dit;
+        let time = self.rounded(time, mixed)?;
         let down = self.linear(&time, "t_embedder.1.linear_1")?;
         let global = self.linear(&self.unary(Op::Silu, &down)?, "t_embedder.1.linear_2")?;
-        let time = self.unary(Op::Silu, &self.norm(&time, "t_embedding_norm.weight")?)?;
+        let norm = self.rounded(self.norm(&time, "t_embedding_norm.weight")?, mixed)?;
+        if trace {
+            self.dump("time_norm", &norm)?;
+            self.dump("time_global", &global)?;
+            self.dump("patch", &states[0])?;
+        }
+        let time = self.unary(Op::Silu, &norm)?;
         for i in 0..self.dit.blocks("blocks.") {
             let block = format!("blocks.{i}");
             for sub in ["self_attn", "cross_attn", "mlp"] {
+                self.gpu.profile_label("dit.modulation");
                 let m =
                     self.modulation(&time, &global, &format!("{block}.adaln_modulation_{sub}"))?;
                 // Until the first cross-attention the two states are identical.
@@ -103,13 +115,25 @@ impl<B: Backend> Network<B> {
                     states.push(states[0].clone());
                 }
                 let p = format!("{block}.{sub}");
-                for (x, branch) in states.iter_mut().zip(branches.iter_mut()) {
+                for (idx, (x, branch)) in states.iter_mut().zip(branches.iter_mut()).enumerate() {
+                    self.gpu.profile_label("dit.adaln");
                     let y = self.op(
-                        Op::Ada { width: x.cols },
+                        if mixed {
+                            Op::HalfAda {
+                                width: x.cols,
+                                final_layer: false,
+                            }
+                        } else {
+                            Op::Ada { width: x.cols }
+                        },
                         &[&x.data, &m.data],
                         x.rows,
                         x.cols,
                     )?;
+                    if trace && i == 0 && idx == 0 && sub == "self_attn" {
+                        self.dump("modulation", &m)?;
+                        self.dump("ada", &y)?;
+                    }
                     let out = match sub {
                         "self_attn" => {
                             self.attention(&y, &y, &p, Some((rope, rope)), trace && i == 0, None)?
@@ -118,12 +142,19 @@ impl<B: Backend> Network<B> {
                             self.attention(&y, branch.context, &p, None, false, branch.kv.as_mut())?
                         }
                         _ => {
-                            let act =
-                                self.unary(Op::Gelu, &self.linear(&y, &format!("{p}.layer1"))?)?;
-                            self.linear(&act, &format!("{p}.layer2"))?
+                            self.gpu.profile_label("dit.mlp");
+                            let first = self.linear(&y, &format!("{p}.layer1"))?;
+                            let second = format!("{p}.layer2");
+                            let act = if self.packed_mlp(&second) {
+                                self.unary(Op::HalfGelu, &first)?
+                            } else {
+                                self.unary(Op::Gelu, &self.rounded(first, mixed)?)?
+                            };
+                            self.linear(&act, &second)?
                         }
                     };
                     ensure!(out.cols == x.cols, "invalid block output");
+                    self.gpu.profile_label("dit.gate");
                     *x = self.op(
                         Op::Gate { width: x.cols },
                         &[&x.data, &out.data, &m.data],
@@ -136,12 +167,21 @@ impl<B: Backend> Network<B> {
                 self.dump(&format!("block{i}"), &states[0])?;
             }
         }
+        self.gpu.profile_label("dit.output");
         let m = self.modulation(&time, &global, "final_layer.adaln_modulation")?;
         states
             .into_iter()
             .map(|x| {
+                let x = self.rounded(x, mixed)?;
                 let x = self.op(
-                    Op::Ada { width: x.cols },
+                    if mixed {
+                        Op::HalfAda {
+                            width: x.cols,
+                            final_layer: true,
+                        }
+                    } else {
+                        Op::Ada { width: x.cols }
+                    },
                     &[&x.data, &m.data],
                     x.rows,
                     x.cols,

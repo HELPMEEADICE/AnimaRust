@@ -88,6 +88,15 @@ impl Weights {
         Ok(Self { data, tensors })
     }
 
+    /// Detect packed matrix storage from the catalog, never from the filename.
+    pub fn is_quantized(&self) -> bool {
+        self.tensors.values().any(|w| {
+            w.shape.len() == 2
+                && (w.block.is_some()
+                    || matches!(w.dtype, Dtype::I8 | Dtype::F8_E4M3 | Dtype::F8_E5M2))
+        })
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.tensors.keys().map(String::as_str)
     }

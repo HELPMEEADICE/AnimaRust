@@ -190,6 +190,31 @@ pub fn sample_with_math(
     after: &mut After<'_>,
     math: impl FnOnce(&[f32]) -> Result<Option<Vec<[f32; 3]>>>,
 ) -> Result<Vec<f32>> {
+    sample_predictions(
+        sampler, scheduler, steps, shift, initial, noise, predict, after, math, false,
+    )
+}
+
+/// Full Forge applies CFG to the two denoised estimates. The independent
+/// high-precision reference applies it to velocities before this conversion.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_predictions(
+    sampler: Sampler,
+    scheduler: Scheduler,
+    steps: usize,
+    shift: f32,
+    initial: Vec<f32>,
+    noise: &mut dyn FnMut(usize) -> Vec<f32>,
+    predict: &mut Predict<'_>,
+    after: &mut After<'_>,
+    math: impl FnOnce(&[f32]) -> Result<Option<Vec<[f32; 3]>>>,
+    predicts_clean: bool,
+) -> Result<Vec<f32>> {
+    let to_clean = |x: &[f32], v: &mut [f32], s: f32| {
+        if !predicts_clean {
+            denoise(x, v, s);
+        }
+    };
     let mut times = sigmas(scheduler, steps, shift)?;
     let coeff = if sampler == Sampler::Dpm2m && steps > 1 {
         math(&times[..steps])?
@@ -220,11 +245,12 @@ pub fn sample_with_math(
         match sampler {
             Sampler::Euler => {
                 for (xi, vi) in x.iter_mut().zip(v) {
-                    *xi += vi * (t - s);
+                    let velocity = if predicts_clean { (*xi - vi) / s } else { vi };
+                    *xi += velocity * (t - s);
                 }
             }
             _ if t == 0. => {
-                denoise(&x, &mut v, s);
+                to_clean(&x, &mut v, s);
                 x = v;
             }
             Sampler::EulerA => {
@@ -235,7 +261,7 @@ pub fn sample_with_math(
                 let up = (t * t - down.powi(2) * (1. - t).powi(2) / (1. - down).powi(2))
                     .max(0.)
                     .sqrt();
-                denoise(&x, &mut v, s);
+                to_clean(&x, &mut v, s);
                 let z = noise(n);
                 validate(&z, n)?;
                 for ((xi, clean), zi) in x.iter_mut().zip(v).zip(z) {
@@ -243,7 +269,7 @@ pub fn sample_with_math(
                 }
             }
             Sampler::Dpm2m => {
-                denoise(&x, &mut v, s);
+                to_clean(&x, &mut v, s);
                 // Keep the log-time construction and expm1. Using a ratio
                 // followed by subtraction is inaccurate for close endpoints.
                 let [a, b, k] = if let Some(grid) = &coeff {
@@ -274,7 +300,7 @@ pub fn sample_with_math(
                 previous = Some(v);
             }
             Sampler::DpmSde => {
-                denoise(&x, &mut v, s);
+                to_clean(&x, &mut v, s);
                 let mid = 1. / (1. + (((1. - s) * (1. - t)) / (s * t)).sqrt());
                 ensure!(s > mid && mid > t, "SDE midpoint lost precision");
                 let mut z1 = noise(n);
@@ -283,7 +309,7 @@ pub fn sample_with_math(
                 validate(&y, n)?;
                 let mut mid_v = predict(i, &y, mid)?;
                 validate(&mid_v, n)?;
-                denoise(&y, &mut mid_v, mid);
+                to_clean(&y, &mut mid_v, mid);
                 // Brownian increments on [s,mid] and [mid,t] are independent.
                 // The full interval reuses the first increment.
                 let z2 = noise(n);
