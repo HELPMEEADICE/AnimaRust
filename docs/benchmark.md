@@ -134,3 +134,4 @@ Vulkan 独立构建按相同的 256²、4 步和 seed 序列连续生成了 100 
 ```powershell
 & $py -I -B tools/precision_bench.py --forge $forge --exe $exe --inputs target/release/examples/benchmark_inputs.exe --out $newDir --engines forge cuda --attention sage --forge-precision default --precision auto --memory high
 ```
+官方 2.9B 的 [A54 BF16 Sage 冷热测量](sage-40-performance.md)包含三次独立启动和十张热图。512²、DPM++ 2M、12 步下，Forge 和 CUDA 的热推理中位数分别为 1200.465 和 1068.492 ms。缓存行为、计时范围和显存管理有差别，报告单列这些条件及 VAE 差距。
