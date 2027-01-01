@@ -162,3 +162,7 @@ A58 起仅在 RTX 4080 SUPER（10de:2702）的混合投影上默认启用 round1
 独立工作树 `experiment/a70-vk-large` 在 `884a60a` 试验 M=2304、4096、4608、8192 的 round128 与 gelu128，限支持协作矩阵及对应写回的 10de:2702。此实验未打入 A69。单独的实卡测试检查四种 M 下 39,321,600 个 FP32 舍入结果及 157,286,400 个 FP16 GELU 结果，全部逐位相同。日志 `artifacts/mp/vkepilogues-a70b.log`。
 
 首轮设置在外层的实验变量被隔离，`artifacts/mp/nvme/highres-a70-vk` 是实际关闭时的基线。现在需指定 `tools/mixed_matrix.py --devices vulkan --vk-large-epilogues`，并同时核对工作进程开关、设备启用日志与返回的实际调度。普通验证仍隔离外层 `ANIMA_` 变量。A70b 两条标准版 CFG 4、DPM++ 2M Normal、12 步轨迹分别在 768²、1024² 启用 M=4608、8192，每图 2016 次融合舍入和 336 次融合 GELU。与 Forge 显式 FP16 的 110 项均达标，106 项全等，24 步 latent 全等。与未启用版本比较，两组 130 份实际 trace 文件共 2,012,562,016 字节全部相同。保留 `artifacts/mp/nvme/highres-a70b-vk` 和 `vk-a70b-traces.json`。仅凭固定输入和两张诊断图无法确定吞吐收益。
+
+## A70 大图投影融合
+
+[大图配对报告](vulkan-epilogues.md)记录 10de:2702 上的开发实验。分别在同一 Vulkan-only 程序关闭与开启融合。768² 和 1024² 的 130 对原生跟踪文件相同，110 个节点通过显式 FP16 的 Forge 参考。A70b 程序在隔离分支，不属于 A69 包。1024² 的未融合连续组在首图内变慢，需用反向顺序和时间戳复查。

@@ -2,6 +2,14 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A69 包与 A70b 大图复验
+
+主线 `2b918d3`，A69 冻结提交 `e17f181`。Windows 的三个二进制包和源码、8 项隔离实跑及解压目录校验已通过。Precise 双求解器含长提示 20 条 1084 项通过，224 步 latent 与独立参考全等。解压包另与 A62 对过 1284 份张量、20 份 PNG 和两份指标 CSV 的 SHA256。其余组完成后汇总，不能把 Precise 算作 Auto。
+
+- `53fb12d` 归档 768² 和 1024² 共 32 对请求，见[配对实测](docs/paired-performance.md)。A68s CUDA 热运行慢 0.76% 和 3.86%。A69 采集标号的 CUDA Event 使用相同 A68s 程序，第二张图的 V 量化耗时 101.48 和 183.00 ms。
+- `2b918d3` 增加 Vulkan 配对工具。[A70b](docs/vulkan-epilogues.md)的 64 张图已逐对校验，768² 热中位耗时降低 5.80%。1024² 关闭组在第三个进程中出现持续减速。尚不能将 55.3% 的实测差值全部归因于融合。
+- 检查点 `checkpoint/a71-before-wide-v`、`checkpoint/a72-sage-memory`、`checkpoint/a73-vk-legacy` 和 `checkpoint/a74-before-sage-stores`。隔离工作树位于 X:/AnimaRust-build，依次为 vk-a70、mem-a72、vk-a73、sage-a74。A71 由主工作树构建，A74 叠加 A71。新驱动 JIT、缓存回收、预拆分 K/V 和减写实验均须另验，不在 A69 压缩包中。
+
 ## 2027-01-01 A66–A70
 
 更新时主线 HEAD `16fb563`，A69 Windows 开发包的冻结目标 `e17f181`。新部署只使用 `artifacts/mp/packages-a69` 的新目录，工作树已切至 X 构建盘。不能复用 A62 的发行验证结果。
