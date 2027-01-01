@@ -1,10 +1,13 @@
 # PowerShell 7. Unpack locally produced archives and test the extracted CLI.
 # Only the benchmark artifacts directory gets links to the installed DLLs.
+# -SageReference also checks default Auto on both CUDA packages with the
+# 12-step SM89 reference. Its 55 root traces must match even without -ExactSteps.
 param([Parameter(Mandatory)][string]$Packages,
       [Parameter(Mandatory)][string]$Reference,
       [Parameter(Mandatory)][string]$Out,
       [string]$CudaBin="$env:CUDA_PATH/bin",
-      [switch]$ExactSteps)
+      [switch]$ExactSteps,
+      [string]$SageReference)
 $ErrorActionPreference = "Stop"
 if (Test-Path -LiteralPath $Out) { throw "Choose a new output directory" }
 $ref = (Resolve-Path -LiteralPath $Reference).Path
@@ -17,11 +20,70 @@ if ($manifest.profile -or $manifest.step_inputs_sha256 -or $params.lora.Count -o
 $expected = @($manifest.shapes.PSObject.Properties.Name)
 $depth = @($expected -cmatch '^block[0-9]+$').Count
 if ($depth -notin 28,40 -or $params.steps -lt 1) { throw "Incomplete reference" }
-$required = @("noise","rope","attn","vae","rgb","pred","neg_pred","cond","neg_cond",
-              "text","neg_text","qwen_ids","neg_qwen_ids","t5_ids","neg_t5_ids")
+$commonNodes = @("noise","rope","attn","vae","rgb","pred","neg_pred","cond","neg_cond",
+                 "text","neg_text","qwen_ids","neg_qwen_ids","t5_ids","neg_t5_ids")
+$required = $commonNodes
 for ($i = 0; $i -lt $depth; $i++) { $required += "block$i" }
 for ($i = 1; $i -le $params.steps; $i++) { $required += "step$i" }
 if (Compare-Object $required $expected -CaseSensitive) { throw "Missing or unexpected reference nodes" }
+
+function Get-SagePackageReference([string]$Directory) {
+    $path = (Resolve-Path -LiteralPath $Directory).ProviderPath
+    $meta = Get-Content -LiteralPath "$path/manifest.json" -Raw | ConvertFrom-Json
+    $a = $meta.args
+    if ($meta.engine -cne "Anima" -or ($meta.sm -join ".") -ne "8.9" -or
+            $meta.profile -cne "default" -or $a.profile -cne "default" -or
+            $meta.attention.dit -cne "attention_sage" -or
+            $meta.attention.qwen -cne "attention_pytorch" -or
+            $meta.attention.vae -cne "pytorch_attention_vae") {
+        throw "Expected a default SM89 Forge Sage capture"
+    }
+    foreach ($part in "dit","text","vae") {
+        $types = $meta.precision.$part
+        $packed = $meta.packed_parameters.$part
+        if (($types.PSObject.Properties.Name -join ",") -cne "torch.bfloat16" -or
+                $types.'torch.bfloat16' -le 0 -or $null -eq $packed -or $packed.PSObject.Properties.Name) {
+            throw "Expected unpacked BF16 Forge $part weights"
+        }
+    }
+    if ($a.width -ne 512 -or $a.height -ne 512 -or $a.steps -ne 12 -or
+            $a.serial -isnot [bool] -or $a.serial -or $a.cfg -le 1 -or $a.shift -le 0 -or
+            $meta.rng -cne "CPU" -or $a.rng -cne "cpu" -or $null -eq $a.seed -or
+            $meta.step_inputs_sha256 -or $a.noise -or $a.latent -or $a.benchmark -or
+            $a.lora.Count -or $a.prompt -match "<lora:" -or $a.negative -match "<lora:" -or
+            $meta.lora_merges.PSObject.Properties.Name -or
+            $meta.cfg_batches.Count -ne $a.steps -or $meta.models.Count -ne 3 -or
+            $meta.models[0] -cne $a.model -or $meta.models[1] -cne $a.text_encoder -or
+            $meta.models[2] -cne $a.vae) {
+        throw "Expected seeded 512x512, 12-step batched Forge sampling without LoRA or injected tensors"
+    }
+    foreach ($batch in $meta.cfg_batches) {
+        if (($batch -join ",") -notin "0,1","1,0") { throw "Invalid Sage CFG batch" }
+    }
+    # Only the root trace belongs to the CLI. diag/block and diag/sage are
+    # independent operator probes, even when their names overlap these stages.
+    $names = $commonNodes + @(0..27 | ForEach-Object { "block$_" }) +
+             @(1..12 | ForEach-Object { "step$_" })
+    $stages = @($meta.shapes.PSObject.Properties.Name)
+    $files = @(Get-ChildItem -LiteralPath $path -File -Filter "*.bin" -Force | ForEach-Object BaseName)
+    if ($stages.Count -ne 55 -or $files.Count -ne 55 -or
+            (Compare-Object $names $stages -CaseSensitive) -or (Compare-Object $names $files -CaseSensitive)) {
+        throw "Expected exactly 55 root Sage reference stages"
+    }
+    $digests = @{}
+    foreach ($name in $stages) {
+        # The public trace widens BF16 to little-endian FP32, including RGB.
+        $size = 4L
+        foreach ($dim in $meta.shapes.$name) {
+            if ($dim -lt 1) { throw "Invalid Sage shape for $name" }
+            $size *= $dim
+        }
+        $file = Get-Item -LiteralPath "$path/$name.bin"
+        if ($size -ne $file.Length) { throw "Invalid Sage reference length for $name" }
+        $digests[$name] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+    }
+    return [pscustomobject]@{ Manifest = $meta; Stages = $stages; Digests = $digests }
+}
 
 function New-IsolatedPackageProcess([string]$Path, [string]$LibraryPath) {
     $info = [Diagnostics.ProcessStartInfo]::new("$Path/anima-cli.exe")
@@ -31,13 +93,49 @@ function New-IsolatedPackageProcess([string]$Path, [string]$LibraryPath) {
     $info.RedirectStandardError = $true
     $info.RedirectStandardOutput = $true
     foreach ($key in @($info.Environment.Keys)) {
-        if ($key -match "^(CUDA|PYTHON|VIRTUAL_ENV|CONDA|ANIMA_)") {
+        if ($key -match "^(CUDA|NVRTC|PYTHON|VIRTUAL_ENV|CONDA|ANIMA)") {
             [void]$info.Environment.Remove($key)
         }
     }
     $info.Environment["PATH"] = "$env:SystemRoot/System32;$env:SystemRoot"
     if ($LibraryPath) { $info.Environment["PATH"] += ";$LibraryPath" }
     return $info
+}
+
+function Assert-SagePackageReport([string]$Directory, $Case) {
+    $records = @(Get-Content -LiteralPath "$Directory/report.jsonl" |
+        Where-Object { $_.Trim() } | ConvertFrom-Json)
+    $job = $records[0]
+    $plan = $job.precision
+    if ($records.Count -ne 1 -or $job.backend -cne "cuda" -or $job.device_name -cne $Case.Manifest.gpu -or
+            $job.memory -cne "High" -or $job.cfg_batch -ne 2 -or $job.seed -ne $Case.Manifest.args.seed -or
+            $job.steps_s.Count -ne $Case.Manifest.args.steps -or $plan.mode -cne "auto" -or
+            $plan.dit -cne "bf16" -or $plan.text -cne "fp32-dense" -or $plan.residual -cne "bf16" -or
+            $plan.sampler -cne "fp32" -or ($plan.resolution -join "x") -ne "512x512" -or
+            $plan.condition_rows -ne 512 -or "fallback" -notin $plan.PSObject.Properties.Name -or
+            $null -ne $plan.fallback -or $plan.attention -cnotmatch "SageAttention.*SM89.*INT8.*E4M3FN" -or
+            $plan.gemm -cnotmatch "cuBLASLt.*BF16.*FP32" -or $plan.vae -cnotmatch "BF16.*FP32" -or
+            $plan.vae_attention -cnotmatch "BF16.*FP32") {
+        throw "Unexpected Auto Sage execution plan in $Directory"
+    }
+    foreach ($key in "sage","accelerated_bf16","source_text_weights","quantized") {
+        if ($plan.$key -isnot [bool] -or $plan.$key -ne ($key -ne "quantized")) {
+            throw "Unexpected Auto Sage field $key in $Directory"
+        }
+    }
+    $files = @(Get-ChildItem -LiteralPath "$Directory/trace" -File -Filter "*.bin" -Force |
+        ForEach-Object BaseName)
+    if ($files.Count -ne 55 -or (Compare-Object $Case.Stages $files -CaseSensitive)) {
+        throw "Incomplete or unexpected Sage trace in $Directory"
+    }
+    $rows = foreach ($stage in $Case.Stages) {
+        $actual = (Get-FileHash -LiteralPath "$Directory/trace/$stage.bin" -Algorithm SHA256).Hash
+        $original = $Case.Digests[$stage]
+        [pscustomobject]@{ stage = $stage; reference = $original; actual = $actual; exact = $actual -eq $original }
+    }
+    $rows | Export-Csv -NoTypeInformation -LiteralPath "$Directory/nodes.csv"
+    $failed = @($rows | Where-Object { -not $_.exact } | ForEach-Object stage)
+    if ($failed.Count) { throw "Sage byte mismatches in $Directory at $($failed -join ', ')" }
 }
 
 function Assert-PrecisePackageReport([string]$Directory, [string]$Backend) {
@@ -60,6 +158,7 @@ function Assert-PrecisePackageReport([string]$Directory, [string]$Backend) {
     }
 }
 
+$sageCase = if ($SageReference) { Get-SagePackageReference $SageReference }
 $root = (New-Item -ItemType Directory $Out).FullName
 $libs = (New-Item -ItemType Directory "$root/cublas").FullName
 foreach ($dll in "cublas64_12.dll","cublasLt64_12.dll") {
@@ -114,17 +213,30 @@ foreach ($flavor in "dual","cuda","vulkan") {
     } finally {
         $proc.Dispose()
     }
-    foreach ($backend in $backends) {
-        $d = (New-Item -ItemType Directory -Path "$root/$flavor-$backend").FullName
+    $checks = $backends
+    if ($sageCase -and $flavor -ne "vulkan") { $checks += "cuda-sage" }
+    foreach ($check in $checks) {
+        $sage = $check -eq "cuda-sage"
+        $backend = if ($sage) { "cuda" } else { $check }
+        $d = (New-Item -ItemType Directory -Path "$root/$flavor-$check").FullName
         $libraries = if ($backend -eq "cuda") { $libs } else { "" }
         $info = New-IsolatedPackageProcess $path $libraries
-        $flags = @("validate","--backend",$backend,"--dump","$d/trace","--reference",$ref,
-                   "--output","$d/result.png")
-        if ($backend -eq "vulkan") { $flags += "--vulkan-precise" } else { $flags += @("--precision","precise") }
+        $flags = @("validate","--backend",$backend,"--dump","$d/trace","--output","$d/result.png")
+        if ($sage) {
+            # The executable gets only the original seed and request. Exercise
+            # both CLI defaults and compare to Forge outside the process.
+            $settings = $sageCase.Manifest.args
+            $flags += @("--memory","high")
+        } else {
+            $settings = $params
+            $flags += @("--reference",$ref)
+            if ($backend -eq "vulkan") { $flags += "--vulkan-precise" } else { $flags += @("--precision","precise") }
+        }
         foreach ($field in "model","text_encoder","vae","prompt","negative","steps","sampler",
                            "scheduler","width","height","shift","cfg","seed") {
-            $flags += @(("--"+$field.Replace("_","-")),[string]$params.$field)
+            $flags += @(("--"+$field.Replace("_","-")),[string]$settings.$field)
         }
+        ConvertTo-Json -InputObject $flags | Set-Content -LiteralPath "$d/launch.json"
         foreach ($flag in $flags) { $info.ArgumentList.Add([string]$flag) }
         $proc = [Diagnostics.Process]::Start($info)
         $stdout = $proc.StandardOutput.ReadToEndAsync()
@@ -136,22 +248,30 @@ foreach ($flavor in "dual","cuda","vulkan") {
                 foreach ($m in $proc.Modules) { [void]$modules.Add($m.ModuleName.ToLowerInvariant()) }
             }
         }
-        $stdout.GetAwaiter().GetResult() | Set-Content "$d/report.jsonl"
-        $stderr.GetAwaiter().GetResult() | Set-Content "$d/progress.log"
-        $modules | Sort-Object | Set-Content "$d/modules.txt"
+        $stdout.GetAwaiter().GetResult() | Set-Content -LiteralPath "$d/report.jsonl"
+        $stderr.GetAwaiter().GetResult() | Set-Content -LiteralPath "$d/progress.log"
+        $modules | Sort-Object | Set-Content -LiteralPath "$d/modules.txt"
         $exit = $proc.ExitCode
         $proc.Dispose()
-        if ($exit -ne 0) { throw "$flavor-$backend exited with $exit. See $d/progress.log" }
-        Assert-PrecisePackageReport $d $backend
-        if ($modules -match "^(nvrtc|python[0-9]|torch|onnxruntime)") {
-            throw "Unexpected dependency in $flavor-$backend"
+        if ($exit -ne 0) { throw "$flavor-$check exited with $exit. See $d/progress.log" }
+        if ($modules -match "^(nvrtc|python|torch|libtorch|onnxruntime)") {
+            throw "Unexpected dependency in $flavor-$check"
         }
         if ($backend -eq "vulkan" -and ($modules -match "^cublas")) {
             throw "Unexpected cuBLAS in Vulkan run"
         }
+        if ($sage) {
+            foreach ($dll in "nvcuda.dll","cublas64_12.dll","cublaslt64_12.dll") {
+                if (-not $modules.Contains($dll)) { throw "Missing $dll in $flavor-$check module sample" }
+            }
+            Assert-SagePackageReport $d $sageCase
+        } else {
+            Assert-PrecisePackageReport $d $backend
+        }
         $png = (Get-FileHash -LiteralPath "$d/result.png").Hash
-        if ($flavor -eq "dual") { $hashes[$backend] = $png }
-        if ($hashes[$backend] -ne $png) { throw "Different generated PNGs for $backend" }
-        "$flavor $backend passed, SHA256 $digest, PNG $png"
+        if ($flavor -eq "dual") { $hashes[$check] = $png }
+        if ($hashes[$check] -ne $png) { throw "Different generated PNGs for $check" }
+        $match = if ($sage) { ", 55/55 exact" } else { "" }
+        "$flavor $check passed$match, SHA256 $digest, PNG $png"
     }
 }

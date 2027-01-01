@@ -1,6 +1,6 @@
 # AnimaRust 开发约定
 
-- 精度策略归 `anima-model::PrecisionPolicy`。默认 Auto 当前走 Forge 显式 FP16 + PyTorch 对照路径，本机无参数 BF16 + SageAttention 仍待实现。不得混用参考数据。Precise 复验须显式传 `--precision precise` 或兼容的 `--vulkan-precise`。
+- 精度策略归 `anima-model::PrecisionPolicy`。默认 Auto 对通过筛选的 SM89 标准版请求走 BF16 + SageAttention，其余按模型、设备及请求回退并记录。显式 FP16 对照固定 --attention fp16。不得混用参考数据。Precise 复验须显式传 `--precision precise` 或兼容的 `--vulkan-precise`。
 - 改动混合路径时以 `tools/mixed_matrix.py` 检验全部节点，按实际 CFG 形态配对，固定 latent 解码另用 `tools/check_mixed_vae.py`。SM89 混合自注意力每个 lane 依次累加四条间距 32 的通道，不能替换 Precise 的归约。GPU 独占执行，性能剖析与冷热基准分开。
 
 - 长 Qwen 的因果掩码同时排除未来键的最大值与分母。可用 `ANIMA_TRACE_PROJECTIONS=1` 与 `ANIMA_TRACE_ALL_TEXT=1` 在单图模式导出 40 组注意力，固定输入回放仅用于诊断，自由采样仍与独立 Forge 轨迹比较。
@@ -10,7 +10,7 @@
 - 标准与 2.9B 已验证为 28 / 40 块，2048 通道，16×128，输入补零通道，2×2 patch，输出按照 (h,w,c) 解包。RoPE 44/42/42，split-half。时间步使用 flow sigma。Qwen3 0.6B 用 16/8 GQA，adapter 只对 T5 输出加权，短条件补零至 512。VAE 使用 Wan21 逐通道均值和标准差，单帧取因果核的最后一片。不得把 52 层 v2 connector 当作相同架构。
 - 数值回归沿用 `tools/fp16-flow.json`，不得为通过测试改阈值。自由采样只传种子。用 `tools/solver_matrix.py` 完整检验两对求解器与调度器，Vulkan 用 `--vulkan-precise` 报告精确结果，另列默认吞吐量。历史失败数据不得覆盖。逐层导出需要单图模式。
 - Qwen、adapter、DiT 的归约顺序不同。DiT split-half 的 RMS 使用四组 32 通道统计。AdaLN 与 gate 的乘积要先舍入后相加。不能把补零的 512 键条件直接截到有效词元数，softmax 的最大值和分母都受影响。DPM++ 2M 的 log、exp、expm1 每个中间标量均会影响后续去噪。
-- Windows 发布使用构建机 NVRTC 嵌入两种 PTX。执行 `tools/package.ps1` 后验证 ZIP 内容、哈希与设备枚举。开发期 graph 抓取实验只覆盖固定地址投影。
+- Windows 发布在构建机嵌入 compute_75、compute_80 和 SM89 DiT、VAE 的 PTX。Sage 注意力由 Rust 生成 PTX。执行 `tools/package.ps1` 后验证 ZIP 内容、哈希与设备枚举。在有 SM89 参考的主机上给 `tools/check-package.ps1` 添加 `-ExactSteps -SageReference <独立参考目录>`，确认四组 Precise 和两组默认 Auto。开发期 graph 抓取实验只覆盖固定地址投影。
 - 每个独立功能或修复使用 Conventional Commits。保持 README、CHANGELOG、ROADMAP、PROGRESS、docs 同步。禁止提交生成图片、模型、LoRA、中间 Tensor、密钥或缓存。CI 不上传模型或构建产物。
 - 提交前运行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。GPU 单测需显式运行 ignore 测试。修改模型语义或算子后在同种精度与同一噪声下复验。报告中分开记录算子测试、端到端测试和未验证路径。
 - 缺省 BF16 / SageAttention2、显式 FP16 / PyTorch 与 Precise 分开验收。SM89 定长算子复验使用 tools/sage_shapes.py 和 check_sage，保留全部九项位差。禁止据首块结果启用整网路径。
