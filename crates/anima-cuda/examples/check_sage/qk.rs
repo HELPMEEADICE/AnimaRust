@@ -8,38 +8,72 @@ pub fn ptx() -> String {
     source
 }
 
-// One thread reduces a column of a head. The mean is rounded to BF16
-// before subtraction. Each input word is the original BF16 bit pattern.
+// Sixteen warps reduce disjoint token stripes of 32 adjacent channels.
+// Each thread issues four independent loads before consuming them. The
+// final warp performs a fixed-order FP32 sum before one BF16 conversion.
 const MEAN: &str = r#"
-.visible .entry mean_k(.param .u64 input, .param .u64 mean, .param .u32 n) {
-  .reg .b64 %p<5>;
-  .reg .b32 %r<8>;
+.visible .entry mean_k(.param .u64 input, .param .u64 mean, .param .u32 n)
+.reqntid 512, 1, 1
+{
+  .reg .b64 %p<4>;
+  .reg .b32 %r<16>;
   .reg .b16 %h;
-  .reg .f32 %f<4>;
+  .reg .f32 %f<6>;
   .reg .pred %again;
+  .shared .align 4 .f32 partial[512];
   ld.param.u64 %p0,[input];
   ld.param.u64 %p1,[mean];
   ld.param.u32 %r0,[n];
   mov.u32 %r1,%ctaid.x;
   mov.u32 %r2,%tid.x;
-  mad.lo.u32 %r3,%r1,128,%r2;
-  mul.wide.u32 %p2,%r3,2;
+  and.b32 %r3,%r2,31;
+  shr.u32 %r4,%r2,5;
+  mad.lo.u32 %r5,%r1,32,%r3;
+  mul.wide.u32 %p2,%r5,2;
   add.u64 %p1,%p1,%p2;
-  mul.lo.u32 %r3,%r1,%r0;
-  mad.lo.u32 %r3,%r3,128,%r2;
-  mul.wide.u32 %p2,%r3,2;
+  shr.u32 %r6,%r1,2;
+  mad.lo.u32 %r6,%r6,%r0,%r4;
+  and.b32 %r5,%r5,127;
+  mad.lo.u32 %r6,%r6,128,%r5;
+  mul.wide.u32 %p2,%r6,2;
   add.u64 %p0,%p0,%p2;
   mov.f32 %f0,0f00000000;
-  mov.u32 %r4,0;
+  mov.u32 %r7,0;
 loop:
-  ld.global.u16 %r5,[%p0];
-  shl.b32 %r5,%r5,16;
-  mov.b32 %f1,%r5;
+  ld.global.u16 %r8,[%p0];
+  ld.global.u16 %r9,[%p0+4096];
+  ld.global.u16 %r10,[%p0+8192];
+  ld.global.u16 %r11,[%p0+12288];
+  shl.b32 %r8,%r8,16;
+  shl.b32 %r9,%r9,16;
+  shl.b32 %r10,%r10,16;
+  shl.b32 %r11,%r11,16;
+  mov.b32 %f1,%r8;
+  mov.b32 %f2,%r9;
+  mov.b32 %f3,%r10;
+  mov.b32 %f4,%r11;
   add.rn.f32 %f0,%f0,%f1;
-  add.u64 %p0,%p0,256;
-  add.u32 %r4,%r4,1;
-  setp.lt.u32 %again,%r4,%r0;
+  add.rn.f32 %f0,%f0,%f2;
+  add.rn.f32 %f0,%f0,%f3;
+  add.rn.f32 %f0,%f0,%f4;
+  add.u64 %p0,%p0,16384;
+  add.u32 %r7,%r7,64;
+  setp.lt.u32 %again,%r7,%r0;
   @%again bra loop;
+  mov.u32 %r12,partial;
+  mad.lo.u32 %r12,%r2,4,%r12;
+  st.shared.f32 [%r12],%f0;
+  bar.sync 0;
+  setp.ne.u32 %again,%r4,0;
+  @%again ret;
+  mov.u32 %r7,1;
+merge:
+  add.u32 %r12,%r12,128;
+  ld.shared.f32 %f1,[%r12];
+  add.rn.f32 %f0,%f0,%f1;
+  add.u32 %r7,%r7,1;
+  setp.lt.u32 %again,%r7,16;
+  @%again bra merge;
   cvt.rn.f32.u32 %f2,%r0;
   div.rn.f32 %f3,%f0,%f2;
   cvt.rn.bf16.f32 %h,%f3;

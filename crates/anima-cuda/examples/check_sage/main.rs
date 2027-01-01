@@ -101,7 +101,7 @@ fn run(
         }
         // SAFETY: module, stream and disjoint device allocations belong to this
         // context. Driver allocations satisfy 2/4-byte scalar alignment. Every
-        // mean CTA owns 128 columns of one head. Quant CTAs cover a single group
+        // mean CTA owns 32 columns of one head, 16 warps split N/16 rows each. Quant CTAs cover a single group
         // of 4/16 rows and 128 columns. Both supported N are multiples of 64,
         // M of 128. Products fit u32. Each V CTA writes one aligned packed row
         // with N entries. All launches, readbacks and releases are ordered on
@@ -112,7 +112,10 @@ fn run(
                 .arg(&k)
                 .arg(&mut km)
                 .arg(&(n as u32))
-                .launch(config(HEADED, 1, 1, 128))?;
+                .launch(config(HEADED * 4, 1, 1, 512))?;
+            if bench {
+                times.push(stamp()?);
+            }
             stream
                 .launch_builder(&q8)
                 .arg(&q)
@@ -122,6 +125,9 @@ fn run(
                 .arg(&mut centered)
                 .arg(&(M as u32))
                 .launch(config(M / 4, HEADED, 1, 128))?;
+            if bench {
+                times.push(stamp()?);
+            }
             stream
                 .launch_builder(&k8)
                 .arg(&k)
@@ -131,6 +137,9 @@ fn run(
                 .arg(&mut centered)
                 .arg(&(n as u32))
                 .launch(config(n / 16, HEADED, 1, 128))?;
+            if bench {
+                times.push(stamp()?);
+            }
             stream
                 .launch_builder(&v8)
                 .arg(&v)
@@ -167,9 +176,17 @@ fn run(
     }
     stream.synchronize()?;
     if bench {
-        for (phase, begin, end) in [("quantize", 0, 1), ("attention", 1, 2), ("combined", 0, 2)] {
+        for (phase, begin, end) in [
+            ("mean", 0, 1),
+            ("Q", 1, 2),
+            ("K", 2, 3),
+            ("V", 3, 4),
+            ("quantize", 0, 4),
+            ("attention", 4, 5),
+            ("combined", 0, 5),
+        ] {
             let mut samples = Vec::new();
-            for events in times.chunks_exact(3).skip(5) {
+            for events in times.chunks_exact(6).skip(5) {
                 samples.push(events[begin].elapsed_ms(&events[end])?);
             }
             println!("{phase} event_ms={samples:?}");
