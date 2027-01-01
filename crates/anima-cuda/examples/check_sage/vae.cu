@@ -1,0 +1,152 @@
+// Single-frame Wan decoder. All tensor storage is BF16, including the
+// intermediate convolution result handed to bias_b by cuBLASLt.
+using B = unsigned short;
+__device__ __forceinline__ float value(B a) {
+    return __uint_as_float(unsigned(a) << 16);
+}
+__device__ __forceinline__ B bits(float a) {
+    B b;
+    asm("cvt.rn.bf16.f32 %0,%1;" : "=h"(b) : "f"(a));
+    return b;
+}
+__device__ __forceinline__ float rounded(float x) { return value(bits(x)); }
+
+// One block materializes one output pixel's 3x3 neighborhood. Only the
+// final temporal plane of a causal convolution sees a nonzero input.
+extern "C" __global__ void col_b(const uint4 *x, uint4 *out, int start,
+                                int side, int groups, int up) {
+    int row = start + blockIdx.x;
+    int width = side << up;
+    int y = row / width, x0 = row % width;
+    for (int j = threadIdx.x; j < 9 * groups; j += blockDim.x) {
+        int p = j / groups, dy = y + p / 3 - 1, dx = x0 + p % 3 - 1;
+        uint4 a = make_uint4(0, 0, 0, 0);
+        if (unsigned(dy) < unsigned(width) && unsigned(dx) < unsigned(width)) {
+            int pixel = (dy >> up) * side + (dx >> up);
+            a = x[pixel * groups + j % groups];
+        }
+        out[blockIdx.x * (9 * groups) + j] = a;
+    }
+}
+
+extern "C" __global__ void bias_b(const B *x, const B *bias, B *y,
+                                 int width, int offset) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    y[offset + i] = bits(value(x[i]) + value(bias[i % width]));
+}
+
+extern "C" __global__ void residual_b(const B *x, B *y) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    y[i] = bits(value(y[i]) + value(x[i]));
+}
+
+// F.normalize along C, multiply by sqrt(C), multiply by gamma. Each
+// of the four eager operations in the BF16 trace has its own rounding.
+extern "C" __global__ void wan_norm_b(const B *x, const B *gamma, B *y,
+                                     int channels, int silu) {
+    int lane = threadIdx.x % 32;
+    int row = (blockIdx.x * 4 + threadIdx.x / 32) * channels;
+    float sum = 0.f;
+    for (int i = lane; i < channels; i += 32) {
+        float v = value(x[row + i]);
+        sum = fmaf(v, v, sum);
+    }
+    #pragma unroll
+    for (int d = 16; d; d /= 2)
+        sum += __shfl_xor_sync(0xffffffff, sum, d);
+    float denom = fmaxf(rounded(sqrtf(sum)), rounded(1.e-12f));
+    float gain = sqrtf(float(channels));
+    for (int i = lane; i < channels; i += 32) {
+        float a = rounded(value(x[row + i]) / denom);
+        a = rounded(rounded(a * gain) * value(gamma[i]));
+        y[row + i] = bits(silu ? a / (1.f + expf(-a)) : a);
+    }
+}
+
+__device__ __forceinline__ unsigned pair(B lo, B hi) {
+    return unsigned(lo) | (unsigned(hi) << 16);
+}
+__device__ __forceinline__ unsigned load2(const B *p) {
+    return *reinterpret_cast<const unsigned *>(p);
+}
+__device__ __forceinline__ void mma(float *acc, unsigned a0, unsigned a1,
+                                    unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// One warp produces 16 queries x 128 output channels. Recompute QK for
+// each third of D to avoid a 4096² score matrix or FP32 partials in DRAM.
+// K blocks follow the observed 128-key BF16 CUTLASS path, with FP32
+// online maxima, denominator and output, and BF16 P for the PV product.
+extern "C" __global__ void spatial_b(const B *qkv, B *out) {
+    constexpr int stride = 3 * 384;
+    int lane = threadIdx.x % 32;
+    int r = lane / 4, t = 2 * (lane % 4);
+    int row = 64 * blockIdx.x + 16 * (threadIdx.x / 32) + r;
+    int col = blockIdx.y * 128;
+    const B *q = qkv + row * stride + t;
+    float acc[16][4] = {};
+    float peak[2] = {-1.e30f, -1.e30f}, denom[2] = {};
+    const float scale = 1.4426950408889634f / sqrtf(384.f);
+    for (int tile = 0; tile < 4096; tile += 128) {
+        const B *k = qkv + (tile + r) * stride + 384 + t;
+        float p[16][4] = {};
+        #pragma unroll 1
+        for (int d = 0; d < 384; d += 16) {
+            unsigned a = load2(q+d), b = load2(q+d+8*stride);
+            unsigned c = load2(q+d+8), e = load2(q+d+8*stride+8);
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const B *s = k + j * 8 * stride + d;
+                mma(p[j], a, b, c, e, load2(s), load2(s+8));
+            }
+        }
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            int u = 2 * h;
+            float mx = peak[h];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j)
+                mx = fmaxf(mx, fmaxf(p[j][u], p[j][u+1]));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
+            float alpha = exp2f((peak[h] - mx) * scale);
+            peak[h] = mx;
+            float sum = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                #pragma unroll
+                for (int i = u; i < u + 2; ++i) {
+                    p[j][i] = exp2f(p[j][i] * scale - mx * scale);
+                    sum += p[j][i];
+                    acc[j][i] *= alpha;
+                }
+            }
+            sum += __shfl_xor_sync(0xffffffff, sum, 1);
+            sum += __shfl_xor_sync(0xffffffff, sum, 2);
+            denom[h] = fmaf(denom[h], alpha, sum);
+        }
+        #pragma unroll
+        for (int j = 0; j < 16; j += 2) {
+            unsigned a = pair(bits(p[j][0]),bits(p[j][1]));
+            unsigned b = pair(bits(p[j][2]),bits(p[j][3]));
+            unsigned c = pair(bits(p[j+1][0]),bits(p[j+1][1]));
+            unsigned e = pair(bits(p[j+1][2]),bits(p[j+1][3]));
+            const B *v = qkv + (tile + 8*j + t) * stride + 768 + col + r;
+            #pragma unroll
+            for (int d = 0; d < 16; ++d) {
+                const B *s = v + 8*d;
+                mma(acc[d], a, b, c, e, pair(s[0],s[stride]), pair(s[8*stride],s[9*stride]));
+            }
+        }
+    }
+    #pragma unroll
+    for (int d = 0; d < 16; ++d) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            out[(row + (i/2)*8)*384 + col + d*8 + t + i%2] = bits(acc[d][i]/denom[i/2]);
+    }
+}

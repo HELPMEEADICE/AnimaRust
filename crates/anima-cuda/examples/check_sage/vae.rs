@@ -1,0 +1,288 @@
+//! Fixed 512² one-frame Wan decoder for the BF16 Forge probe. No model
+//! intermediates or reference tensors are supplied to the decoder.
+use super::{
+    config,
+    lt::{Dtype, Session},
+};
+use anima_loader::Weights;
+use anyhow::{Context, Result, ensure};
+use cudarc::{
+    driver::*,
+    nvrtc::{CompileOptions, compile_ptx_with_opts},
+};
+use half::bf16;
+use std::sync::Arc;
+
+const MEAN: [f32; 16] = [
+    -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134, -0.0715, 0.5517,
+    -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+];
+const STD: [f32; 16] = [
+    2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743, 3.2687, 2.1526, 2.8652, 1.5579,
+    1.6382, 1.1253, 2.8251, 1.916,
+];
+const TILE: usize = 8192;
+type Buf = CudaSlice<u16>;
+
+struct Decoder<'a> {
+    stream: &'a Arc<CudaStream>,
+    model: &'a Weights,
+    lt: Session,
+    ops: Arc<CudaModule>,
+}
+
+impl Decoder<'_> {
+    fn raw(&self, name: &str, len: usize) -> Result<&[[u8; 2]]> {
+        let bytes = self
+            .model
+            .bf16_bytes(name)?
+            .with_context(|| format!("expected BF16 {name}"))?;
+        ensure!(bytes.len() == 2 * len, "wrong size for {name}");
+        Ok(bytes.as_chunks::<2>().0)
+    }
+
+    fn vector(&self, name: &str, len: usize) -> Result<Buf> {
+        let data: Vec<_> = self
+            .raw(name, len)?
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        Ok(self.stream.clone_htod(&data)?)
+    }
+
+    fn conv(&mut self, x: &Buf, prefix: &str, side: usize, up: bool) -> Result<Buf> {
+        let name = format!("{prefix}.weight");
+        let shape = self
+            .model
+            .shape(&name)
+            .with_context(|| format!("missing {name}"))?;
+        let (n, c, time, r) = match *shape {
+            [n, c, time, r, s] if r == s => (n, c, time, r),
+            [n, c, r, s] if r == s => (n, c, 1, r),
+            _ => anyhow::bail!("invalid {name} layout"),
+        };
+        ensure!(
+            matches!(side, 64 | 128 | 256 | 512)
+                && matches!(r, 1 | 3)
+                && matches!(time, 1 | 3)
+                && matches!(c, 16 | 96 | 192 | 384)
+                && matches!(n, 3 | 16 | 96 | 192 | 384 | 1152)
+                && x.len() == side * side * c
+                && (!up || (side < 512 && r == 3)),
+            "invalid convolution {name}"
+        );
+        // A single frame observes just the last causal plane. Convert
+        // [out,in,t,r,s] -> [out,r,s,in] by moving the raw BF16 words.
+        let k = r * r * c;
+        let raw = self.raw(&name, n * k * time)?;
+        let mut packed = vec![0u16; n * k];
+        for o in 0..n {
+            for i in 0..c {
+                let from = ((o * c + i) * time + time - 1) * r * r;
+                for j in 0..r * r {
+                    packed[o * k + j * c + i] = u16::from_le_bytes(raw[from + j]);
+                }
+            }
+        }
+        let w = self.stream.clone_htod(&packed)?;
+        let bias = self.vector(&format!("{prefix}.bias"), n)?;
+        let column = self.ops.load_function("col_b")?;
+        let finish = self.ops.load_function("bias_b")?;
+        let pixels = side * side * if up { 4 } else { 1 };
+        let rows = TILE.min(pixels);
+        let mut y = self.stream.alloc_zeros::<u16>(pixels * n)?;
+        let mut col = if r == 3 {
+            Some(self.stream.alloc_zeros::<u16>(rows * k)?)
+        } else {
+            None
+        };
+        for first in (0..pixels).step_by(rows) {
+            // 64² and all subsequent powers of four divide into complete
+            // 4096/8192-row tiles. A 1x1 projection needs no im2col.
+            let slice;
+            let a = if let Some(ref mut dst) = col {
+                // SAFETY: driver allocations are aligned for uint4 and c is
+                // divisible by eight BF16s. Each block writes exactly 9*c
+                // words, checks the upsampled pixel before reading x, and
+                // finishes before the same stream projects or reuses dst.
+                unsafe {
+                    self.stream
+                        .launch_builder(&column)
+                        .arg(x)
+                        .arg(&mut *dst)
+                        .arg(&(first as i32))
+                        .arg(&(side as i32))
+                        .arg(&((c / 8) as i32))
+                        .arg(&i32::from(up))
+                        .launch(config(rows, 1, 1, 128))?;
+                }
+                &*dst
+            } else if pixels == rows {
+                x
+            } else {
+                slice = self
+                    .stream
+                    .clone_dtod(&x.slice(first * c..(first + rows) * c))?;
+                &slice
+            };
+            let product = self.lt.project(a, &w, [rows, n, k], Dtype::BF16, None)?;
+            // SAFETY: rows*n is a multiple of 256. The exact grid consumes
+            // one BF16 tile and a length-n bias, writing the disjoint tile
+            // [first,first+rows) of y. All naturally aligned buffers are
+            // stream ordered through the product's last read and release.
+            unsafe {
+                self.stream
+                    .launch_builder(&finish)
+                    .arg(&product)
+                    .arg(&bias)
+                    .arg(&mut y)
+                    .arg(&(n as i32))
+                    .arg(&((first * n) as i32))
+                    .launch(config(rows * n / 256, 1, 1, 256))?;
+            }
+        }
+        Ok(y)
+    }
+
+    fn norm(&self, x: &Buf, prefix: &str, side: usize, silu: bool) -> Result<Buf> {
+        let rows = side * side;
+        let c = x.len() / rows;
+        ensure!(
+            matches!(c, 96 | 192 | 384) && x.len() == rows * c,
+            "invalid {prefix}"
+        );
+        let gamma = self.vector(&format!("{prefix}.gamma"), c)?;
+        let mut y = self.stream.alloc_zeros::<u16>(x.len())?;
+        let norm = self.ops.load_function("wan_norm_b")?;
+        // SAFETY: four complete warps per block own four distinct pixels.
+        // Fixed sides are multiples of 64, each row and gamma have c words.
+        // BF16 slices are naturally aligned and freed in stream order.
+        unsafe {
+            self.stream
+                .launch_builder(&norm)
+                .arg(x)
+                .arg(&gamma)
+                .arg(&mut y)
+                .arg(&(c as i32))
+                .arg(&i32::from(silu))
+                .launch(config(rows / 4, 1, 1, 128))?;
+        }
+        Ok(y)
+    }
+
+    fn add(&self, x: &Buf, mut y: Buf) -> Result<Buf> {
+        ensure!(
+            x.len() == y.len() && x.len().is_multiple_of(256),
+            "invalid VAE residual"
+        );
+        let add = self.ops.load_function("residual_b")?;
+        // SAFETY: one thread per aligned BF16 pair of inputs. The output
+        // overwrites the unique y element after reading it, x is distinct.
+        // Both allocations remain live on this stream until their last use.
+        unsafe {
+            self.stream
+                .launch_builder(&add)
+                .arg(x)
+                .arg(&mut y)
+                .launch(config(x.len() / 256, 1, 1, 256))?;
+        }
+        Ok(y)
+    }
+
+    fn resnet(&mut self, x: Buf, prefix: &str, side: usize) -> Result<Buf> {
+        let mut y = self.norm(&x, &format!("{prefix}.residual.0"), side, true)?;
+        y = self.conv(&y, &format!("{prefix}.residual.2"), side, false)?;
+        y = self.norm(&y, &format!("{prefix}.residual.3"), side, true)?;
+        y = self.conv(&y, &format!("{prefix}.residual.6"), side, false)?;
+        if x.len() != y.len() {
+            let skip = self.conv(&x, &format!("{prefix}.shortcut"), side, false)?;
+            return self.add(&skip, y);
+        }
+        self.add(&x, y)
+    }
+
+    fn attention(&mut self, x: Buf) -> Result<Buf> {
+        ensure!(x.len() == 4096 * 384, "invalid spatial attention shape");
+        let norm = self.norm(&x, "decoder.middle.1.norm", 64, false)?;
+        let qkv = self.conv(&norm, "decoder.middle.1.to_qkv", 64, false)?;
+        ensure!(qkv.len() == 4096 * 1152, "invalid spatial QKV");
+        let mut y = self.stream.alloc_zeros::<u16>(x.len())?;
+        let kernel = self.ops.load_function("spatial_b")?;
+        // SAFETY: 64 blocks x four full warps x 16 queries, three groups of
+        // 128 output columns. The 4096x1152 QKV allocation is 4-byte aligned
+        // and all packed loads start at even BF16 channels. No partial MMA
+        // tiles or overlapping writes. Projection and drops share the stream.
+        unsafe {
+            self.stream
+                .launch_builder(&kernel)
+                .arg(&qkv)
+                .arg(&mut y)
+                .launch(config(64, 3, 1, 128))?;
+        }
+        let y = self.conv(&y, "decoder.middle.1.proj", 64, false)?;
+        self.add(&x, y)
+    }
+}
+
+pub fn decode(stream: &Arc<CudaStream>, vae: &Weights, z: &[f32]) -> Result<Vec<f32>> {
+    ensure!(
+        z.len() == 65_536 && z.iter().all(|v| v.is_finite()),
+        "invalid VAE latent"
+    );
+    ensure!(
+        stream.context().compute_capability()? == (8, 9),
+        "expected SM89"
+    );
+    // SAFETY: resolve only the trusted, installed NVRTC library. Kernel
+    // source is embedded in the probe and independent of the model file.
+    ensure!(
+        unsafe { cudarc::nvrtc::sys::is_culib_present() },
+        "NVRTC required"
+    );
+    let ops = stream.context().load_module(compile_ptx_with_opts(
+        include_str!("vae.cu"),
+        CompileOptions {
+            arch: Some("compute_89"),
+            ..Default::default()
+        },
+    )?)?;
+    let mut d = Decoder {
+        stream,
+        model: vae,
+        lt: Session::new(stream)?,
+        ops,
+    };
+    let mut input = vec![0u16; 65_536];
+    for (i, pixel) in input.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        for c in 0..16 {
+            pixel[c] = bf16::from_f32(z[c * 4096 + i] * STD[c] + MEAN[c]).to_bits();
+        }
+    }
+    let mut x = stream.clone_htod(&input)?;
+    x = d.conv(&x, "conv2", 64, false)?;
+    x = d.conv(&x, "decoder.conv1", 64, false)?;
+    x = d.resnet(x, "decoder.middle.0", 64)?;
+    x = d.attention(x)?;
+    x = d.resnet(x, "decoder.middle.2", 64)?;
+    let mut side = 64;
+    for i in 0..15 {
+        let prefix = format!("decoder.upsamples.{i}");
+        if i % 4 == 3 {
+            x = d.conv(&x, &format!("{prefix}.resample.1"), side, true)?;
+            side *= 2;
+        } else {
+            x = d.resnet(x, &prefix, side)?;
+        }
+    }
+    x = d.norm(&x, "decoder.head.0", side, true)?;
+    x = d.conv(&x, "decoder.head.2", side, false)?;
+    ensure!(x.len() == 512 * 512 * 3, "invalid VAE output");
+    let image: Vec<_> = stream
+        .clone_dtoh(&x)?
+        .into_iter()
+        .map(|b| bf16::from_bits(b).to_f32())
+        .collect();
+    ensure!(image.iter().all(|x| x.is_finite()), "non-finite VAE output");
+    Ok(image)
+}

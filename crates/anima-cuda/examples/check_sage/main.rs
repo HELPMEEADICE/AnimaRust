@@ -8,6 +8,7 @@ mod norm;
 mod projection;
 mod qk;
 mod v;
+mod vae;
 
 use anyhow::{Context, Result, ensure};
 use cudarc::{driver::*, nvrtc::Ptx};
@@ -420,6 +421,12 @@ fn main() -> Result<()> {
     ensure!(ctx.compute_capability()? == (8, 9), "probe requires SM89");
     let stream = ctx.default_stream();
     let mode = match std::env::args_os().nth(2) {
+        Some(x) if x == "--vae" => {
+            let out = std::env::args_os()
+                .nth(3)
+                .context("expected a new output directory")?;
+            return block::decode_reference(&stream, Path::new(&path), Path::new(&out));
+        }
         Some(x) if x == "--sample" => {
             let out = std::env::args_os()
                 .nth(3)
@@ -448,7 +455,7 @@ fn main() -> Result<()> {
         Some(x) if x == "--bench" => Mode::Profile,
         Some(x) if x == "--compare" => Mode::Compare,
         _ => anyhow::bail!(
-            "expected --sample, --prediction, --block, --stack, --chain, --bench, --compare, --tune-bf16 or --tune-fp16"
+            "expected --vae, --sample, --prediction, --block, --stack, --chain, --bench, --compare, --tune-bf16 or --tune-fp16"
         ),
     };
     let module = ctx.load_module(Ptx::from_src(source))?;

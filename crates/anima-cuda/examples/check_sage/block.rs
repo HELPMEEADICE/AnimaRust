@@ -764,7 +764,7 @@ pub fn sample(
     let weight_bytes: usize = b.cache.borrow().values().map(|w| w.len() * 2).sum();
     drop(b);
     let start = Instant::now();
-    let y = engine.decode_latent(&z, 512, 512)?;
+    let y = super::vae::decode(stream, &Weights::open(decoder)?, &z)?;
     let rgb = engine.quantize_rgb(&y);
     let decode = start.elapsed();
     save(&trace, "vae", &y)?;
@@ -790,12 +790,68 @@ pub fn sample(
     let info = serde_json::json!({
         "request":a,"gpu":stream.context().name()?,"engine":"SM89 validation example",
         "dit":"BF16 cuBLASLt + INT8 QK / E4M3 PV SageAttention2","text":"source -> FP32",
-        "vae":"FP16 convolution, FP32 attention","weight_bytes":weight_bytes,
+        "vae":"BF16 convolution and SDPA, FP32 accumulation","weight_bytes":weight_bytes,
         "cfg_batch":2,"cfg_order":["negative","positive"],"sampler_precision":"FP32",
         "seconds_including_traces":{"text":text.as_secs_f64(),"denoise":denoise.as_secs_f64(),"decode":decode.as_secs_f64()}
     });
     image.save(&out.join("result.png"), &info.to_string())?;
     fs::write(out.join("run.json"), serde_json::to_vec_pretty(&info)?)?;
     println!("{info}");
+    Ok(())
+}
+pub fn decode_reference(stream: &Arc<CudaStream>, root: &Path, out: &Path) -> Result<()> {
+    use anima_model::{Image, Stats};
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+    let config: serde_json::Value = serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
+    let a = &config["args"];
+    ensure!(
+        a["profile"] == "default" && a["width"] == 512 && a["height"] == 512,
+        "requires a 512-square default capture"
+    );
+    let steps = a["steps"].as_u64().context("missing steps")?;
+    let model = Weights::open(Path::new(a["vae"].as_str().context("missing VAE")?))?;
+    let raw = bytes(root, &format!("step{steps}"), 65536 * 4)?;
+    let z: Vec<_> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+    fs::create_dir(out)?;
+    let start = Instant::now();
+    let y = super::vae::decode(stream, &model, &z)?;
+    let decode = start.elapsed();
+    let rgb: Vec<_> = y
+        .iter()
+        .map(|v| ((v.clamp(-1., 1.) + 1.) * 127.5) as u8)
+        .collect();
+    save(out, "vae", &y)?;
+    save(
+        out,
+        "rgb",
+        &rgb.iter().map(|&v| v as f32).collect::<Vec<_>>(),
+    )?;
+    let image = Image {
+        width: 512,
+        height: 512,
+        rgb,
+        stats: Stats {
+            cfg_batch: 0,
+            text: Duration::ZERO,
+            denoise: Duration::ZERO,
+            decode,
+            live: 0,
+            peak: 0,
+        },
+    };
+    image.save(
+        &out.join("result.png"),
+        "SM89 BF16 fixed-latent VAE validation",
+    )?;
+    println!("fixed input step{steps}, BF16 decode including JIT/weights: {decode:?}");
     Ok(())
 }
