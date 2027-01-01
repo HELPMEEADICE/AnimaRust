@@ -79,3 +79,4 @@ $env:ANIMA_CUDA_TRACK_ALL = $null
 ```
 
 `$models` 指向含 Stable-diffusion、text_encoder 和 VAE 的模型根目录。环境变量按是否存在判定，恢复默认请清除变量。设置 `ANIMA_CUDA_BASELINE_ATTN` 会使用原始切片和通用 softmax。设置 `ANIMA_CUDA_TRACK_ALL` 会恢复设备分配的事件追踪。设置 `ANIMA_CUDA_REPACK` 会关闭投影复用。单独的 `ANIMA_ONLINE_ATTENTION` 可选在线注意力，数值路径不同，不用于上述比较。
+混合精度的 MLP 第一层在 SM89 上使用经测量的紧凑写回。实现和回退条件见 [MLP 内核](../crates/anima-cuda/src/mlp.rs) 和[分组耗时](performance-optimization.md)。`ANIMA_CUDA_MLP16=0` 在本机恢复分离路径。其他 SM80 及以上设备仅在显式指定 1 时用于开发验证。Precise、SM75 不启用。

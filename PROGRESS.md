@@ -2,6 +2,14 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 混合精度 A20
+
+写入本节前 HEAD 为 `f450b1f`，A19 的 Windows 包对应 `b4cf56f`。之前的[开发快照校验结果](docs/release-a19.md)和 `artifacts/mp/packages-a19` 保留。A19 双端与单端共 4 次隔离 Precise 真实出图全部通过，同后端 PNG 一致。完整 26 项显式硬件测试通过。实际 48 张 PNG 在 32 对 RGB 比较中全部通过。CUDA-only、Vulkan-only、双端 clippy 和 Linux 两种目标 check 均通过。
+
+A20 的独立句柄和原地 GELU 只改变混合投影。工作区三项检查和双端 mixed 测试通过。合批与串行 CUDA 自由采样各 53/55 逐字节一致。十张热图的开关实验和设备事件见[性能记录](docs/performance-optimization.md)。历史 `p20.log` 记录漏计 cuBLASLt 的分析失败，`p20b` 在原始记录上重算。接续时须使用新的 artifact 路径。
+
+三方 3/3/10 冷热重测保存为 `artifacts/mp-bench-v20`。热中位显式 Forge 0.878、CUDA 1.063、Vulkan 1.561 秒。六对首图 RGB 通过，CPU 独立随机流和网格检查通过。完整基准矩阵有 45 种组合，`artifacts/mp/sweep-plan-a20` 仅为计划。剩余尺寸和配置仍需单独执行。开发工具单测共 46 项通过。
+
 ## 2027-01-01 混合精度 A19
 
 本节写入前 HEAD 为 `1f0aa8a`，该提交与 `artifacts/mp/v19.exe` 的原生代码一致。本轮检查点还包括 `checkpoint/pre-gemm128`、`checkpoint/pre-compact-mlp`。所有失败目录和历史参考继续保存，后续运行需新建目录。
