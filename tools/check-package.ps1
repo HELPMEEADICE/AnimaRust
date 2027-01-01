@@ -1,13 +1,15 @@
 # PowerShell 7. Unpack locally produced archives and test the extracted CLI.
 # Only the benchmark artifacts directory gets links to the installed DLLs.
-# -SageReference also checks default Auto on both CUDA packages with the
-# 12-step SM89 reference. Its 55 root traces must match even without -ExactSteps.
+# -SageReference (28 blocks) and -Sage40Reference (40 blocks) independently
+# exercise default Auto on both CUDA packages. All 55 / 67 root traces of
+# the 12-step SM89 captures must match even without -ExactSteps.
 param([Parameter(Mandatory)][string]$Packages,
       [Parameter(Mandatory)][string]$Reference,
       [Parameter(Mandatory)][string]$Out,
       [string]$CudaBin="$env:CUDA_PATH/bin",
       [switch]$ExactSteps,
-      [string]$SageReference)
+      [string]$SageReference,
+      [string]$Sage40Reference)
 $ErrorActionPreference = "Stop"
 if (Test-Path -LiteralPath $Out) { throw "Choose a new output directory" }
 $ref = (Resolve-Path -LiteralPath $Reference).Path
@@ -27,7 +29,7 @@ for ($i = 0; $i -lt $depth; $i++) { $required += "block$i" }
 for ($i = 1; $i -le $params.steps; $i++) { $required += "step$i" }
 if (Compare-Object $required $expected -CaseSensitive) { throw "Missing or unexpected reference nodes" }
 
-function Get-SagePackageReference([string]$Directory) {
+function Get-SagePackageReference([string]$Directory, [ValidateSet("28","40")][int]$Blocks = 28) {
     $path = (Resolve-Path -LiteralPath $Directory).ProviderPath
     $meta = Get-Content -LiteralPath "$path/manifest.json" -Raw | ConvertFrom-Json
     $a = $meta.args
@@ -46,6 +48,12 @@ function Get-SagePackageReference([string]$Directory) {
             throw "Expected unpacked BF16 Forge $part weights"
         }
     }
+    # Forge counts the adapter with text and excludes the position buffers.
+    $expectedParameters = if ($Blocks -eq 40) { 2786883584L } else { 1956405248L }
+    $parameters = $meta.precision.dit.'torch.bfloat16'
+    if (($parameters -isnot [long] -and $parameters -isnot [int]) -or $parameters -ne $expectedParameters) {
+        throw "Expected $expectedParameters BF16 DiT parameters for a $Blocks-block Sage reference in $path"
+    }
     if ($a.width -ne 512 -or $a.height -ne 512 -or $a.steps -ne 12 -or
             $a.serial -isnot [bool] -or $a.serial -or $a.cfg -le 1 -or $a.shift -le 0 -or
             $meta.rng -cne "CPU" -or $a.rng -cne "cpu" -or $null -eq $a.seed -or
@@ -62,13 +70,13 @@ function Get-SagePackageReference([string]$Directory) {
     }
     # Only the root trace belongs to the CLI. diag/block and diag/sage are
     # independent operator probes, even when their names overlap these stages.
-    $names = $commonNodes + @(0..27 | ForEach-Object { "block$_" }) +
+    $names = $commonNodes + @(0..($Blocks - 1) | ForEach-Object { "block$_" }) +
              @(1..12 | ForEach-Object { "step$_" })
     $stages = @($meta.shapes.PSObject.Properties.Name)
     $files = @(Get-ChildItem -LiteralPath $path -File -Filter "*.bin" -Force | ForEach-Object BaseName)
-    if ($stages.Count -ne 55 -or $files.Count -ne 55 -or
+    if ($stages.Count -ne $names.Count -or $files.Count -ne $names.Count -or
             (Compare-Object $names $stages -CaseSensitive) -or (Compare-Object $names $files -CaseSensitive)) {
-        throw "Expected exactly 55 root Sage reference stages"
+        throw "Expected exactly $($names.Count) root stages for a $Blocks-block Sage reference in $path"
     }
     $digests = @{}
     foreach ($name in $stages) {
@@ -82,7 +90,7 @@ function Get-SagePackageReference([string]$Directory) {
         if ($size -ne $file.Length) { throw "Invalid Sage reference length for $name" }
         $digests[$name] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
     }
-    return [pscustomobject]@{ Manifest = $meta; Stages = $stages; Digests = $digests }
+    return [pscustomobject]@{ Manifest = $meta; Stages = $stages; Digests = $digests; DitBlocks = $Blocks }
 }
 
 function New-IsolatedPackageProcess([string]$Path, [string]$LibraryPath) {
@@ -123,9 +131,17 @@ function Assert-SagePackageReport([string]$Directory, $Case) {
             throw "Unexpected Auto Sage field $key in $Directory"
         }
     }
+    # Only the original 28-block CLI predates the dit_blocks field.
+    if ($Case.DitBlocks -eq 40 -or "dit_blocks" -in $plan.PSObject.Properties.Name) {
+        if ("dit_blocks" -cnotin $plan.PSObject.Properties.Name -or
+                ($plan.dit_blocks -isnot [long] -and $plan.dit_blocks -isnot [int]) -or
+                $plan.dit_blocks -ne $Case.DitBlocks) {
+            throw "Expected precision.dit_blocks=$($Case.DitBlocks) in $Directory"
+        }
+    }
     $files = @(Get-ChildItem -LiteralPath "$Directory/trace" -File -Filter "*.bin" -Force |
         ForEach-Object BaseName)
-    if ($files.Count -ne 55 -or (Compare-Object $Case.Stages $files -CaseSensitive)) {
+    if ($files.Count -ne $Case.Stages.Count -or (Compare-Object $Case.Stages $files -CaseSensitive)) {
         throw "Incomplete or unexpected Sage trace in $Directory"
     }
     $rows = foreach ($stage in $Case.Stages) {
@@ -133,7 +149,7 @@ function Assert-SagePackageReport([string]$Directory, $Case) {
         $original = $Case.Digests[$stage]
         [pscustomobject]@{ stage = $stage; reference = $original; actual = $actual; exact = $actual -eq $original }
     }
-    $rows | Export-Csv -NoTypeInformation -LiteralPath "$Directory/nodes.csv"
+    $rows | Export-Csv -LiteralPath "$Directory/nodes.csv"
     $failed = @($rows | Where-Object { -not $_.exact } | ForEach-Object stage)
     if ($failed.Count) { throw "Sage byte mismatches in $Directory at $($failed -join ', ')" }
 }
@@ -158,7 +174,9 @@ function Assert-PrecisePackageReport([string]$Directory, [string]$Backend) {
     }
 }
 
-$sageCase = if ($SageReference) { Get-SagePackageReference $SageReference }
+$sageCases = [ordered]@{}
+if ($SageReference) { $sageCases["cuda-sage"] = Get-SagePackageReference $SageReference 28 }
+if ($Sage40Reference) { $sageCases["cuda-sage40"] = Get-SagePackageReference $Sage40Reference 40 }
 $root = (New-Item -ItemType Directory $Out).FullName
 $libs = (New-Item -ItemType Directory "$root/cublas").FullName
 foreach ($dll in "cublas64_12.dll","cublasLt64_12.dll") {
@@ -214,9 +232,10 @@ foreach ($flavor in "dual","cuda","vulkan") {
         $proc.Dispose()
     }
     $checks = $backends
-    if ($sageCase -and $flavor -ne "vulkan") { $checks += "cuda-sage" }
+    if ($flavor -ne "vulkan") { $checks += @($sageCases.Keys) }
     foreach ($check in $checks) {
-        $sage = $check -eq "cuda-sage"
+        $sageCase = $sageCases[$check]
+        $sage = $null -ne $sageCase
         $backend = if ($sage) { "cuda" } else { $check }
         $d = (New-Item -ItemType Directory -Path "$root/$flavor-$check").FullName
         $libraries = if ($backend -eq "cuda") { $libs } else { "" }
@@ -271,7 +290,7 @@ foreach ($flavor in "dual","cuda","vulkan") {
         $png = (Get-FileHash -LiteralPath "$d/result.png").Hash
         if ($flavor -eq "dual") { $hashes[$check] = $png }
         if ($hashes[$check] -ne $png) { throw "Different generated PNGs for $check" }
-        $match = if ($sage) { ", 55/55 exact" } else { "" }
+        $match = if ($sage) { ", $($sageCase.Stages.Count)/$($sageCase.Stages.Count) exact" } else { "" }
         "$flavor $check passed$match, SHA256 $digest, PNG $png"
     }
 }

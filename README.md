@@ -90,7 +90,7 @@ cargo test --locked --workspace
 
 三条构建命令输出到同一个目录，按目标任选一条。设备测试需要在真实硬件上额外执行 `cargo test --release -p anima-cuda -- --ignored` 或 `cargo test --release -p anima-vulkan -- --ignored`。
 
-Windows x64 发行包可以从仓库根目录用 PowerShell 7 重建。运行 `./tools/package.ps1 -Flavor dual`，或者将参数设为 `cuda`、`vulkan`。程序、文档、许可证与可执行文件的 SHA256 清单位于 `artifacts/packages` 下的压缩包中。程序直接使用原始模型文件，发行包不含权重。在已具备三种压缩包、CUDA 12.6 及 DPM++ 2M 参考的 Windows 开发机上，可运行 `./tools/check-package.ps1 -Packages artifacts/packages -Reference artifacts/solver-dpmpp-2m/ref -Out artifacts/zip-check`。该脚本限制子进程 PATH，核对二进制摘要和出图结果，并记录实际加载模块。在 SM89 上另有完整 Forge 默认参考时，加上 `-ExactSteps -SageReference artifacts/mp/large/bf16-block-01`，四组 Precise 会逐步核对 latent，双端版及 CUDA-only 还会用默认 Auto 复验全部 55 项 BF16 轨迹。复现实验所需的 tools 目录随源码提供。
+Windows x64 发行包可以从仓库根目录用 PowerShell 7 重建。运行 `./tools/package.ps1 -Flavor dual`，或者将参数设为 `cuda`、`vulkan`。程序、文档、许可证与可执行文件的 SHA256 清单位于 `artifacts/packages` 下的压缩包中。程序直接使用原始模型文件，发行包不含权重。在已具备三种压缩包、CUDA 12.6 及 DPM++ 2M 参考的 Windows 开发机上，可运行 `./tools/check-package.ps1 -Packages artifacts/packages -Reference artifacts/solver-dpmpp-2m/ref -Out artifacts/zip-check`。该脚本限制子进程 PATH，核对二进制摘要和出图结果，并记录实际加载模块。在 SM89 上另有完整 Forge 默认参考时，加上 `-ExactSteps -SageReference artifacts/mp/large/bf16-block-01`，四组 Precise 会逐步核对 latent，双端版及 CUDA-only 还会用默认 Auto 复验全部 55 项 BF16 轨迹。启用 40 层的新版程序还可同时添加 `-Sage40Reference artifacts/mp/large/bf16-29b-01`，再各核对 67 个节点。复现实验所需的 tools 目录随源码提供。
 
 ## Rust 集成
 
