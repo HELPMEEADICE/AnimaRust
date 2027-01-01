@@ -166,3 +166,7 @@ A58 起仅在 RTX 4080 SUPER（10de:2702）的混合投影上默认启用 round1
 ## A70 大图投影融合
 
 [大图配对报告](vulkan-epilogues.md)记录 10de:2702 上的开发实验。分别在同一 Vulkan-only 程序关闭与开启融合。768² 和 1024² 的 130 对原生跟踪文件相同，110 个节点通过显式 FP16 的 Forge 参考。A70b 程序在隔离分支，不属于 A69 包。1024² 的未融合连续组在首图内变慢，需用反向顺序和时间戳复查。
+
+### 大图投影融合与计数
+
+A79 将 [A70c 实验](vulkan-epilogues.md)接入主线。仅在进程启动前设置 `ANIMA_VK_LARGE_EPILOGUES=1` 才允许 RTX 4080 SUPER（10de:2702）在 768² 或 1024² 的稠密 FP16 混合 DiT 中使用额外的投影舍入与 GELU 融合。Precise、量化、非目标几何或设备保持原选择。每张图请查 `Engine::precision_report()` 和 CLI 生成后 JSON 的 `vulkan_large_epilogue_dispatches`。准备阶段只标注资格，失败或取消图像不发布部分计数。公开的 `Plan` 结构不变。

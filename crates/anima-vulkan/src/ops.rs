@@ -1,5 +1,5 @@
 use crate::{Buf, LegacyAlignment, Vulkan, memory::Kind};
-use anima_tensor::{Backend, Op};
+use anima_tensor::{Backend, Op, VulkanLargeEpilogues};
 use anyhow::{Context, Result, ensure};
 use half::f16;
 
@@ -23,6 +23,20 @@ fn gemm128_shape(m: usize, n: usize, k: usize) -> bool {
 // weights are dense and neither bias nor online deltas are pending.
 fn gelu128_shape(m: usize, n: usize, k: usize) -> bool {
     matches!(m, 512 | 768 | 1024 | 1536 | 2048) && (n, k) == (8192, 2048)
+}
+
+// B1 and B2 projections of 48x48 and 64x64 patch grids. Cross K/V
+// projections, text and the rectangular 3952/7904-row cases stay separate.
+fn large_dit_rows(m: usize) -> bool {
+    VulkanLargeEpilogues::ROWS.contains(&m)
+}
+
+fn round128_shape(m: usize, n: usize, k: usize, large: bool) -> bool {
+    (n, k) == (2048, 2048) && (m == 2048 || (large && large_dit_rows(m)))
+}
+
+fn expansion_shape(m: usize, n: usize, k: usize, large: bool) -> bool {
+    gelu128_shape(m, n, k) || (large && large_dit_rows(m) && (n, k) == (8192, 2048))
 }
 
 fn mod2_shape(m: usize, n: usize, k: usize) -> bool {
@@ -112,7 +126,12 @@ fn round128_matches_separate_fp32_bits() -> Result<()> {
         eprintln!("SKIP round128: not enabled on {}", gpu.device.name);
         return Ok(());
     }
-    let [m, n, k] = [2048usize; 3];
+    check_round128(&gpu, 2048)
+}
+
+#[cfg(test)]
+fn check_round128(gpu: &Vulkan, m: usize) -> Result<()> {
+    let (n, k) = (2048, 2048);
     let signal = |i: usize| {
         let v = (i as u32).wrapping_mul(0x9e37_79b9);
         let v = (v ^ (v >> 16)).wrapping_mul(0x85eb_ca6b);
@@ -150,7 +169,7 @@ fn round128_matches_separate_fp32_bits() -> Result<()> {
     let candidate = gpu
         .try_rounded_gemm(&x, &w, shape)?
         .context("requested round128 unavailable on this device")?;
-    ensure!(gpu.try_rounded_gemm(&x, &w, [m / 2, n, k])?.is_none());
+    ensure!(gpu.try_rounded_gemm(&x, &w, [1024, n, k])?.is_none());
     ensure!(gpu.try_rounded_gemm(&w, &x, shape).is_err());
     ensure!(
         gpu.try_rounded_gemm(&gpu.upload(&[1.])?, &w, shape)
@@ -179,7 +198,7 @@ fn round128_matches_separate_fp32_bits() -> Result<()> {
             i % n
         );
     }
-    eprintln!("round128: {} FP32 words matched", actual.len());
+    eprintln!("round128 M={m}: {} FP32 words matched", actual.len());
     Ok(())
 }
 
@@ -198,6 +217,16 @@ fn gelu128_requires_complete_dit_expansion_tiles() {
 #[test]
 #[ignore = "requires Vulkan NVIDIA cooperative matrices, opt in with ANIMA_VK_FUSED_GELU=1 outside 0x2702"]
 fn gelu128_matches_separate_half_bits() -> Result<()> {
+    let gpu = Vulkan::with_precision(0, false)?;
+    if !gpu.device.fused_gelu {
+        eprintln!("SKIP gelu128: device unsupported or ANIMA_VK_FUSED_GELU=1 absent");
+        return Ok(());
+    }
+    check_gelu128(&gpu, &[512, 768, 1024, 1536, 2048])
+}
+
+#[cfg(test)]
+fn check_gelu128(gpu: &Vulkan, rows: &[usize]) -> Result<()> {
     // Read raw words instead of multiplying by an identity: a second GEMM
     // would obscure negative zero and could hide subnormal differences.
     fn words(gpu: &Vulkan, data: &Buf) -> Result<Vec<u16>> {
@@ -232,11 +261,6 @@ fn gelu128_matches_separate_half_bits() -> Result<()> {
         let h = (x ^ (x >> 16)).wrapping_mul(0x85eb_ca6b);
         (h as i32 >> 16) as f32 / 32768.
     }
-    let gpu = Vulkan::with_precision(0, false)?;
-    if !gpu.device.fused_gelu {
-        eprintln!("SKIP gelu128: device unsupported or ANIMA_VK_FUSED_GELU=1 absent");
-        return Ok(());
-    }
     let (n, k) = (8192, 2048);
     let mut weights = (0..n * k)
         .map(|i| f16::from_f32(signal(i + 701) / 8.))
@@ -251,26 +275,119 @@ fn gelu128_matches_separate_half_bits() -> Result<()> {
     weights[4 * k - 1] = f16::from_f32(0.5);
     weights[5 * k - 1] = f16::NEG_ONE;
     let w = gpu.weight(&weights)?;
-    let mut input = (0..2048 * k).map(signal).collect::<Vec<_>>();
+    let mut input = (0..rows.iter().copied().max().unwrap() * k)
+        .map(signal)
+        .collect::<Vec<_>>();
     for (i, row) in input.chunks_exact_mut(k).enumerate() {
         row[0] = [1., -1., 1.418, -1.418, 5.656, -5.656, 0., -0.][i % 8];
         row[1] = 1.;
         row[k - 1] = f16::from_bits(1 + (i % 1024) as u16).to_f32();
     }
-    for m in [512, 768, 1024, 1536, 2048] {
+    for &m in rows {
+        ensure!(expansion_shape(m, n, k, gpu.large_for(m)));
         let x = gpu.upload(&input[..m * k])?;
         let args = [&x, &w];
         let y = gpu.run(Op::Gemm { m, n, k }, &args, m * n)?;
         let separate = gpu.run(Op::HalfGelu, &[&y], m * n)?;
         let fused = gpu.run(Op::GemmGelu { m, n, k }, &args, m * n)?;
-        let expected = words(&gpu, &separate)?;
-        let actual = words(&gpu, &fused)?;
+        let expected = words(gpu, &separate)?;
+        let actual = words(gpu, &fused)?;
         ensure!(actual.len() == m * n && expected.len() == m * n && expected[0] != 0);
         for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
             assert_eq!(a, b, "M={m} at ({}, {}): {a:04x} vs {b:04x}", i / n, i % n);
         }
         eprintln!("gelu128 M={m}: {} FP16 words matched", actual.len());
     }
+    Ok(())
+}
+
+#[test]
+fn large_epilogues_require_square_request_before_dispatch() {
+    for (side, batch, m) in [
+        (768, 1, 2304),
+        (768, 2, 4608),
+        (1024, 1, 4096),
+        (1024, 2, 8192),
+    ] {
+        assert_eq!(
+            VulkanLargeEpilogues::request_rows(side, side, batch),
+            Some(m)
+        );
+        for (w, h, b) in [
+            (side * 2, side / 2, batch),
+            (side / 2, side * 2, batch),
+            (side, side, 0),
+            (side, side, 3),
+            (512, 512, batch),
+            (832, 1216, batch),
+            (1216, 832, batch),
+            (usize::MAX, usize::MAX, batch),
+        ] {
+            assert_eq!(VulkanLargeEpilogues::request_rows(w, h, b), None);
+        }
+    }
+}
+
+#[test]
+fn large_epilogues_only_accept_unsplit_dit_shapes() {
+    for m in [2304, 4096, 4608, 8192] {
+        assert!(!round128_shape(m, 2048, 2048, false));
+        assert!(!expansion_shape(m, 8192, 2048, false));
+        assert!(round128_shape(m, 2048, 2048, true));
+        assert!(expansion_shape(m, 8192, 2048, true));
+        assert!(!round128_shape(m, 8192, 2048, true));
+        assert!(!expansion_shape(m, 2048, 2048, true));
+        for n in [2048, 8192] {
+            assert!(gemm128_shape(m, n, 2048));
+            assert_eq!(
+                projection_slice(
+                    [m, n, 2048],
+                    n == 2048,
+                    false,
+                    true,
+                    LegacyAlignment::default()
+                ),
+                2048
+            );
+        }
+    }
+    for m in [687, 781, 2303, 2305, 3952, 7904, 8064, 8193] {
+        assert!(!round128_shape(m, 2048, 2048, true));
+        assert!(!expansion_shape(m, 8192, 2048, true));
+    }
+}
+
+#[test]
+#[ignore = "requires RTX 4080 SUPER, ANIMA_VK_LARGE_EPILOGUES=1 and both fused paths enabled"]
+fn large_epilogues_match_separate_bits() -> Result<()> {
+    let gpu = Vulkan::with_precision(0, false)?;
+    ensure!(
+        gpu.device.large_epilogues && gpu.device.fused_gelu && gpu.device.round_gemm,
+        "large epilogues not enabled on {}",
+        gpu.device.name
+    );
+    for (index, (side, batch)) in [(768, 1), (1024, 1), (768, 2), (1024, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let m = VulkanLargeEpilogues::ROWS[index];
+        ensure!(!gpu.large_for(m));
+        gpu.begin_mixed_dit(side / 2, side * 2, batch);
+        ensure!(!gpu.large_for(m));
+        gpu.begin_mixed_dit(side, side, batch);
+        ensure!(gpu.large_for(m) && !gpu.large_for(m * 2));
+        check_round128(&gpu, m)?;
+        check_gelu128(&gpu, &[m])?;
+        let actual = gpu.take_vulkan_large_epilogues().unwrap();
+        let mut expected = [0; 4];
+        expected[index] = 1;
+        assert_eq!(actual.round128, expected);
+        assert_eq!(actual.gelu128, expected);
+        ensure!(!gpu.large_for(m));
+    }
+    let next = gpu.take_vulkan_large_epilogues().unwrap();
+    assert_eq!(next.round128, [0; 4]);
+    assert_eq!(next.gelu128, [0; 4]);
     Ok(())
 }
 
@@ -516,8 +633,44 @@ fn text_intervals_match_reference_scan() {
     assert_eq!(checked, 8 * 1023);
 }
 
+impl Vulkan {
+    fn large_for(&self, m: usize) -> bool {
+        self.device.large_epilogues && self.large_rows.get() == Some(m)
+    }
+
+    // Each fast path calls this only after the queue accepted its dispatch.
+    // No device synchronization, profiler or process-wide counters needed.
+    fn record_large_dispatch(&self, m: usize, n: usize) {
+        if self.large_for(m)
+            && let Some(i) = VulkanLargeEpilogues::ROWS.iter().position(|&r| r == m)
+        {
+            let mut counters = self.large_dispatches.get();
+            let count = match n {
+                2048 => &mut counters.round128[i],
+                8192 => &mut counters.gelu128[i],
+                _ => return,
+            };
+            *count = count.saturating_add(1);
+            self.large_dispatches.set(counters);
+        }
+    }
+}
+
 impl Backend for Vulkan {
     type Buf = Buf;
+
+    fn begin_mixed_dit(&self, width: usize, height: usize, batch: usize) {
+        self.large_dispatches.set(Default::default());
+        self.large_rows
+            .set(VulkanLargeEpilogues::request_rows(width, height, batch));
+    }
+
+    fn take_vulkan_large_epilogues(&self) -> Option<VulkanLargeEpilogues> {
+        self.large_rows.set(None);
+        self.device
+            .large_epilogues
+            .then(|| self.large_dispatches.take())
+    }
 
     fn profile_label(&self, stage: &'static str) {
         if let Some(p) = &self.device.profile {
@@ -541,7 +694,9 @@ impl Backend for Vulkan {
             } else {
                 "FP32 GEMM"
             },
-            packed_mlp: if self.device.fused_gelu {
+            packed_mlp: if self.device.fused_gelu && self.device.large_epilogues {
+                "cooperative 128x128, fused GELU for dense [512|768|1024|1536|2048|2304|4096|4608|8192,8192,2048], FP32 accumulation and FP16 stores"
+            } else if self.device.fused_gelu {
                 "cooperative 128x128, fused GELU for dense [512|768|1024|1536|2048,8192,2048], FP32 accumulation and FP16 stores"
             } else if self.device.gemm128 {
                 "packed cooperative 128x128 where aligned"
@@ -550,7 +705,13 @@ impl Backend for Vulkan {
             } else {
                 "packed FP16, FP32 accumulation"
             },
-            gemm: if self.device.round_gemm && self.device.mod2 {
+            gemm: if self.device.round_gemm && self.device.large_epilogues {
+                if self.device.mod2 {
+                    "FP16 cooperative 128x128 on aligned dense GEMM / mod2 for mixed [2,256,2048] and [2,6144,256] / round128 for dense [2048|2304|4096|4608|8192,2048,2048] / FP32 accumulation"
+                } else {
+                    "FP16 cooperative 128x128 on aligned dense GEMM / round128 for dense [2048|2304|4096|4608|8192,2048,2048] / FP32 accumulation"
+                }
+            } else if self.device.round_gemm && self.device.mod2 {
                 "FP16 cooperative 128x128 on aligned dense GEMM / mod2 for mixed [2,256,2048] and [2,6144,256] / round128 for dense 2048^3 / FP32 accumulation"
             } else if self.device.round_gemm {
                 "FP16 cooperative 128x128 on aligned dense GEMM / round128 for dense 2048^3 / FP32 accumulation"
@@ -771,9 +932,9 @@ impl Backend for Vulkan {
     }
 
     fn try_rounded_gemm(&self, x: &Buf, w: &Buf, [m, n, k]: [usize; 3]) -> Result<Option<Buf>> {
-        // This shape always selects the unsplit cooperative128 path when
+        // These shapes always select the unsplit cooperative128 path when
         // gemm128 is enabled. Never replace the aligned Precise reductions.
-        if !self.device.round_gemm || [m, n, k] != [2048; 3] {
+        if !self.device.round_gemm || !round128_shape(m, n, k, self.large_for(m)) {
             return Ok(None);
         }
         self.check(x)?;
@@ -796,6 +957,7 @@ impl Backend for Vulkan {
             [(n / 128) as u32, (m / 128) as u32, 1],
             Some(op),
         )?;
+        self.record_large_dispatch(m, n);
         Ok(Some(out))
     }
 
@@ -835,7 +997,7 @@ impl Backend for Vulkan {
             other => other,
         };
         if let GemmGelu { m, n, k } = op {
-            if self.device.fused_gelu && gelu128_shape(m, n, k) {
+            if self.device.fused_gelu && expansion_shape(m, n, k, self.large_for(m)) {
                 let out = self.pool.get(&self.device, len, Kind::Half)?;
                 self.queue.borrow_mut().dispatch(
                     "gelu128",
@@ -845,6 +1007,7 @@ impl Backend for Vulkan {
                     [(n / 128) as u32, (m / 128) as u32, 1],
                     Some(op),
                 )?;
+                self.record_large_dispatch(m, n);
                 return Ok(out);
             }
             // Preserve the cooperative/SIMT dispatch and the explicit FP16

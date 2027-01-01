@@ -137,6 +137,43 @@ pub fn devices() -> Result<Vec<String>> {
         .collect()
 }
 
+// Request-level hints cannot override vendor, compute path or the two
+// kernel switches. gemm128 already excludes Precise and portable devices.
+fn allow_large_epilogues(
+    request: bool,
+    pci: (u32, u32),
+    gemm128: bool,
+    round: bool,
+    gelu: bool,
+) -> bool {
+    request && pci == (0x10de, 0x2702) && gemm128 && (round || gelu)
+}
+
+#[test]
+fn large_epilogues_require_explicit_measured_device_and_kernel_support() {
+    let target = (0x10de, 0x2702);
+    assert!(!allow_large_epilogues(false, target, true, true, true));
+    assert!(!allow_large_epilogues(true, target, false, true, true));
+    assert!(!allow_large_epilogues(true, target, true, false, false));
+    assert!(!allow_large_epilogues(
+        true,
+        (0x1002, 0x2702),
+        true,
+        true,
+        true
+    ));
+    assert!(!allow_large_epilogues(
+        true,
+        (0x10de, 0x1e07),
+        true,
+        true,
+        true
+    ));
+    assert!(allow_large_epilogues(true, target, true, true, true));
+    assert!(allow_large_epilogues(true, target, true, true, false));
+    assert!(allow_large_epilogues(true, target, true, false, true));
+}
+
 pub(crate) struct Device {
     pub profile: Option<Box<anima_tensor::profile::Report>>,
     pub vk: ash::Device,
@@ -149,6 +186,7 @@ pub(crate) struct Device {
     pub mod2: bool,
     pub round_gemm: bool,
     pub fused_gelu: bool,
+    pub large_epilogues: bool,
     pub shuffle: bool,
     pub stream_attention: bool,
     pub sdpa64: bool,
@@ -277,6 +315,23 @@ impl Device {
             && request_gelu
                 .as_ref()
                 .map_or(props.device_id == 0x2702, |v| v == "1");
+        // The extension only admits complete DiT tiles from the tested GPU.
+        // Retain the individual switches, including the FP16 store guard.
+        let request_large = std::env::var_os("ANIMA_VK_LARGE_EPILOGUES").is_some_and(|v| v == "1");
+        let large_epilogues = allow_large_epilogues(
+            request_large,
+            (props.vendor_id, props.device_id),
+            gemm128,
+            round_gemm,
+            fused_gelu,
+        );
+        if request_large {
+            eprintln!(
+                "Vulkan ANIMA_VK_LARGE_EPILOGUES=1: M=2304/4096/4608/8192 round128={} gelu128={}",
+                large_epilogues && round_gemm,
+                large_epilogues && fused_gelu
+            );
+        }
         if request_gelu.is_some_and(|v| v == "1") {
             eprintln!(
                 "Vulkan ANIMA_VK_FUSED_GELU=1: enabled={fused_gelu}, gemm128={gemm128}, FP16 fragment store={half_store}"
@@ -318,6 +373,7 @@ impl Device {
             mod2,
             round_gemm,
             fused_gelu,
+            large_epilogues,
             // The zero-stride cooperative broadcast is validated on NVIDIA.
             // Other vendors retain the shared-memory implementation.
             stream_attention: shuffle

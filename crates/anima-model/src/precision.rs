@@ -1,6 +1,6 @@
 //! Immutable per-engine plan. A change of plan always creates a fresh
 //! weight, condition and KV cache and cannot affect another engine.
-use anima_tensor::Capabilities;
+use anima_tensor::{Capabilities, VulkanLargeEpilogues};
 use anyhow::{Result, ensure};
 use std::str::FromStr;
 
@@ -192,9 +192,143 @@ impl Plan {
     }
 }
 
+/// Per-engine image accounting stays out of the public immutable Plan.
+/// A prepared request carries zero counts. A failed image publishes none.
+#[derive(Default)]
+pub(super) struct VulkanImage {
+    counters: Option<VulkanLargeEpilogues>,
+}
+
+impl VulkanImage {
+    pub fn prepare(&mut self, plan: Plan, width: usize, height: usize, device_enabled: bool) {
+        self.counters = (device_enabled
+            && plan.mixed_dit
+            && plan.half_attention
+            && plan.packed
+            && !plan.sage
+            && !plan.quantized
+            && VulkanLargeEpilogues::request_rows(width, height, 1).is_some())
+        .then(VulkanLargeEpilogues::default);
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.counters.is_some()
+    }
+
+    pub fn finish(&mut self, success: bool, counts: Option<VulkanLargeEpilogues>) {
+        self.counters = if success && self.enabled() {
+            counts
+        } else {
+            None
+        };
+    }
+
+    pub fn report(&self, plan: Plan) -> serde_json::Value {
+        let mut result = plan.report();
+        let mut dispatches = Vec::new();
+        if let Some(stats) = self.counters {
+            for (kernel, n, counts) in [
+                ("round128", 2048, stats.round128),
+                ("gelu128", 8192, stats.gelu128),
+            ] {
+                for (m, count) in VulkanLargeEpilogues::ROWS.into_iter().zip(counts) {
+                    if count != 0 {
+                        dispatches.push(
+                            serde_json::json!({"kernel":kernel,"mnk":[m,n,2048],"count":count}),
+                        );
+                    }
+                }
+            }
+        }
+        result["vulkan_large_epilogues_enabled"] = self.enabled().into();
+        result["vulkan_large_epilogues"] = (!dispatches.is_empty()).into();
+        result["vulkan_large_epilogue_dispatches"] = dispatches.into();
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vulkan_large_epilogues_only_publish_complete_eligible_images() {
+        let caps = Capabilities {
+            packed_gemm: true,
+            half_attention: true,
+            ..Default::default()
+        };
+        let plan = PrecisionPolicy::default().resolve(caps, false).unwrap();
+        let mut image = VulkanImage::default();
+        let counts = Some(VulkanLargeEpilogues {
+            round128: [0, 0, 2016, 0],
+            gelu128: [0, 0, 336, 0],
+        });
+        let inactive = |image: &VulkanImage, enabled: bool| {
+            let report = image.report(plan);
+            assert_eq!(report["vulkan_large_epilogues_enabled"], enabled);
+            assert_eq!(report["vulkan_large_epilogues"], false);
+            assert_eq!(
+                report["vulkan_large_epilogue_dispatches"],
+                serde_json::json!([])
+            );
+        };
+        for (w, h, device) in [
+            (512, 512, true),
+            (512, 1152, true),
+            (2048, 512, true),
+            (1216, 832, true),
+            (768, 768, false),
+            (1024, 1024, false),
+        ] {
+            image.prepare(plan, w, h, device);
+            inactive(&image, false);
+            image.finish(true, counts);
+            inactive(&image, false);
+        }
+        for excluded in [
+            Plan {
+                mixed_dit: false,
+                ..plan
+            },
+            Plan {
+                half_attention: false,
+                ..plan
+            },
+            Plan {
+                quantized: true,
+                ..plan
+            },
+            Plan { sage: true, ..plan },
+            Plan {
+                packed: false,
+                ..plan
+            },
+        ] {
+            image.prepare(excluded, 768, 768, true);
+            inactive(&image, false);
+        }
+        for _ in 0..2 {
+            image.prepare(plan, 768, 768, true);
+            inactive(&image, true);
+            image.finish(true, counts);
+            let report = image.report(plan);
+            assert_eq!(report["vulkan_large_epilogues_enabled"], true);
+            assert_eq!(report["vulkan_large_epilogues"], true);
+            assert_eq!(
+                report["vulkan_large_epilogue_dispatches"],
+                serde_json::json!([
+                    {"kernel":"round128","mnk":[4608,2048,2048],"count":2016},
+                    {"kernel":"gelu128","mnk":[4608,8192,2048],"count":336}
+                ])
+            );
+            image.prepare(plan, 1024, 1024, true);
+            inactive(&image, true);
+            image.finish(false, counts);
+            inactive(&image, false);
+        }
+        assert!(plan.report().get("vulkan_large_epilogues").is_none());
+    }
+
     #[test]
     fn requesting_sage_requires_the_complete_profile() {
         let caps = Capabilities {

@@ -214,10 +214,41 @@ pub trait SagePipeline {
     fn resident_bytes(&self) -> u64;
 }
 
+/// Optional per-image counters. Only the additional mixed-precision
+/// Vulkan routes count here, never the existing 512x512 fast paths.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VulkanLargeEpilogues {
+    pub round128: [u32; 4],
+    pub gelu128: [u32; 4],
+}
+
+impl VulkanLargeEpilogues {
+    /// B1 and B2 matrix rows, independent of the physical image layout.
+    pub const ROWS: [usize; 4] = [2304, 4096, 4608, 8192];
+
+    /// Only measured square patch grids and actual B1/B2 branch counts.
+    /// M alone cannot distinguish 768x768 from e.g. 512x1152.
+    pub fn request_rows(width: usize, height: usize, batch: usize) -> Option<usize> {
+        match (width, height, batch) {
+            (768, 768, 1 | 2) => Some(2304 * batch),
+            (1024, 1024, 1 | 2) => Some(4096 * batch),
+            _ => None,
+        }
+    }
+}
+
 pub trait Backend {
     type Buf: Clone;
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+    /// Optional hint after the engine has resolved a dense FP16 DiT request.
+    /// The dimensions are output pixels. The batch is the actual CFG packing.
+    fn begin_mixed_dit(&self, _width: usize, _height: usize, _batch: usize) {}
+    /// End the current hint and drain per-image dispatch counters.
+    /// None means that the corresponding device route is disabled.
+    fn take_vulkan_large_epilogues(&self) -> Option<VulkanLargeEpilogues> {
+        None
     }
     /// Use the exact immutable catalogs opened and checked by the engine.
     /// Clones retain both mappings when switching between precision plans.

@@ -216,6 +216,7 @@ fn only_dense_dit_projections_accept_sage_lora() {
 }
 
 pub struct Engine<B: Backend> {
+    vulkan_image: precision::VulkanImage,
     adaptive: Option<AdaptiveSage>,
     // Drop backend-specific resources before releasing their owning backend.
     sage: Option<Box<dyn SagePipeline>>,
@@ -346,6 +347,7 @@ impl<B: Backend> Engine<B> {
             net,
             tokenizers: Tokenizers::new()?,
             memory,
+            vulkan_image: Default::default(),
             conditions: Vec::new(),
             condition_cache_hits: 0,
         })
@@ -355,6 +357,8 @@ impl<B: Backend> Engine<B> {
     /// Matching standalone prompt and latent operations reuse this selection.
     /// Call again for a new request, even if dimensions and prompts are unchanged.
     pub fn prepare_precision(&mut self, req: &Request) -> Result<Plan> {
+        self.vulkan_image = Default::default();
+        let large_device = self.net.gpu.take_vulkan_large_epilogues().is_some();
         if let Some(choice) = &self.adaptive {
             let reason = if self.net.needs_adapter_fallback() {
                 Some("Sage requires offline merged dense DiT projection LoRA")
@@ -381,6 +385,8 @@ impl<B: Backend> Engine<B> {
             }
         }
         self.bind_sage_size(req.width, req.height)?;
+        self.vulkan_image
+            .prepare(self.net.plan, req.width, req.height, large_device);
         Ok(self.net.plan)
     }
     fn bind_sage_size(&mut self, width: usize, height: usize) -> Result<()> {
@@ -397,6 +403,7 @@ impl<B: Backend> Engine<B> {
     /// Use this for unrelated inputs with identical prompts or dimensions.
     /// The last resolved plan remains visible until the next operation.
     pub fn clear_prepared_precision(&mut self) {
+        self.vulkan_image = Default::default();
         if let Some(choice) = &mut self.adaptive {
             choice.prepared = None;
         }
@@ -453,6 +460,11 @@ impl<B: Backend> Engine<B> {
     /// request to inspect automatic selection without running inference.
     pub fn precision(&self) -> Plan {
         self.net.plan
+    }
+    /// The prepared plan and any dispatches from its last successful image.
+    /// A new request replaces the previous counts, even on cancellation.
+    pub fn precision_report(&self) -> serde_json::Value {
+        self.vulkan_image.report(self.net.plan)
     }
     pub fn memory_mode(&self) -> Memory {
         self.memory
@@ -678,6 +690,19 @@ impl<B: Backend> Engine<B> {
     pub fn generate(
         &mut self,
         req: &Request,
+        progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Image> {
+        let result = self.generate_image(req, progress);
+        // Close the hint on every Result path. Counts from a partial image
+        // (including a failed final trace write) never enter the report.
+        self.vulkan_image
+            .finish(result.is_ok(), self.net.gpu.take_vulkan_large_epilogues());
+        result
+    }
+
+    fn generate_image(
+        &mut self,
+        req: &Request,
         mut progress: impl FnMut(usize, usize) -> bool,
     ) -> Result<Image> {
         let (w, h) = (req.width, req.height);
@@ -753,6 +778,9 @@ impl<B: Backend> Engine<B> {
             None
         };
         let net = &self.net;
+        if self.vulkan_image.enabled() {
+            net.gpu.begin_mixed_dit(w, h, net.cfg_batch);
+        }
         net.gpu.profile_label("sampler");
         let len = h * w / 4;
         let mut cpu = CpuRng::new(req.seed);

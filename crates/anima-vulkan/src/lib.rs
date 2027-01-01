@@ -19,6 +19,8 @@ pub struct Vulkan {
     legacy: LegacyAlignment,
     pool: Rc<Pool>,
     queue: RefCell<Queue>,
+    large_rows: std::cell::Cell<Option<usize>>,
+    large_dispatches: std::cell::Cell<anima_tensor::VulkanLargeEpilogues>,
 }
 
 impl Vulkan {
@@ -93,6 +95,8 @@ impl Vulkan {
             legacy: LegacyAlignment::default(),
             queue,
             pool: Rc::default(),
+            large_rows: Default::default(),
+            large_dispatches: Default::default(),
         })
     }
 

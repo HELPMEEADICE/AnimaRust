@@ -444,7 +444,12 @@ impl<B: Backend> Network<B> {
             if activate
                 || !self.plan.mixed_dit
                 || self.plan.quantized
-                || [x.rows, n, k] != [2048; 3]
+                || (n, k) != (2048, 2048)
+                || !(x.rows == 2048
+                    || matches!(
+                        (self.cfg_batch, x.rows),
+                        (1, 2304 | 4096) | (2, 4608 | 8192)
+                    ))
                 || !prefix.starts_with("blocks.")
                 || !prefix.ends_with("_proj")
                 || self.adapters.contains_key(&name)

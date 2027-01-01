@@ -245,7 +245,8 @@ fn run<B: Backend>(
         trace: opt.dump.clone(),
     };
     let prepare = Instant::now();
-    let mut precision = engine.prepare_precision(&req)?.report();
+    engine.prepare_precision(&req)?;
+    let mut precision = engine.precision_report();
     if opt.vulkan_fast {
         precision["mode"] = json!("legacy-vulkan-fast");
         #[cfg(feature = "vulkan")]
@@ -367,6 +368,11 @@ fn run<B: Backend>(
             std::fs::File::create_new(dir.join(format!("{i}.rgb")))?.write_all(&image.rgb)?;
         }
         let s = &image.stats;
+        // The prepared plan states eligibility only. Publish actual Vulkan
+        // dispatches per image without changing the legacy mode metadata.
+        if !opt.vulkan_fast && precision["vulkan_large_epilogues_enabled"].as_bool() == Some(true) {
+            precision = engine.precision_report();
+        }
         println!(
             "{}",
             json!({"precision":precision,
