@@ -67,12 +67,19 @@ fn config(x: usize, y: usize, z: usize, threads: u32) -> LaunchConfig {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Check,
+    Profile,
+    Compare,
+}
+
 fn run(
     stream: &std::sync::Arc<CudaStream>,
     module: &std::sync::Arc<CudaModule>,
     dir: &Path,
     n: usize,
-    bench: bool,
+    mode: Mode,
 ) -> Result<usize> {
     const M: usize = 1024;
     ensure!(matches!(n, 512 | 1024), "unsupported K length");
@@ -94,105 +101,148 @@ fn run(
     let attn = module.load_function("sage_attention")?;
     let mut output = stream.alloc_zeros::<u16>(M * CHANNELS)?;
     let stamp = || stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT));
-    let mut times = Vec::new();
-    for _ in 0..if bench { 25 } else { 1 } {
-        if bench {
-            times.push(stamp()?);
-        }
-        // SAFETY: module, stream and disjoint device allocations belong to this
-        // context. Driver allocations satisfy 2/4-byte scalar alignment. Every
-        // mean CTA owns 32 columns of one head, 16 warps split N/16 rows each. Quant CTAs cover a single group
-        // of 4/16 rows and 128 columns. Both supported N are multiples of 64,
-        // M of 128. Products fit u32. Each V CTA reads 16-byte-aligned vectors and writes eight packed rows
-        // with N entries. All launches, readbacks and releases are ordered on
-        // this stream and no buffer or module is dropped before synchronization.
-        unsafe {
-            stream
-                .launch_builder(&mean)
-                .arg(&k)
-                .arg(&mut km)
-                .arg(&(n as u32))
-                .launch(config(HEADED * 4, 1, 1, 512))?;
-            if bench {
-                times.push(stamp()?);
+    let bench = mode == Mode::Profile;
+    let phases: &[&str] = if mode == Mode::Compare {
+        &["total", "quantize", "fused"]
+    } else {
+        &["total"]
+    };
+    for &phase in phases {
+        // Match bench_sage.py. Prime event handles before measurement and
+        // keep component timing outside the complete Q/K/V -> output pass.
+        let mut pairs = Vec::new();
+        let count = match mode {
+            Mode::Check => 1,
+            Mode::Profile => 25,
+            Mode::Compare => 110,
+        };
+        if mode == Mode::Compare {
+            for _ in 0..count {
+                pairs.push((stamp()?, stamp()?));
             }
-            stream
-                .launch_builder(&q8)
-                .arg(&q)
-                .arg(&mut qi)
-                .arg(&mut qs)
-                .arg(&km)
-                .arg(&mut centered)
-                .arg(&(M as u32))
-                .launch(config(M / 4, HEADED, 1, 128))?;
-            if bench {
-                times.push(stamp()?);
+            stream.synchronize()?;
+        }
+        let mut times = Vec::new();
+        for i in 0..count {
+            if let Some((start, _)) = pairs.get(i) {
+                start.record(stream)?;
             }
-            stream
-                .launch_builder(&k8)
-                .arg(&k)
-                .arg(&mut ki)
-                .arg(&mut ks)
-                .arg(&km)
-                .arg(&mut centered)
-                .arg(&(n as u32))
-                .launch(config(n / 16, HEADED, 1, 128))?;
-            if bench {
-                times.push(stamp()?);
+            if phase != "fused" {
+                if bench {
+                    times.push(stamp()?);
+                }
+                // SAFETY: module, stream and disjoint device allocations belong to this
+                // context. Driver allocations satisfy 2/4-byte scalar alignment. Every
+                // mean CTA owns 32 columns of one head, 16 warps split N/16 rows each. Quant CTAs cover a single group
+                // of 4/16 rows and 128 columns. Both supported N are multiples of 64,
+                // M of 128. Products fit u32. Each V CTA reads 16-byte-aligned vectors and writes eight packed rows
+                // with N entries. All launches, readbacks and releases are ordered on
+                // this stream and no buffer or module is dropped before synchronization.
+                unsafe {
+                    stream
+                        .launch_builder(&mean)
+                        .arg(&k)
+                        .arg(&mut km)
+                        .arg(&(n as u32))
+                        .launch(config(HEADED * 4, 1, 1, 512))?;
+                    if bench {
+                        times.push(stamp()?);
+                    }
+                    stream
+                        .launch_builder(&q8)
+                        .arg(&q)
+                        .arg(&mut qi)
+                        .arg(&mut qs)
+                        .arg(&km)
+                        .arg(&mut centered)
+                        .arg(&(M as u32))
+                        .launch(config(M / 4, HEADED, 1, 128))?;
+                    if bench {
+                        times.push(stamp()?);
+                    }
+                    stream
+                        .launch_builder(&k8)
+                        .arg(&k)
+                        .arg(&mut ki)
+                        .arg(&mut ks)
+                        .arg(&km)
+                        .arg(&mut centered)
+                        .arg(&(n as u32))
+                        .launch(config(n / 16, HEADED, 1, 128))?;
+                    if bench {
+                        times.push(stamp()?);
+                    }
+                    stream
+                        .launch_builder(&v8)
+                        .arg(&v)
+                        .arg(&mut vf)
+                        .arg(&mut vs)
+                        .arg(&(n as u32))
+                        .arg(&2.25f32)
+                        .launch(config(16, 16, BATCH, n as u32 / 4))?;
+                }
+                if bench {
+                    times.push(stamp()?);
+                }
             }
-            stream
-                .launch_builder(&v8)
-                .arg(&v)
-                .arg(&mut vf)
-                .arg(&mut vs)
-                .arg(&(n as u32))
-                .arg(&2.25f32)
-                .launch(config(16, 16, BATCH, n as u32 / 4))?;
+            if phase != "quantize" {
+                // SAFETY: contiguous, driver-aligned HND tensors share the same live
+                // stream. Each CTA covers four 16-row warps of one head. K/V copies
+                // are 16-byte aligned, bounded by 8192 bytes each and fenced before reuse. M=1024, N=512 or
+                // 1024, and D=128 are exact multiples of the 16/64/32 MMA tiles. All
+                // offsets fit u32, and each lane owns disjoint pairs of BF16 outputs.
+                // No allocation or module is released until the stream synchronizes.
+                unsafe {
+                    stream
+                        .launch_builder(&attn)
+                        .arg(&qi)
+                        .arg(&ki)
+                        .arg(&vf)
+                        .arg(&qs)
+                        .arg(&ks)
+                        .arg(&vs)
+                        .arg(&mut output)
+                        .arg(&(n as u32))
+                        .launch(config(M / 64, HEADED, 1, 128))?;
+                }
+                if bench {
+                    times.push(stamp()?);
+                }
+            }
+            if let Some((_, end)) = pairs.get(i) {
+                end.record(stream)?;
+            }
         }
-        if bench {
-            times.push(stamp()?);
-        }
-        // SAFETY: contiguous, driver-aligned HND tensors share the same live
-        // stream. Each CTA covers four 16-row warps of one head. K/V copies
-        // are 16-byte aligned, bounded by 8192 bytes each and fenced before reuse. M=1024, N=512 or
-        // 1024, and D=128 are exact multiples of the 16/64/32 MMA tiles. All
-        // offsets fit u32, and each lane owns disjoint pairs of BF16 outputs.
-        // No allocation or module is released until the stream synchronizes.
-        unsafe {
-            stream
-                .launch_builder(&attn)
-                .arg(&qi)
-                .arg(&ki)
-                .arg(&vf)
-                .arg(&qs)
-                .arg(&ks)
-                .arg(&vs)
-                .arg(&mut output)
-                .arg(&(n as u32))
-                .launch(config(M / 64, HEADED, 1, 128))?;
-        }
-        if bench {
-            times.push(stamp()?);
-        }
-    }
-    stream.synchronize()?;
-    if bench {
-        for (phase, begin, end) in [
-            ("mean", 0, 1),
-            ("Q", 1, 2),
-            ("K", 2, 3),
-            ("V", 3, 4),
-            ("quantize", 0, 4),
-            ("attention", 4, 5),
-            ("combined", 0, 5),
-        ] {
+        stream.synchronize()?;
+        if mode == Mode::Compare {
             let mut samples = Vec::new();
-            for events in times.chunks_exact(6).skip(5) {
-                samples.push(events[begin].elapsed_ms(&events[end])?);
+            for (a, b) in &pairs {
+                samples.push(a.elapsed_ms(b)?);
             }
-            println!("{phase} event_ms={samples:?}");
-            samples.sort_by(f32::total_cmp);
-            println!("{phase} median_ms={}", (samples[9] + samples[10]) * 0.5);
+            println!("{phase} warmup_ms={:?}", &samples[..10]);
+            let hot = &mut samples[10..];
+            println!("{phase} event_ms={hot:?}");
+            hot.sort_by(f32::total_cmp);
+            println!("{phase} median_ms={}", (hot[49] + hot[50]) * 0.5);
+        }
+        if bench {
+            for (phase, begin, end) in [
+                ("mean", 0, 1),
+                ("Q", 1, 2),
+                ("K", 2, 3),
+                ("V", 3, 4),
+                ("quantize", 0, 4),
+                ("attention", 4, 5),
+                ("combined", 0, 5),
+            ] {
+                let mut samples = Vec::new();
+                for events in times.chunks_exact(6).skip(5) {
+                    samples.push(events[begin].elapsed_ms(&events[end])?);
+                }
+                println!("{phase} event_ms={samples:?}");
+                samples.sort_by(f32::total_cmp);
+                println!("{phase} median_ms={}", (samples[9] + samples[10]) * 0.5);
+            }
         }
     }
     let mut errors = 0;
@@ -242,7 +292,12 @@ fn main() -> Result<()> {
         print!("{source}");
         return Ok(());
     }
-    let bench = std::env::args_os().nth(2).is_some_and(|x| x == "--bench");
+    let mode = match std::env::args_os().nth(2) {
+        None => Mode::Check,
+        Some(x) if x == "--bench" => Mode::Profile,
+        Some(x) if x == "--compare" => Mode::Compare,
+        _ => anyhow::bail!("expected --bench or --compare"),
+    };
     let ctx = CudaContext::new(0)?;
     ensure!(ctx.compute_capability()? == (8, 9), "probe requires SM89");
     let stream = ctx.default_stream();
@@ -251,7 +306,7 @@ fn main() -> Result<()> {
     let mut errors = 0;
     for (scope, n) in [("self", 1024), ("cross", 512)] {
         println!("{scope} Q=1024 K={n}");
-        errors += run(&stream, &module, &Path::new(&path).join(scope), n, bench)?;
+        errors += run(&stream, &module, &Path::new(&path).join(scope), n, mode)?;
     }
     ensure!(errors == 0, "{errors} bit mismatches");
     Ok(())
