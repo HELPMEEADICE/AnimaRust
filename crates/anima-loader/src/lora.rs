@@ -10,6 +10,9 @@ pub struct Layer {
     pub down: Vec<f16>,
     pub up: Vec<f16>,
     pub scale: f32,
+    /// Source-precision factors (down, up), only requested for offline
+    /// mixed merges when either matrix cannot be represented as FP16.
+    pub merge_source: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 #[derive(Default)]
@@ -124,7 +127,14 @@ fn pairs(checkpoint: &Weights) -> Result<BTreeMap<&str, Pair<'_>>> {
     Ok(result)
 }
 
-fn resolve(w: &Weights, pair: &Pair, name: &str, shape: &[usize], strength: f32) -> Result<Layer> {
+fn resolve(
+    w: &Weights,
+    pair: &Pair,
+    name: &str,
+    shape: &[usize],
+    strength: f32,
+    preserve: bool,
+) -> Result<Layer> {
     ensure!(
         !pair.unsupported,
         "LoKr, DoRA or LoCon middle matrix requires a different adapter operation"
@@ -152,6 +162,17 @@ fn resolve(w: &Weights, pair: &Pair, name: &str, shape: &[usize], strength: f32)
     };
     let scale = strength * (alpha / rank as f32);
     ensure!(scale.is_finite(), "non-finite LoRA scale");
+    let merge_source =
+        if preserve && (w.tensor(down)?.dtype != Dtype::F16 || w.tensor(up)?.dtype != Dtype::F16) {
+            let (a, b) = (w.f32(down)?, w.f32(up)?);
+            ensure!(
+                a.iter().chain(&b).all(|x| x.is_finite()),
+                "non-finite LoRA source"
+            );
+            Some((a, b))
+        } else {
+            None
+        };
     let down = w.f16(down)?;
     let up = w.f16(up)?;
     ensure!(
@@ -166,6 +187,7 @@ fn resolve(w: &Weights, pair: &Pair, name: &str, shape: &[usize], strength: f32)
         down,
         up,
         scale,
+        merge_source,
     })
 }
 
@@ -176,6 +198,27 @@ pub fn load_lora(
     base: &Weights,
     text: Option<&Weights>,
     strength: f32,
+) -> Result<Lora> {
+    load_lora_impl(path, base, text, strength, false)
+}
+
+/// As in load_lora, but retain non-FP16 source factors until the offline
+/// FP32 delta has been computed, including BF16 values below half range.
+pub fn load_lora_for_merge(
+    path: &Path,
+    base: &Weights,
+    text: Option<&Weights>,
+    strength: f32,
+) -> Result<Lora> {
+    load_lora_impl(path, base, text, strength, true)
+}
+
+fn load_lora_impl(
+    path: &Path,
+    base: &Weights,
+    text: Option<&Weights>,
+    strength: f32,
+    preserve: bool,
 ) -> Result<Lora> {
     ensure!(strength.is_finite(), "non-finite LoRA strength");
     let checkpoint = Weights::open(path)?;
@@ -229,7 +272,7 @@ pub fn load_lora(
             continue;
         };
         for &(name, shape) in targets {
-            match resolve(&checkpoint, &pair, name, shape, strength) {
+            match resolve(&checkpoint, &pair, name, shape, strength, preserve) {
                 Ok(layer) => result.layers.push(layer),
                 Err(e) => result.errors.push(format!("{module} -> {name}: {e}")),
             }

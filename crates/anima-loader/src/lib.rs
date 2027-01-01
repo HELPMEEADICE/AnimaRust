@@ -14,7 +14,7 @@ use safetensors::{Dtype, SafeTensors};
 use serde_json::{Value, json};
 
 pub use gguf::GgmlBlock;
-pub use lora::{Layer, Lora, load_lora, parse_tags};
+pub use lora::{Layer, Lora, load_lora, load_lora_for_merge, parse_tags};
 pub use quant::{Fp8, Int8};
 
 #[derive(Debug)]

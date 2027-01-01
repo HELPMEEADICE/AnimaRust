@@ -5,11 +5,12 @@ use anima_loader::Layer;
 use anyhow::{Result, ensure};
 use half::{f16, slice::HalfFloatSliceExt};
 use rayon::prelude::*;
+use std::borrow::Cow;
 
-struct Factors {
+struct Factors<'a> {
     rank: usize,
-    down: Vec<f32>,
-    up: Vec<f32>,
+    down: Cow<'a, [f32]>,
+    up: Cow<'a, [f32]>,
     scale: f32,
 }
 
@@ -40,6 +41,19 @@ pub(crate) fn merge(base: &[f16], layers: &[Layer], mixed: bool) -> Result<Vec<f
         if l.scale == 0. {
             continue;
         }
+        if mixed && let Some((down, up)) = &l.merge_source {
+            ensure!(
+                down.len() == l.down.len() && up.len() == l.up.len(),
+                "invalid merge source shape"
+            );
+            factors.push(Factors {
+                rank: l.rank,
+                scale: l.scale,
+                down: Cow::Borrowed(down),
+                up: Cow::Borrowed(up),
+            });
+            continue;
+        }
         let mut up = l.up.to_f32_vec();
         if !mixed {
             for x in &mut up {
@@ -49,8 +63,8 @@ pub(crate) fn merge(base: &[f16], layers: &[Layer], mixed: bool) -> Result<Vec<f
         factors.push(Factors {
             rank: l.rank,
             scale: l.scale,
-            down: l.down.to_f32_vec(),
-            up,
+            down: Cow::Owned(l.down.to_f32_vec()),
+            up: Cow::Owned(up),
         });
     }
     if factors.is_empty() {
@@ -119,6 +133,7 @@ mod tests {
             input: 3,
             output: 2,
             scale,
+            merge_source: None,
             down: [1., 2., 3., -1., 1., 0.].map(f16::from_f32).to_vec(),
             up: [1., 0.5, 2., -1.].map(f16::from_f32).to_vec(),
         }
@@ -126,6 +141,22 @@ mod tests {
 
     fn precise(base: &[f16], layers: &[Layer]) -> Result<Vec<f16>> {
         merge(base, layers, false)
+    }
+
+    #[test]
+    fn mixed_preserves_subnormal_source_until_after_matmul() -> Result<()> {
+        let mut layer = pair(1.);
+        let tiny = 2f32.powi(-26);
+        let up = vec![tiny, 0., 0., 0.];
+        let down = vec![256., 0., 0., 0., 0., 0.];
+        layer.up.convert_from_f32_slice(&up);
+        layer.down.convert_from_f32_slice(&down);
+        layer.merge_source = Some((down, up));
+        let base = [f16::ZERO; 6];
+        let layers = [layer];
+        assert_eq!(merge(&base, &layers, true)?[0].to_f32(), 256. * tiny);
+        assert_eq!(precise(&base, &layers)?[0], f16::ZERO);
+        Ok(())
     }
 
     #[test]

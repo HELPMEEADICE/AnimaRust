@@ -195,7 +195,12 @@ impl<B: Backend> Engine<B> {
         let mut reports = vec![];
         let mut loaded = vec![];
         for (path, strength) in adapters {
-            let mut l = load_lora(path, &self.net.dit, Some(self.net.te()), *strength)?;
+            let load = if merge && (self.net.plan.mixed_dit || self.net.plan.float_text) {
+                anima_loader::load_lora_for_merge
+            } else {
+                load_lora
+            };
+            let mut l = load(path, &self.net.dit, Some(self.net.te()), *strength)?;
             ensure!(
                 l.errors.is_empty() && !l.layers.is_empty(),
                 "{}: {} matched, {} unmatched, {} errors. First error: {:?}",
