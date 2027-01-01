@@ -169,3 +169,68 @@ Vulkan 混合文本投影复测了 M=2..1024、八种 N/K 与偏置组合。最�
 | 512×384 串行 DiT 方阵投影 | FP16 | FP16 乘数，模型边界舍入 FP16 | FP32 | 本机 M=768、K=N=2048 没有分段 | CUDA 混合模式 M 为 384、768、1536 时使用无工作空间 cuBLASLt，Vulkan 用完整 K 归约 |
 
 用 Forge 解释器运行 `python -I -B tools/check_text_sdpa.py --gpu --sweep`，从独立转储读取首层 Q/K/V。A23 的完整 687 行和 14 个 64 至 513 行的前缀与指定 Efficient SDPA 的结果逐位一致。前缀复用固定输入，仅验证算子。原始 JSON 存于 `artifacts/mp/check-text-a23.json`。短文本和 Precise 保留独立路径。此处的 64 行分界不适用于不同头数、精度或注意力后端。
+
+## SM89 上 Forge 缺省 SageAttention 2 的采集与量化验证
+
+在 RTX 4080 SUPER 上，`artifacts/mp-forge/sage-sm89-01` 记录了 Forge Neo 2.34 的一次完整自由采样。Python 3.13.11、PyTorch 2.10.0+cu130、SageAttention `2.2.0+cu130torch2.10.0andhigher.post6`。本机 `sageattention/core.py` 按 `torch.version.cuda` 读取 13.0，在 SM89 选择 `pv_accum_dtype="fp32+fp16"`。运行日志 `artifacts/mp/sage-sm89-01.log` 显示 Forge 启用 SageAttention 2。实际调用来自 DiT 的 `attention_sage`。Qwen 和 Wan VAE 分别走 `attention_pytorch` 和 `pytorch_attention_vae`。
+
+采集使用 `anima-base-v1.0.safetensors`、`qwen_3_06b_base.safetensors` 和 `qwen_image_vae.safetensors`，采用工具默认的湖边木屋提示和负面词，不加载 LoRA。单图 512×512，CPU seed 1234，DPM++ 2M / Normal，12 步，CFG 4，shift 1。正负条件合批，两个注意力调用的批次顺序都为 `[1,0]`，即先负后正。带采集的完整轨迹与既有 `artifacts/mp-forge/default` **55 个节点逐字节相同**。解码 RGB 的 SHA256 为 `d4e8da1a9abc01400bade109218436438cbc37fb57b4bdf54bd70f3cc607f6e9`。
+
+### 首步第 0 块的实测输入与输出
+
+[`--sage` 开关](../tools/forge_precision.py)在隔离进程内观察 Sage 入口、Torch Dispatch 以及就地写入的内核输出。自注意力与交叉注意力都调用 `sageattention_qattn_sm89.qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf.default`，无掩码。`tensor_layout, is_causal, qk_quant_gran, sm_scale, return_lse` 的实参依次为 `[1, 0, 3, 0.08838834764831845, 0]`，对应 HND、非因果、按线程量化、缩放 1/√128、关闭 LSE 返回。V 量化参数 `kv_len, scale_max, tensor_layout` 分别为 `[1024, 2.25, 1]` 和 `[512, 2.25, 1]`。
+
+常规 55 节点沿用小端 FP32 文件。新增的 `diag/sage/self` 与 `diag/sage/cross` 各有 13 个 `.bin` 文件，按下表形状连续保存原始小端位模式。原始设备步幅、字节数、每个文件的 SHA256、Sage 源文件摘要及调用参数见 `diag/sage/manifest.json`，本次清单 SHA256 为 `1385bd84561758b2cede8ac6f5695bd18dc8df2b8320b20905d5b41e95cdd597`。
+
+| 文件名省略 `.bin` | 类型 | 自注意力形状 | 交叉注意力形状 |
+|---|---|---|---|
+| `q`、`out` | BF16 | 2×16×1024×128 | 2×16×1024×128 |
+| `k`、`v`、`k_smooth` | BF16 | 2×16×1024×128 | 2×16×512×128 |
+| `k_mean` | BF16 | 2×16×1×128 | 2×16×1×128 |
+| `q_int8` | INT8 | 2×16×1024×128 | 2×16×1024×128 |
+| `k_int8` | INT8 | 2×16×1024×128 | 2×16×512×128 |
+| `q_scale` | FP32 | 2×16×256 | 2×16×256 |
+| `k_scale` | FP32 | 2×16×64 | 2×16×32 |
+| `v_permuted` | BF16 | 2×16×128×1024 | 2×16×128×512 |
+| `v_fp8` | E4M3FN | 2×16×128×1024 | 2×16×128×512 |
+| `v_scale` | FP32 | 2×16×128 | 2×16×128 |
+
+### 固定输入量化结果
+
+K 按序列取每头、每通道的均值，均值和减法结果分别舍入 BF16。Q 在每 32 行内按 `row % 8` 分成 8 组，K 在每 64 行内按 `(row % 8) / 2` 整除分成 4 组。组内跨 128 通道取绝对值最大值。FP32 的 `fmaf(amax, 1.f/127.f, 1.e-7f)` 复现全部 Q/K 缩放值。先做除法再加常数，自注意力 Q、K 分别有 2436、692 个缩放值不同，交叉注意力分别有 3120、75 个不同。除以缩放值后按符号加减 0.5，再向零截断得到 INT8。
+
+V 沿序列转置至末维，每 16 个位置依次读取 `[0,1,8,9,2,3,10,11,4,5,12,13,6,7,14,15]`。每通道记录的缩放值与 `amax × FP32(1/2.25)` 全等。直接除以 2.25 时，自注意力和交叉注意力分别有 378 和 437 项不同。[CUDA V 量化实现](../crates/anima-cuda/examples/check_sage/v.rs)分别计算两个近似倒数，写出缩放值时乘 2.25 的倒数，量化乘数则取 `2.25 × rcp.approx.ftz.f32(amax)`，最终用 `cvt.rn.satfinite.e4m3x2.f32` 打包。CPU 探针检查置换、缩放值与文件摘要，FP8 位模式由设备实验独立核验。
+
+[Rust CUDA 固定输入探针](../crates/anima-cuda/examples/check_sage/main.rs)在提交 `51574d3` 以两组真实 BF16 Q/K/V 为输入，在 SM89 上重新计算量化数据。下表为 `artifacts/mp/sage3.log` 中逐字节比较的不同元素数和总元素数。只覆盖这两种形状的量化阶段，未据此判定注意力输出、整网质量或运行速度。
+
+| 节点 | 自注意力 | 交叉注意力 |
+|---|---|---|
+| `k_mean` | 0 / 4096 | 0 / 4096 |
+| `k_smooth` | 0 / 4194304 | 0 / 2097152 |
+| `q_scale` | 0 / 8192 | 0 / 8192 |
+| `k_scale` | 0 / 2048 | 0 / 1024 |
+| `v_scale` | 0 / 4096 | 0 / 4096 |
+| `q_int8` | 0 / 4194304 | 0 / 4194304 |
+| `k_int8` | 0 / 4194304 | 0 / 2097152 |
+| `v_fp8` | 0 / 4194304 | 0 / 2097152 |
+
+### 复现采集和核验
+
+从仓库根目录运行。下例使用既有 `default` 作为独立基线。若尚无该目录，先按上文生成同配置的缺省参考，并将 `$baseline` 指向其目录。[`probe_sage.py`](../tools/probe_sage.py) 的离线检查还把正向分支的两组 Q/K/V 和输出与对应的常规逐层记录逐位比较。Rust 示例会随当前版本增加其他检查，表中只列出 `sage3.log` 实际记录的项目。
+
+```powershell
+$root = 'G:\sd-webui-forge-neo-aki-v1'
+$forge = Join-Path $root 'sd-webui-forge-classic'
+$py = Join-Path $root 'python\python.exe'
+$baseline = 'artifacts/mp-forge/default'
+$capture = Join-Path 'artifacts/mp-forge' ("sage-sm89-" + (New-Guid))
+& $py -I -B tools/forge_precision.py --forge $forge --out $capture --profile default --sage
+& $py -I -B tools/check_forge_precision.py --shift 1 $capture
+& $py -I -B tools/probe_sage.py $capture --baseline $baseline --quant
+cargo run --release -p anima-cuda --example check_sage -- (Join-Path $capture 'diag/sage')
+```
+### 首块的原生计算
+
+`crates/anima-cuda/examples/check_sage` 使用稳定 Rust 生成 PTX 8.7，由 CUDA Driver 在 SM89 上加载。探针读入真实 Q/K/V 后在 GPU 上生成全部量化缓冲。期望输出只在回读后比较。QK 用 16×8×32 有符号 INT8 矩阵乘加和 INT32 累加器。每 16 个查询顺序处理 64 个键，无完整注意力矩阵。每行分母用未量化的 FP32 概率。每个线程先将相邻两项和间隔八键的两项依序相加，然后加入跨块分母，全部键处理完才进行两次 XOR 归约。移位常量是 FP32 的 8.807。概率存为 E4M3，两次 32 项 PV 矩阵乘加使用 FP16 累加，再合入 FP32 运行和。
+
+`artifacts/mp/sage5.log` 中最初自注意力有 288 个 BF16 输出不一致，交叉注意力有 22 个。改为前序键块先合并 Q/K 缩放与 softmax 系数，最后两块先把 Q/K 缩放乘到点积，再做指数前的乘加。结合上述分母归约，`sage7.log` 中两组各 4194304 个输出均与 Forge 一致。使用默认配置和 512² 首块的两份实测输入。该程序要求 SM89、两条 CFG 分支、1024 行 Q 和 1024 或 512 行 K。未接入 Auto，不将固定输入的零位差外推至整网。

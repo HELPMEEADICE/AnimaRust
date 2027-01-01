@@ -2,6 +2,12 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A32 复验与 SM89 SageAttention
+
+提交 `b9115b8`，检查点 `checkpoint/pre-sage-opt`。A32 复验实际 28 项 GPU 测试、20 组 Precise（224 步零差异）和 [20 组 Auto](docs/benchmark/mp-matrix-v32-all.csv)（1148 项全过，1108 项全等，240 步零差异）。先前两轮 Precise 的 CSV 与历史基线同字节。A32 三后端归档仍待重新打包。有效测试二进制 `artifacts/mp/v32.exe`。
+
+新增任务优先实施稳定 Rust 的 SM89 SageAttention2 与 cuBLASLt 计划缓存。真实缺省采集 `artifacts/mp-forge/sage-sm89-01`，旧 default 的 55 项全等。首块 QK/V 量化在 `sage3.log` 全等，自注意力与交叉注意力本体 `sage5.log` 仍差 310 个值，`sage7.log` 两组输出全等。复现和限制见 [Forge 精度](docs/forge-precision.md)。PTX 8.7 仅用于 SM89 独立开发探针。工作区格式、clippy、45 项 CPU 测试和 58 项 Python 测试通过。后续需单独验证每层、其他形状、BF16 源权重与端到端。不得启用未验证的默认路径。
+
 ## 2027-01-01 混合精度 A31
 
 提交 `8eac377`。A24、A25 保留两次长提示失败。A26 至 A32 的 40 层回放从 61 处差异降至 0，A28 出现非有限值，禁止采用无符号指数。完整数据见[长提示矩阵](docs/mixed-matrix.md)。A31 自由采样 CUDA 和 Vulkan 共四组全过，48 步 latent 全等。A31 格式、clippy 和工作区测试通过。CPU RNG 零符号修复在 `6128031`，已同步构建 benchmark_inputs。所有失败记录仍在，原始大文件自 A24 起使用 `artifacts/mp/large`。下一步继续硬件、Precise 和归档复验，优先采集中间量并实现本机 SM89 BF16/SageAttention2，实测 cuBLASLt 计划缓存。A20 包不含本次改动。

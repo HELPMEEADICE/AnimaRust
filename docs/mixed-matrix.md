@@ -128,3 +128,6 @@ A15 在此基础上改进解码器。双端合批 DPM++ 2M [完整 110 节点](b
 | A31、A32 | 0 | 限制每键放大幅度，保留行内四项分组和乘加顺序 |
 
 原始输出在 `artifacts/mp/qcmp-26.log` 至 `qcmp-32.log`。A31 另从种子启动 [两端完整自由采样](benchmark/mp-matrix-v31.csv)，四组共 220 个节点通过，212 个逐字节一致，包括 48 个逐步 latent。剩下八项为 VAE 和 RGB。DPM++ 2M 的 CUDA / Vulkan PSNR 为 60.60 / 60.67 dB，Euler A 为 47.54 / 47.62 dB。未改变任何阈值。
+## A32 冻结程序的合并复测
+
+[全部 1148 个节点](benchmark/mp-matrix-v32-all.csv) 来自 `artifacts/mp/large/mp-matrix-v32-all`，程序为 `artifacts/mp/v32.exe`。包括双端各 10 组，标准版五组、2.9B、Silvermoon、双 LoRA、长提示两组。共 1108 项逐字节一致，含全部 240 个去噪 latent。20 个 VAE 和 20 个 RGB 节点均在原阈值内。该矩阵覆盖显式 FP16 参考。另在 `artifacts/mp/large/precise-a32-{standard,long}` 完整执行两轮 Precise，合计 224 个 latent 逐字节一致，两份 metrics.csv 各自与 `artifacts/round2/verified` 中的历史结果文件同字节。硬件测试 `artifacts/mp/hw-a32.log` 中 28 项通过。
