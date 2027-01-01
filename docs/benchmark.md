@@ -147,3 +147,5 @@ Vulkan 独立构建按相同的 256²、4 步和 seed 序列连续生成了 100 
 
 对照要求每个首图正负条件均未命中，后续全部命中。Rust 统计实际返回缓存的调用次数，Forge 记录与上次缓存对象的身份一致性。复核命令、种子、原生随机流、每张 RGB、输入哈希和实际精度。图片通过原阈值且字节相同、所有条件成立才给出配对热汇总。错误和单次数据写入 paired-requests.json 与 CSV。即使检查通过也保留 `strict_comparison=false`。
 [首次配对复验](paired-performance.md)的 16 对 RGB 全部逐字节一致。10 张热图的请求中位数为 Forge 864.825 ms、CUDA 752.400 ms。详见[逐张与逐阶段统计](benchmark/sage-requests-a57.csv)。
+
+[A62 的三组复测](paired-performance.md)使用同一份解压的双后端程序。标准版 Euler 20、2.9B Euler A 28、Silvermoon DPM++ 2M 12 在 512² 各测 3 次独立冷启动、3 张预热和 10 张连续热图。共 48 对图像逐字节一致，包含全部 480 对随机抽样。CUDA 热图中位数分别为 Forge 的 88.83%、90.18%、88.13%，连续进程整卡峰值分别高 854、1015、990 MiB。各阶段、样本和哈希见 [A62 CSV](benchmark/sage-requests-a62.csv)。不据此推断其他分辨率、硬件或原生 Vulkan 性能。
