@@ -1,5 +1,6 @@
 //! Fixed-input SM89 development probe. No inference runtime dependencies.
 //! cargo run --release -p anima-cuda --example check_sage -- <diag/sage>
+mod attention;
 mod qk;
 mod v;
 
@@ -71,6 +72,7 @@ fn run(
     module: &std::sync::Arc<CudaModule>,
     dir: &Path,
     n: usize,
+    bench: bool,
 ) -> Result<usize> {
     const M: usize = 1024;
     ensure!(matches!(n, 512 | 1024), "unsupported K length");
@@ -89,48 +91,92 @@ fn run(
     let q8 = module.load_function("quant_q")?;
     let k8 = module.load_function("quant_k")?;
     let v8 = module.load_function("sage_v_bf16")?;
-    // SAFETY: module, stream and disjoint device allocations belong to this
-    // context. Driver allocations satisfy 2/4-byte scalar alignment. Every
-    // mean CTA owns 128 columns of one head. Quant CTAs cover a single group
-    // of 4/16 rows and 128 columns. Both supported N are multiples of 64,
-    // M of 128. Products fit u32. Each V CTA writes one aligned packed row
-    // with N entries. All launches, readbacks and releases are ordered on
-    // this stream and no buffer or module is dropped before synchronization.
-    unsafe {
-        stream
-            .launch_builder(&mean)
-            .arg(&k)
-            .arg(&mut km)
-            .arg(&(n as u32))
-            .launch(config(HEADED, 1, 1, 128))?;
-        stream
-            .launch_builder(&q8)
-            .arg(&q)
-            .arg(&mut qi)
-            .arg(&mut qs)
-            .arg(&km)
-            .arg(&mut centered)
-            .arg(&(M as u32))
-            .launch(config(M / 4, HEADED, 1, 128))?;
-        stream
-            .launch_builder(&k8)
-            .arg(&k)
-            .arg(&mut ki)
-            .arg(&mut ks)
-            .arg(&km)
-            .arg(&mut centered)
-            .arg(&(n as u32))
-            .launch(config(n / 16, HEADED, 1, 128))?;
-        stream
-            .launch_builder(&v8)
-            .arg(&v)
-            .arg(&mut vf)
-            .arg(&mut vs)
-            .arg(&(n as u32))
-            .arg(&2.25f32)
-            .launch(config(128, 16, BATCH, 256))?;
+    let attn = module.load_function("sage_attention")?;
+    let mut output = stream.alloc_zeros::<u16>(M * CHANNELS)?;
+    let stamp = || stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT));
+    let mut times = Vec::new();
+    for _ in 0..if bench { 25 } else { 1 } {
+        if bench {
+            times.push(stamp()?);
+        }
+        // SAFETY: module, stream and disjoint device allocations belong to this
+        // context. Driver allocations satisfy 2/4-byte scalar alignment. Every
+        // mean CTA owns 128 columns of one head. Quant CTAs cover a single group
+        // of 4/16 rows and 128 columns. Both supported N are multiples of 64,
+        // M of 128. Products fit u32. Each V CTA writes one aligned packed row
+        // with N entries. All launches, readbacks and releases are ordered on
+        // this stream and no buffer or module is dropped before synchronization.
+        unsafe {
+            stream
+                .launch_builder(&mean)
+                .arg(&k)
+                .arg(&mut km)
+                .arg(&(n as u32))
+                .launch(config(HEADED, 1, 1, 128))?;
+            stream
+                .launch_builder(&q8)
+                .arg(&q)
+                .arg(&mut qi)
+                .arg(&mut qs)
+                .arg(&km)
+                .arg(&mut centered)
+                .arg(&(M as u32))
+                .launch(config(M / 4, HEADED, 1, 128))?;
+            stream
+                .launch_builder(&k8)
+                .arg(&k)
+                .arg(&mut ki)
+                .arg(&mut ks)
+                .arg(&km)
+                .arg(&mut centered)
+                .arg(&(n as u32))
+                .launch(config(n / 16, HEADED, 1, 128))?;
+            stream
+                .launch_builder(&v8)
+                .arg(&v)
+                .arg(&mut vf)
+                .arg(&mut vs)
+                .arg(&(n as u32))
+                .arg(&2.25f32)
+                .launch(config(128, 16, BATCH, 256))?;
+        }
+        if bench {
+            times.push(stamp()?);
+        }
+        // SAFETY: contiguous, driver-aligned HND tensors share the same live
+        // stream. One warp covers 16 rows of a single head. M=1024, N=512 or
+        // 1024, and D=128 are exact multiples of the 16/64/32 MMA tiles. All
+        // offsets fit u32, and each lane owns disjoint pairs of BF16 outputs.
+        // No allocation or module is released until the stream synchronizes.
+        unsafe {
+            stream
+                .launch_builder(&attn)
+                .arg(&qi)
+                .arg(&ki)
+                .arg(&vf)
+                .arg(&qs)
+                .arg(&ks)
+                .arg(&vs)
+                .arg(&mut output)
+                .arg(&(n as u32))
+                .launch(config(M / 16, HEADED, 1, 32))?;
+        }
+        if bench {
+            times.push(stamp()?);
+        }
     }
     stream.synchronize()?;
+    if bench {
+        for (phase, begin, end) in [("quantize", 0, 1), ("attention", 1, 2), ("combined", 0, 2)] {
+            let mut samples = Vec::new();
+            for events in times.chunks_exact(3).skip(5) {
+                samples.push(events[begin].elapsed_ms(&events[end])?);
+            }
+            println!("{phase} event_ms={samples:?}");
+            samples.sort_by(f32::total_cmp);
+            println!("{phase} median_ms={}", (samples[9] + samples[10]) * 0.5);
+        }
+    }
     let mut errors = 0;
     for (key, t) in [("k_mean", &km), ("k_smooth", &centered)] {
         errors += check(
@@ -153,6 +199,14 @@ fn run(
             stream.clone_dtoh(t)?.into_iter().map(u8::to_le_bytes),
         )?;
     }
+    errors += check(
+        dir,
+        "out",
+        stream
+            .clone_dtoh(&output)?
+            .into_iter()
+            .map(u16::to_le_bytes),
+    )?;
     Ok(errors)
 }
 
@@ -161,14 +215,16 @@ fn main() -> Result<()> {
         .nth(1)
         .context("expected a Sage capture directory or --ptx")?;
     let source = format!(
-        ".version 8.5\n.target sm_89\n.address_size 64\n{}\n{}",
+        ".version 8.7\n.target sm_89\n.address_size 64\n{}\n{}\n{}",
         qk::ptx(),
-        v::ptx()
+        v::ptx(),
+        attention::ptx()
     );
     if path == "--ptx" {
         print!("{source}");
         return Ok(());
     }
+    let bench = std::env::args_os().nth(2).is_some_and(|x| x == "--bench");
     let ctx = CudaContext::new(0)?;
     ensure!(ctx.compute_capability()? == (8, 9), "probe requires SM89");
     let stream = ctx.default_stream();
@@ -177,7 +233,7 @@ fn main() -> Result<()> {
     let mut errors = 0;
     for (scope, n) in [("self", 1024), ("cross", 512)] {
         println!("{scope} Q=1024 K={n}");
-        errors += run(&stream, &module, &Path::new(&path).join(scope), n)?;
+        errors += run(&stream, &module, &Path::new(&path).join(scope), n, bench)?;
     }
     ensure!(errors == 0, "{errors} bit mismatches");
     Ok(())
