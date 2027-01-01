@@ -1,7 +1,9 @@
 //! Fixed-input SM89 development probe. No inference runtime dependencies.
 //! cargo run --release -p anima-cuda --example check_sage -- <diag/sage>
 mod attention;
+mod chain;
 mod lt;
+mod norm;
 mod projection;
 mod qk;
 mod v;
@@ -99,6 +101,7 @@ fn config(x: usize, y: usize, z: usize, threads: u32) -> LaunchConfig {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
+    Chain,
     Check,
     Profile,
     Compare,
@@ -120,9 +123,30 @@ fn run(
     let channels = headed * 128;
     let mp = m.next_multiple_of(128);
     let np = n.next_multiple_of(64);
-    let q = stream.clone_htod(&bf(dir, "q", m * channels)?)?;
-    let k = stream.clone_htod(&bf(dir, "k", n * channels)?)?;
-    let v = stream.clone_htod(&bf(dir, "v", n * channels)?)?;
+    let mut chain = if mode == Mode::Chain {
+        ensure!(
+            (batch, m, n) == (2, 1024, 1024),
+            "expected first self attention"
+        );
+        Some(chain::Chain::new(stream, dir)?)
+    } else {
+        None
+    };
+    let folder = dir.join("diag/sage/self");
+    let dir = if chain.is_some() {
+        folder.as_path()
+    } else {
+        dir
+    };
+    let [q, k, v] = if let Some(c) = &chain {
+        c.inputs(module)?
+    } else {
+        [
+            stream.clone_htod(&bf(dir, "q", m * channels)?)?,
+            stream.clone_htod(&bf(dir, "k", n * channels)?)?,
+            stream.clone_htod(&bf(dir, "v", n * channels)?)?,
+        ]
+    };
     let mut km = stream.alloc_zeros::<u16>(channels)?;
     let mut centered = stream.alloc_zeros::<u16>(n * channels)?;
     let mut qi = stream.alloc_zeros::<u8>(mp * channels)?;
@@ -158,7 +182,7 @@ fn run(
         // keep component timing outside the complete Q/K/V -> output pass.
         let mut pairs = Vec::new();
         let count = match mode {
-            Mode::Check => 1,
+            Mode::Check | Mode::Chain => 1,
             Mode::Profile => 25,
             Mode::Compare => 110,
         };
@@ -297,6 +321,16 @@ fn run(
         }
     }
     let mut errors = 0;
+    if let Some(c) = &mut chain {
+        errors += c.finish(module, &output)?;
+        for (name, t) in [("q", &q), ("k", &k), ("v", &v)] {
+            errors += check(
+                dir,
+                name,
+                stream.clone_dtoh(t)?.into_iter().map(u16::to_le_bytes),
+            )?;
+        }
+    }
     for (key, t) in [("k_mean", &km), ("k_smooth", &centered)] {
         errors += check(
             dir,
@@ -339,10 +373,12 @@ fn main() -> Result<()> {
         .nth(1)
         .context("expected a Sage capture directory or --ptx")?;
     let source = format!(
-        ".version 8.7\n.target sm_89\n.address_size 64\n{}\n{}\n{}",
+        ".version 8.7\n.target sm_89\n.address_size 64\n{}\n{}\n{}\n{}\n{}",
         qk::ptx(),
         v::ptx(),
-        attention::ptx()
+        attention::ptx(),
+        norm::ptx(),
+        chain::layouts()
     );
     if path == "--ptx" {
         print!("{source}");
@@ -359,14 +395,20 @@ fn main() -> Result<()> {
             return projection::tune(&stream, Path::new(&path), lt::Dtype::FP16);
         }
         None => Mode::Check,
+        Some(x) if x == "--chain" => Mode::Chain,
         Some(x) if x == "--bench" => Mode::Profile,
         Some(x) if x == "--compare" => Mode::Compare,
-        _ => anyhow::bail!("expected --bench, --compare, --tune-bf16 or --tune-fp16"),
+        _ => anyhow::bail!("expected --chain, --bench, --compare, --tune-bf16 or --tune-fp16"),
     };
     let module = ctx.load_module(Ptx::from_src(source))?;
     println!("device={}", ctx.name()?);
     let mut errors = 0;
     let root = Path::new(&path);
+    if mode == Mode::Chain {
+        errors += run(&stream, &module, root, Shape::checked(2, 1024, 1024)?, mode)?;
+        ensure!(errors == 0, "{errors} bit mismatches");
+        return Ok(());
+    }
     let cases = if let Some(key) = root.file_name().and_then(|s| s.to_str()).filter(|s| {
         s.matches('x').count() == 2 && s.chars().all(|c| c.is_ascii_digit() || c == 'x')
     }) {
