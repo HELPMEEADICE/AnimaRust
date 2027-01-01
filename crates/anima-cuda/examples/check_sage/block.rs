@@ -371,18 +371,24 @@ impl Block<'_> {
         let packed = self
             .lt
             .project(x, &w, [2048, 6144, 2048], Dtype::BF16, None)?;
-        if self.validate && self.index == 0 {
+        if (self.validate && self.index == 0) || self.inspect == Some(self.index) {
             let data = self.stream.clone_dtoh(&packed)?;
             for (i, key) in ["q", "k", "v"].iter().enumerate() {
                 let mut values = Vec::with_capacity(IMAGE);
                 for row in data.chunks_exact(6144) {
                     values.extend_from_slice(&row[i * 2048..(i + 1) * 2048]);
                 }
-                self.errors += check(
-                    &self.root.join("diag/block"),
-                    &format!("self_attn.{key}_proj"),
-                    values.into_iter().map(u16::to_le_bytes),
-                )?;
+                let name = format!("self_attn.{key}_proj");
+                if let Some(dir) = &self.step_dir {
+                    write_words(dir, &name, &values)?;
+                }
+                if self.validate {
+                    self.errors += check(
+                        &self.root.join("diag/block"),
+                        &name,
+                        values.into_iter().map(u16::to_le_bytes),
+                    )?;
+                }
             }
         }
         chain::inputs(
@@ -716,7 +722,9 @@ pub fn sample(
         &mut |n| rng.sample(n),
         &mut |idx, x, t| {
             let step = idx + 1;
-            if diagnostic {
+            b.step_dir = None;
+            b.inspect = None;
+            if diagnostic && inspect.is_none_or(|v| v.0 == step) {
                 let dir = trace.join("diag/dit").join(format!("step{step}"));
                 fs::create_dir_all(&dir)?;
                 write_words(&dir, "latent", &pack(x).repeat(2))?;

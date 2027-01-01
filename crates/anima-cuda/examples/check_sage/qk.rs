@@ -7,6 +7,7 @@ use std::fmt::Write;
 
 pub fn ptx() -> String {
     let mut source = String::from(MEAN);
+    source.push_str(&mean_1024());
     for query in [true, false] {
         source.push_str(&quant(query));
     }
@@ -96,14 +97,30 @@ finish:
   bar.sync 0;
   setp.ne.u32 %again,%r4,0;
   @%again ret;
-  mov.u32 %r7,1;
+  // Merge four accumulators per logical warp. Then combine four
+  // logical warps in the same binary order as the separate Torch CTA.
+  mov.u32 %r7,0;
 merge:
-  add.u32 %r12,%r12,128;
-  ld.shared.f32 %f1,[%r12];
+  ld.shared.f32 %f0,[%r12];
+  ld.shared.f32 %f1,[%r12+512];
+  ld.shared.f32 %f2,[%r12+1024];
+  ld.shared.f32 %f3,[%r12+1536];
   add.rn.f32 %f0,%f0,%f1;
+  add.rn.f32 %f0,%f0,%f2;
+  add.rn.f32 %f0,%f0,%f3;
+  st.shared.f32 [%r12],%f0;
+  add.u32 %r12,%r12,128;
   add.u32 %r7,%r7,1;
-  setp.lt.u32 %again,%r7,16;
+  setp.lt.u32 %again,%r7,4;
   @%again bra merge;
+  sub.u32 %r12,%r12,512;
+  ld.shared.f32 %f0,[%r12];
+  ld.shared.f32 %f1,[%r12+128];
+  ld.shared.f32 %f2,[%r12+256];
+  ld.shared.f32 %f3,[%r12+384];
+  add.rn.f32 %f0,%f0,%f2;
+  add.rn.f32 %f1,%f1,%f3;
+  add.rn.f32 %f0,%f0,%f1;
   cvt.rn.f32.u32 %f2,%r0;
   // Torch multiplies by an FP32 reciprocal. Dividing the sum directly
   // can land on the opposite side of a BF16 midpoint (e.g. N=1008).
@@ -114,6 +131,102 @@ merge:
   ret;
 }
 "#;
+
+// Torch vectorizes four channels. For 1024 tokens on the observed SM89,
+// 128 threads split the sequence over four warps and 16 CTAs. Reproduce
+// this tree *inside* one CTA per 32 channels. Warp w owns every 16th row,
+// grouped by virtual CTA g=w/4 and y=w%4. The four virtual CTAs g+4*d
+// are merged only after the per-CTA tree (0+2)+(1+3).
+fn mean_1024() -> String {
+    let mut s = String::from(
+        r#"
+.visible .entry mean_k_1024(.param .u64 input, .param .u64 mean, .param .u32 n)
+.reqntid 512, 1, 1
+{
+  .reg .b64 %base,%dst;
+  .reg .u32 %t,%lane,%warp,%chunk,%i,%at,%addr,%tmp;
+  .reg .b16 %h;
+  .reg .f32 %v<16>,%a<4>,%sum,%b,%c,%d;
+  .reg .pred %end;
+  .shared .align 4 .f32 partial[2048];
+  ld.param.u64 %base,[input];
+  ld.param.u64 %dst,[mean];
+  mov.u32 %t,%tid.x;
+  mov.u32 %chunk,%ctaid.x;
+  and.b32 %lane,%t,31;
+  shr.u32 %warp,%t,5;
+  mad.lo.u32 %i,%chunk,32,%lane;
+  mad.wide.u32 %dst,%i,2,%dst;
+  and.b32 %i,%i,127;
+  shr.u32 %chunk,%chunk,2;
+  mad.lo.u32 %chunk,%chunk,1024,%warp;
+  mad.lo.u32 %i,%chunk,128,%i;
+  mad.wide.u32 %base,%i,2,%base;
+  mov.u32 %at,partial;
+  mad.lo.u32 %at,%t,4,%at;
+"#,
+    );
+    for d in 0..4 {
+        for j in 0..4 {
+            for i in 0..4 {
+                let idx = i * 4 + j;
+                let offset = (16 * d + 64 * i + 256 * j) * 256;
+                writeln!(s,"  ld.global.u16 %tmp,[%base+{offset}];\n  shl.b32 %tmp,%tmp,16;\n  mov.b32 %v{idx},%tmp;").unwrap();
+            }
+        }
+        for i in 0..4 {
+            let start = i * 4;
+            writeln!(s, "  mov.f32 %a{i},%v{start};").unwrap();
+            for j in 1..4 {
+                writeln!(s, "  add.rn.f32 %a{i},%a{i},%v{};", start + j).unwrap();
+            }
+        }
+        writeln!(s,"  add.rn.f32 %sum,%a0,%a1;\n  add.rn.f32 %sum,%sum,%a2;\n  add.rn.f32 %sum,%sum,%a3;\n  st.shared.f32 [%at+{}],%sum;",d*2048).unwrap();
+    }
+    s.push_str("  bar.sync 0;\n  setp.ge.u32 %end,%warp,4;\n  @%end bra skip;\n  mad.lo.u32 %addr,%warp,128,%lane;\n  mov.u32 %i,partial;\n  mad.lo.u32 %addr,%addr,4,%i;\n");
+    for i in 0..4 {
+        writeln!(
+            s,
+            r#"  ld.shared.f32 %a{i},[%addr+{}];
+  ld.shared.f32 %b,[%addr+{}];
+  ld.shared.f32 %c,[%addr+{}];
+  ld.shared.f32 %d,[%addr+{}];
+  add.rn.f32 %a{i},%a{i},%c;
+  add.rn.f32 %b,%b,%d;
+  add.rn.f32 %a{i},%a{i},%b;"#,
+            i * 2048,
+            i * 2048 + 128,
+            i * 2048 + 256,
+            i * 2048 + 384
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"
+  add.rn.f32 %sum,%a0,%a1;
+  add.rn.f32 %sum,%sum,%a2;
+  add.rn.f32 %sum,%sum,%a3;
+skip:
+  bar.sync 0;
+  @!%end st.shared.f32 [%at],%sum;
+  bar.sync 0;
+  setp.ne.u32 %end,%warp,0;
+  @%end ret;
+  ld.shared.f32 %b,[%at+128];
+  ld.shared.f32 %c,[%at+256];
+  ld.shared.f32 %d,[%at+384];
+  add.rn.f32 %sum,%sum,%c;
+  add.rn.f32 %b,%b,%d;
+  add.rn.f32 %sum,%sum,%b;
+  mul.rn.f32 %sum,%sum,0f3a800000;
+  cvt.rn.bf16.f32 %h,%sum;
+  st.global.b16 [%dst],%h;
+  ret;
+}
+"#,
+    );
+    s
+}
 
 fn quant(query: bool) -> String {
     // Each CTA owns a scale. Q picks every eighth row of a 32-row
