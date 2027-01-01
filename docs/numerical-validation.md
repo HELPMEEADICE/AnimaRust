@@ -175,3 +175,7 @@ foreach ($id in $extra.Keys) {
 A57 用上述增强检查重新生成四组，`artifacts/mp/large/sage-matrix-a57-lora-{28,40}` 的 244 个节点全部逐字节相同。
 
 A68s 通过[四组大图 Auto 全节点核对](sage-validation.md)，四个尺寸均为 55/55 全等。独立解码检查保留 88 个实际节点和 29 个归一化回放。对于矩形，额外核对 9 个文件的 18 行 BF16 重叠内容。未通过的 A64、A66、A68p 与 A68r 分条实验见 [Wan 验证记录](sage-vae.md)。
+
+## A69 发行包的额外检查
+
+[解压包实测](release-a69.md)按每组的独立精度参考完成自由采样后，使用 `python -I -B tools/release_matrix.py artifacts/mp/nvme --build 69` 复核此前可重复的文件。目录名中的构建号可以替换。工具校验九组完整清单、轨迹数、节点数、逐步 latent 和原阈值摘要。名称、数值符号位或未计分张量的任何变化都会触发失败。已有报告不重写。Forge 原始参考和数值比较器仍须独立运行。

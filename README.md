@@ -10,7 +10,7 @@ Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的
 
 最新代码在 SM89 上支持 28/40 层的稠密 DiT 离线 LoRA。标准版 512²、12 步 DPM++ 2M 的[配对基准](docs/paired-performance.md)验证了全部 16 对 RGB，10 张热图从请求到主机 RGB 的中位耗时为 CUDA 752.400 ms、Forge 864.825 ms。CUDA 的 VAE 更慢，整卡占用也更高。此结果限于该硬件、输入和计时口径。Vulkan 独立混合精度路径的实测见[投影优化](docs/performance-optimization.md)。
 
-[A62 Windows 开发包实测](docs/release-a62.md)覆盖 CUDA、Vulkan 和双端构建，包含 [SageAttention2 整网](docs/sage-validation.md)。8 项隔离出图与 61 组解压包自由采样全部通过，836 步 latent 与各自参考逐字节一致。历史快照见 [A50](docs/release-a50.md) 和 [A33](docs/release-a33.md)。
+[A69 Windows 开发包实测](docs/release-a69.md)覆盖 CUDA、Vulkan 和双端构建，包含 [SageAttention2 整网](docs/sage-validation.md)。8 项隔离出图与 65 组解压包自由采样全部通过，884 步 latent 与各自参考逐字节一致。历史快照见 [A62](docs/release-a62.md)、[A50](docs/release-a50.md) 和 [A33](docs/release-a33.md)。
 
 ## 选择精度
 
@@ -20,7 +20,7 @@ Rust 分步调用时，先用 `prepare_precision(&request)` 选择精度。相�
 
 标准版的 DPM++ 2M、Euler、Euler A 各跑 12、20、28 步，**567 个节点均与独立 Forge 参考逐字节一致**，包含 180 步 latent、VAE 和 RGB。详见[逐层验证](docs/numerical-validation.md)、[解码器](docs/sage-vae.md)、[内核映射](docs/forge-precision.md)与[性能实测](docs/benchmark.md)。2.9B 预览版和 Silvermoon 另有 [6 组 40 层轨迹](docs/benchmark/sage-40-a53.csv)，450 个节点与各自的 Forge 参考逐字节一致。仅验证这些实际输入和硬件。
 
-A68 起，标准版 28 层 SM89 高显存模式在 768²、1024²、832×1216、1216×832 也可[自动启用 Sage](docs/sage-validation.md)。要求引擎创建时可用显存至少 12 GiB、DPM++ 2M Normal、无 LoRA，保留短条件和合批 CFG 要求。四份 12 步自由采样的 220 项均与 Forge 逐字节一致，含 48 步 latent。A62 历史开发包不含此项。
+A68 起，标准版 28 层 SM89 高显存模式在 768²、1024²、832×1216、1216×832 也可[自动启用 Sage](docs/sage-validation.md)。要求引擎创建时可用显存至少 12 GiB、DPM++ 2M Normal、无 LoRA，保留短条件和合批 CFG 要求。四份 12 步自由采样的 220 项均与 Forge 逐字节一致，含 48 步 latent。A69 Windows 开发包已包含此项。
 
 Vulkan、其他 GPU、量化、在线或未完全匹配的 LoRA、长条件、串行 CFG、DPM SDE 及其他尺寸沿用原混合策略，设备支持时使用 FP16 注意力。每图 JSON 的 `precision` 包含生效的策略、内核和回退原因。显式 `--attention sage` 遇到不支持的设备、尺寸或适配器时会报错。要重放先前的[显式 FP16 矩阵](docs/mixed-matrix.md)，使用 `--precision auto --attention fp16`。512×384、Shift 3 的加权长提示，CUDA 与 Vulkan 的 48 个去噪 latent 与 Forge FP16 参考逐字节一致。
 
