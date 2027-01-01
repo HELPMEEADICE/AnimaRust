@@ -323,7 +323,11 @@ fn execute(
     let mut qs = stream.alloc_zeros::<f32>(headed * mp / 4)?;
     let mut ks = stream.alloc_zeros::<f32>(headed * np / 16)?;
     let mut vs = stream.alloc_zeros::<f32>(channels)?;
-    let mean = module.load_function(if n == 1024 { "mean_k_1024" } else { "mean_k" })?;
+    let mean = module.load_function(match (batch, n) {
+        (_, 1024) => "mean_k_1024",
+        (2, 2304 | 3952 | 4096) if reference.is_some() => "mean_k_30",
+        _ => "mean_k",
+    })?;
     let q8 = module.load_function("quant_q")?;
     let k8 = module.load_function("quant_k")?;
     let (v_name, v_launch) = if matches!(n, 512 | 1024) {
@@ -555,7 +559,7 @@ fn generated_ptx() -> String {
 
 /// Run the independent fixed-input diagnostic modes of the check_sage example.
 pub fn probe(path: &std::ffi::OsStr, option: Option<std::ffi::OsString>) -> Result<()> {
-    let source = generated_ptx();
+    let source = generated_ptx() + &qk::long_mean();
     if path == "--ptx" {
         print!("{source}");
         return Ok(());

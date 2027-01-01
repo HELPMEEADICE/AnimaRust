@@ -301,3 +301,25 @@ v56 CUDA Auto 自由采样使用独立 CPU 种子 1234、512²、DPM++ 2M Normal
 用 [独立矩阵探针](../tools/lora_reduction.py) 在相同 GPU、Torch 版本与 TF32 关闭条件下测试每个 K 位置三元组。放入两个相反的大数和 1，改变 1 的位置，先合并两个大数才能保留 1。以此恢复加法次序，再将原始输入按该顺序重算，逐位比较真实 FP32 乘积。按 M、K、N 计，只有 2048×8×1024 和 1024×8×2048 需要连续三项、三项、两项分别求和，再将三个部分从左至右相加。另六种实测形状按原顺序累加。不能只根据最终 FP16 权重判断分组。
 
 [八组乘积](benchmark/lora-rank8-a61.csv)共 49,283,072 个 FP32 元素，原顺序在两个特殊形状分别差 10,660 和 11,927 个。调整后重放全部相同，原始结果在 `artifacts/mp/lora-tree-01.json`。设 `ANIMA_RANK8_TRACE` 为第三次采集的 diag 绝对目录，再运行 `merge::tests::native_projection`，Rust 独立固定输入验证两种形状的 4,194,304 个结果逐位一致。应用范围仅为混合离线合并的这两个秩 8 形状。Precise 及在线低秩增量不改变。
+
+## 大分辨率的 K 均值归约
+
+A63 在 RTX 4080 SUPER 上用本地 SageAttention 2.2.0 重新采集长度 2304、3952、4096 的 self 和 cross。批次 2、16 头、128 通道。交叉注意力的 K/V 保留 512 行。工具 [sage_large_shapes.py](../tools/sage_large_shapes.py) 在每个 CFG 分支内重排首块的完整 BF16 向量，数值未修改。比对包括未经拦截、拦截及直接调用融合算子的三份 Sage 输出。该测试只构造固定输入，不代表大图自由生成。
+
+本机 Torch 2.10.0 的 `ATen/native/cuda/Reduce.cuh` 按四通道向量和 128 线程块分配。此形状有 32 组输出，目标 960 个块。沿序列拆成 30 个逻辑 CTA，每个 CTA 包含四个 warp。Rust 生成的 PTX 在单个物理线程块中负责 32 个通道。逻辑 CTA 编号 p 的 warp y 从行 `4*p+y` 起，四路 FP32 部分和分别加上间隔 120 的行，每轮跨 480 行。各路顺序合并后，warp 间按 `(0+2)+(1+3)` 求和。随后按 p 对 4 的余数分组串加，再作一次相同的二叉归约。最后乘 FP32 倒数并就近舍入至 BF16。末尾读操作仅在行号有效时执行，所有线程仍参与同步。1024 行的归约保留 16 个逻辑 CTA。此处的 30 路仅适用于实测设备和指定形状。
+
+| 自注意力行数 | A62 K 均值差异字数 | A62 平滑差异字数 | A63 九项差异元素总数 |
+|---|---:|---:|---:|
+| 2304 | 1 | 0 | 0 |
+| 3952 | 2 | 1409 | 0 |
+| 4096 | 1 | 802 | 0 |
+
+A62 的三组 cross 均一致。三组 self 最终输出也都一致，单看输出会漏掉中间差异。A63 共 54 项、315,991,296 个被检查元素逐位一致，含各自有效量化数据和按内核存储布局产生的缩放因子、V 填充。原始记录见 `artifacts/mp/large/sage-large-a63/{ref,check-a62,check-a63}`。参考报告 SHA256 为 `ec8058fc49d3c324393956a3d2d3502cc145c8f2bc51f001b9828df38b3a63b0`。
+
+```powershell
+& $py -I -B tools/sage_large_shapes.py capture artifacts/mp-forge/sage-sm89-01 --out "$fresh/ref"
+& $py -I -B tools/sage_large_shapes.py verify "$fresh/ref"
+& $py -I -B tools/sage_large_shapes.py check "$fresh/ref" --probe $probe --out "$fresh/check"
+```
+
+A63 的同一探针另重跑 62 组历史形状，558 项全部逐位一致。原始报告位于 `artifacts/mp/large/sage-cases-a63/report.json`。

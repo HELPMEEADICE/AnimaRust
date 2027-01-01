@@ -228,6 +228,130 @@ skip:
     s
 }
 
+// For B=2 and 16 heads, Torch on the measured 80-SM Ada has 32 output
+// tiles and a target grid of 960 blocks. At 2304, 3952 or 4096 keys it
+// therefore uses 30 CTAs per output, each with four warps. Reproduce
+// those partial sums in one CTA per 32 channels. This diagnostic entry
+// is appended only to the independent fixed-input probe.
+pub(super) fn long_mean() -> String {
+    let mut s = String::from(
+        r#"
+.visible .entry mean_k_30(.param .u64 input, .param .u64 mean, .param .u32 n)
+.reqntid 512, 1, 1
+{
+  .reg .b64 %base,%dst,%src;
+  .reg .u32 %n,%t,%lane,%warp,%chunk,%i,%at,%addr,%row,%tmp<4>,%start;
+  .reg .b16 %h;
+  .reg .f32 %a<4>,%sum,%v,%scale;
+  .reg .pred %end,%valid<4>;
+  .shared .align 4 .f32 partial[4096];
+  ld.param.u64 %base,[input];
+  ld.param.u64 %dst,[mean];
+  ld.param.u32 %n,[n];
+  mov.u32 %t,%tid.x;
+  mov.u32 %chunk,%ctaid.x;
+  and.b32 %lane,%t,31;
+  shr.u32 %warp,%t,5;
+  mad.lo.u32 %i,%chunk,32,%lane;
+  mad.wide.u32 %dst,%i,2,%dst;
+  and.b32 %i,%i,127;
+  shr.u32 %chunk,%chunk,2;
+  mul.lo.u32 %chunk,%chunk,%n;
+  mad.lo.u32 %i,%chunk,128,%i;
+  mad.wide.u32 %base,%i,2,%base;
+  mov.u32 %at,partial;
+  mad.lo.u32 %at,%t,4,%at;
+  mov.u32 %addr,%at;
+  mov.u32 %start,%warp;
+stripe:
+  mov.f32 %a0,0f00000000;
+  mov.f32 %a1,0f00000000;
+  mov.f32 %a2,0f00000000;
+  mov.f32 %a3,0f00000000;
+  // The last eight warps in stripe seven are padding, not extra CTAs.
+  setp.ge.u32 %end,%start,120;
+  @%end bra save;
+  mov.u32 %row,%start;
+  mad.wide.u32 %src,%row,256,%base;
+consume:
+  sub.u32 %i,%n,%row;
+"#,
+    );
+    // Each virtual warp has four independent accumulators. No predicated
+    // load reads beyond the real last token, even in the 3952-row case.
+    for i in 0..4 {
+        writeln!(s, "  setp.gt.u32 %valid{i},%i,{};\n  mov.u32 %tmp{i},0;\n  @%valid{i} ld.global.u16 %tmp{i},[%src+{}];", i*120,i*120*256).unwrap();
+    }
+    for i in 0..4 {
+        writeln!(
+            s,
+            "  shl.b32 %tmp{i},%tmp{i},16;\n  mov.b32 %v,%tmp{i};\n  add.rn.f32 %a{i},%a{i},%v;"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        r#"
+  add.u32 %row,%row,480;
+  add.u64 %src,%src,122880;
+  setp.lt.u32 %end,%row,%n;
+  @%end bra consume;
+save:
+  add.rn.f32 %sum,%a0,%a1;
+  add.rn.f32 %sum,%sum,%a2;
+  add.rn.f32 %sum,%sum,%a3;
+  st.shared.f32 [%addr],%sum;
+  add.u32 %addr,%addr,2048;
+  add.u32 %start,%start,16;
+  setp.lt.u32 %end,%start,128;
+  @%end bra stripe;
+  bar.sync 0;
+  setp.ge.u32 %end,%warp,4;
+  @%end bra skip;
+  mad.lo.u32 %addr,%warp,128,%lane;
+  mov.u32 %i,partial;
+  mad.lo.u32 %addr,%addr,4,%i;
+  mov.f32 %sum,0f00000000;
+"#,
+    );
+    for d in 0..8 {
+        for y in 0..4 {
+            writeln!(s, "  ld.shared.f32 %a{y},[%addr+{}];", 2048 * d + 128 * y).unwrap();
+        }
+        s.push_str(
+            r#"  add.rn.f32 %a0,%a0,%a2;
+  add.rn.f32 %a1,%a1,%a3;
+  add.rn.f32 %a0,%a0,%a1;
+  add.rn.f32 %sum,%sum,%a0;
+"#,
+        );
+    }
+    // Wait for all shared reads before reusing stripe zero for four
+    // CTA totals. Warp zero still owns its own sum after the barrier.
+    s.push_str(
+        r#"skip:
+  bar.sync 0;
+  @!%end st.shared.f32 [%at],%sum;
+  bar.sync 0;
+  setp.ne.u32 %end,%warp,0;
+  @%end ret;
+  ld.shared.f32 %a1,[%at+128];
+  ld.shared.f32 %a2,[%at+256];
+  ld.shared.f32 %a3,[%at+384];
+  add.rn.f32 %sum,%sum,%a2;
+  add.rn.f32 %a1,%a1,%a3;
+  add.rn.f32 %sum,%sum,%a1;
+  cvt.rn.f32.u32 %scale,%n;
+  rcp.rn.f32 %scale,%scale;
+  mul.rn.f32 %sum,%sum,%scale;
+  cvt.rn.bf16.f32 %h,%sum;
+  st.global.b16 [%dst],%h;
+  ret;
+}
+"#,
+    );
+    s
+}
+
 fn quant(query: bool) -> String {
     // Each CTA owns a scale. Q picks every eighth row of a 32-row
     // warp tile. K picks adjacent pairs every eight rows of a 64-row tile.
