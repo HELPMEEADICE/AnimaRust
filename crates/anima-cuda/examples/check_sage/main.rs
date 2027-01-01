@@ -1,6 +1,7 @@
 //! Fixed-input SM89 development probe. No inference runtime dependencies.
 //! cargo run --release -p anima-cuda --example check_sage -- <diag/sage>
 mod attention;
+mod block;
 mod chain;
 mod lt;
 mod norm;
@@ -119,10 +120,7 @@ fn run(
         queries: m,
         keys: n,
     } = shape;
-    let headed = batch * 16;
-    let channels = headed * 128;
-    let mp = m.next_multiple_of(128);
-    let np = n.next_multiple_of(64);
+    let channels = batch * 16 * 128;
     let mut chain = if mode == Mode::Chain {
         ensure!(
             (batch, m, n) == (2, 1024, 1024),
@@ -147,6 +145,45 @@ fn run(
             stream.clone_htod(&bf(dir, "v", n * channels)?)?,
         ]
     };
+    let (output, mut errors) = execute(module, Some(dir), shape, mode, [&q, &k, &v])?;
+    if let Some(c) = &mut chain {
+        errors += c.finish(module, &output)?;
+        for (name, t) in [("q", &q), ("k", &k), ("v", &v)] {
+            errors += check(
+                dir,
+                name,
+                stream.clone_dtoh(t)?.into_iter().map(u16::to_le_bytes),
+            )?;
+        }
+    }
+    Ok(errors)
+}
+
+fn execute(
+    module: &std::sync::Arc<CudaModule>,
+    reference: Option<&Path>,
+    shape: Shape,
+    mode: Mode,
+    [q, k, v]: [&CudaSlice<u16>; 3],
+) -> Result<(CudaSlice<u16>, usize)> {
+    let Shape {
+        batch,
+        queries: m,
+        keys: n,
+    } = shape;
+    let headed = batch * 16;
+    let channels = headed * 128;
+    let stream = q.stream();
+    ensure!(
+        q.len() == m * channels
+            && k.len() == n * channels
+            && v.len() == n * channels
+            && std::sync::Arc::ptr_eq(stream, k.stream())
+            && std::sync::Arc::ptr_eq(stream, v.stream()),
+        "invalid QKV buffers"
+    );
+    let mp = m.next_multiple_of(128);
+    let np = n.next_multiple_of(64);
     let mut km = stream.alloc_zeros::<u16>(channels)?;
     let mut centered = stream.alloc_zeros::<u16>(n * channels)?;
     let mut qi = stream.alloc_zeros::<u8>(mp * channels)?;
@@ -212,7 +249,7 @@ fn run(
                 unsafe {
                     stream
                         .launch_builder(&mean)
-                        .arg(&k)
+                        .arg(k)
                         .arg(&mut km)
                         .arg(&(n as u32))
                         .launch(config(headed * 4, 1, 1, 512))?;
@@ -221,7 +258,7 @@ fn run(
                     }
                     stream
                         .launch_builder(&q8)
-                        .arg(&q)
+                        .arg(q)
                         .arg(&mut qi)
                         .arg(&mut qs)
                         .arg(&km)
@@ -234,7 +271,7 @@ fn run(
                     }
                     stream
                         .launch_builder(&k8)
-                        .arg(&k)
+                        .arg(k)
                         .arg(&mut ki)
                         .arg(&mut ks)
                         .arg(&km)
@@ -247,7 +284,7 @@ fn run(
                     }
                     stream
                         .launch_builder(&v8)
-                        .arg(&v)
+                        .arg(v)
                         .arg(&mut vf)
                         .arg(&mut vs)
                         .arg(&(n as u32))
@@ -320,17 +357,10 @@ fn run(
             }
         }
     }
+    let Some(dir) = reference else {
+        return Ok((output, 0));
+    };
     let mut errors = 0;
-    if let Some(c) = &mut chain {
-        errors += c.finish(module, &output)?;
-        for (name, t) in [("q", &q), ("k", &k), ("v", &v)] {
-            errors += check(
-                dir,
-                name,
-                stream.clone_dtoh(t)?.into_iter().map(u16::to_le_bytes),
-            )?;
-        }
-    }
     for (key, t) in [("k_mean", &km), ("k_smooth", &centered)] {
         errors += check(
             dir,
@@ -365,7 +395,7 @@ fn run(
             .into_iter()
             .map(u16::to_le_bytes),
     )?;
-    Ok(errors)
+    Ok((output, errors))
 }
 
 fn main() -> Result<()> {
@@ -388,6 +418,15 @@ fn main() -> Result<()> {
     ensure!(ctx.compute_capability()? == (8, 9), "probe requires SM89");
     let stream = ctx.default_stream();
     let mode = match std::env::args_os().nth(2) {
+        Some(x) if x == "--block" || x == "--stack" => {
+            let module = ctx.load_module(Ptx::from_src(source))?;
+            return block::validate(
+                &stream,
+                &module,
+                Path::new(&path),
+                if x == "--block" { 1 } else { 28 },
+            );
+        }
         Some(x) if x == "--tune-bf16" => {
             return projection::tune(&stream, Path::new(&path), lt::Dtype::BF16);
         }
@@ -398,7 +437,9 @@ fn main() -> Result<()> {
         Some(x) if x == "--chain" => Mode::Chain,
         Some(x) if x == "--bench" => Mode::Profile,
         Some(x) if x == "--compare" => Mode::Compare,
-        _ => anyhow::bail!("expected --chain, --bench, --compare, --tune-bf16 or --tune-fp16"),
+        _ => anyhow::bail!(
+            "expected --block, --stack, --chain, --bench, --compare, --tune-bf16 or --tune-fp16"
+        ),
     };
     let module = ctx.load_module(Ptx::from_src(source))?;
     println!("device={}", ctx.name()?);

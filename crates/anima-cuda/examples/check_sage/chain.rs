@@ -34,33 +34,9 @@ impl<'a> Chain<'a> {
 
     pub fn inputs(&self, module: &Arc<CudaModule>) -> Result<Inputs> {
         let stream = self.packed.stream();
-        let f = module.load_function("sage_norm")?;
-        let table = norm::table(stream)?;
-        let normalized = |index: u32, name: &str| -> Result<CudaSlice<u16>> {
-            let gamma = stream.clone_htod(&self.trace.weight(name, &[128])?)?;
-            let mut out = stream.alloc_zeros(ELEMENTS)?;
-            // SAFETY: the two callers select Q/K at offsets 0 and 2048 of
-            // packed [2048,6144]. Each warp owns 128 lanes of output data.
-            // Gamma has 128 elements and table is 1024x128 FP32. Naturally
-            // aligned device allocations share the stream and cudarc's
-            // guards order accesses before reclamation, including on error.
-            unsafe {
-                stream
-                    .launch_builder(&f)
-                    .arg(&self.packed)
-                    .arg(&gamma)
-                    .arg(&table)
-                    .arg(&mut out)
-                    .arg(&index)
-                    .launch(config(4096, 2, 1, 128))?;
-            }
-            Ok(out)
-        };
-        Ok([
-            normalized(0, "self_attn.q_norm")?,
-            normalized(2048, "self_attn.k_norm")?,
-            transpose(module, &self.packed, true)?,
-        ])
+        let qw = stream.clone_htod(&self.trace.weight("self_attn.q_norm", &[128])?)?;
+        let kw = stream.clone_htod(&self.trace.weight("self_attn.k_norm", &[128])?)?;
+        inputs(module, &self.packed, &qw, &kw, &norm::table(stream)?)
     }
 
     pub fn finish(&mut self, module: &Arc<CudaModule>, output: &CudaSlice<u16>) -> Result<usize> {
@@ -109,7 +85,53 @@ impl<'a> Chain<'a> {
     }
 }
 
-fn transpose(
+pub fn inputs(
+    module: &Arc<CudaModule>,
+    packed: &CudaSlice<u16>,
+    qw: &CudaSlice<u16>,
+    kw: &CudaSlice<u16>,
+    table: &CudaSlice<f32>,
+) -> Result<Inputs> {
+    let stream = packed.stream();
+    ensure!(
+        packed.len() == 3 * ELEMENTS
+            && qw.len() == 128
+            && kw.len() == 128
+            && table.len() == 1024 * 128
+            && Arc::ptr_eq(stream, qw.stream())
+            && Arc::ptr_eq(stream, kw.stream())
+            && Arc::ptr_eq(stream, table.stream()),
+        "invalid RMS RoPE inputs"
+    );
+    let f = module.load_function("sage_norm")?;
+
+    let normalized = |index: u32, gamma: &CudaSlice<u16>| -> Result<CudaSlice<u16>> {
+        let mut out = stream.alloc_zeros(ELEMENTS)?;
+        // SAFETY: the two callers select Q/K at offsets 0 and 2048 of
+        // packed [2048,6144]. Each warp owns 128 lanes of output data.
+        // Gamma has 128 elements and table is 1024x128 FP32. Naturally
+        // aligned device allocations share the stream and cudarc's
+        // guards order accesses before reclamation, including on error.
+        unsafe {
+            stream
+                .launch_builder(&f)
+                .arg(packed)
+                .arg(gamma)
+                .arg(table)
+                .arg(&mut out)
+                .arg(&index)
+                .launch(config(4096, 2, 1, 128))?;
+        }
+        Ok(out)
+    };
+    Ok([
+        normalized(0, qw)?,
+        normalized(2048, kw)?,
+        transpose(module, packed, true)?,
+    ])
+}
+
+pub fn transpose(
     module: &Arc<CudaModule>,
     input: &CudaSlice<u16>,
     from_v: bool,
