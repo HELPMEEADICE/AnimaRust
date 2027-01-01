@@ -143,8 +143,33 @@ pub enum Op {
 /// BF16 projections cast these once at upload, never between adapters.
 pub type MergedDit = std::sync::Arc<std::collections::HashMap<String, Vec<f16>>>;
 
+/// Supported SM89 image geometries, in output pixels. This bounds PTX
+/// indexing, RoPE, Lt matrix extents and the decoder's final spatial tile.
+/// Extending the list requires rechecking those limits independently.
+pub const fn supported_sage_size(width: usize, height: usize) -> bool {
+    matches!(
+        (width, height),
+        (512, 512) | (768, 768) | (1024, 1024) | (832, 1216) | (1216, 832)
+    )
+}
+
+#[test]
+fn sage_size_checks_both_dimensions() {
+    for (w, h) in [
+        (512, 512),
+        (768, 768),
+        (1024, 1024),
+        (832, 1216),
+        (1216, 832),
+    ] {
+        assert!(supported_sage_size(w, h));
+        assert!(!supported_sage_size(w / 2, h * 2));
+    }
+    assert!(!supported_sage_size(usize::MAX, usize::MAX));
+}
+
 /// Per-engine BF16 DiT and VAE implementation. A new image starts with
-/// prepare(), even when its conditioning was served from the text cache.
+/// prepare_image(), even when conditioning came from the text cache.
 /// The pipeline owns its device resources and never borrows host inputs
 /// beyond the call that supplied them.
 pub trait SagePipeline {
@@ -153,6 +178,21 @@ pub trait SagePipeline {
     fn replace_merged(&mut self, weights: MergedDit);
     /// Two full row-major FP32 conditioning tensors in positive, negative order.
     fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()>;
+    /// Bind a request geometry in output pixels. Older implementations
+    /// support the original square profile only.
+    fn prepare_image(
+        &mut self,
+        positive: &[f32],
+        negative: &[f32],
+        width: usize,
+        height: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            (width, height) == (512, 512),
+            "Sage pipeline requires 512x512"
+        );
+        self.prepare(positive, negative)
+    }
     /// Return positive and negative velocities, in that order, before CFG.
     fn predict(
         &mut self,
@@ -162,6 +202,14 @@ pub trait SagePipeline {
     ) -> Result<[Vec<f32>; 2]>;
     /// One NCHW FP32 latent to an unclamped HWC FP32 image.
     fn decode(&mut self, z: &[f32]) -> Result<Vec<f32>>;
+    /// Decode at an explicit output size, independent of the last request.
+    fn decode_image(&mut self, z: &[f32], width: usize, height: usize) -> Result<Vec<f32>> {
+        anyhow::ensure!(
+            (width, height) == (512, 512),
+            "Sage decoder requires 512x512"
+        );
+        self.decode(z)
+    }
     /// Persistent allocations outside Backend::memory(), excluding temporaries.
     fn resident_bytes(&self) -> u64;
 }

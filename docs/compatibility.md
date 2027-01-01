@@ -9,6 +9,7 @@
 | 范围 | 选路与限制 | 已有验证 |
 |---|---|---|
 | CUDA SM89 BF16 | 自动选择要求全部精度和注意力为 Auto，实际 High，28 或 40 块、稠密 BF16 组件、无不支持的主干偏置。单图 512²，正负条件各至多 512 个 T5 词元，合批 CFG，CFG 不等于 1，无 LoRA 或仅离线合并十类 DiT 投影 | A46 显式 Sage 三组各 55/55 节点逐字节一致，见[解码和自由采样](sage-vae.md) |
+| CUDA SM89 显式 Sage 大尺寸 | 768²、1024²、832×1216、1216×832，需高显存、合批 CFG、显式 `--attention sage` | [标准版 12 步实测](sage-validation.md)共 220 项通过，214 项逐字节相同。其他大尺寸组合待验证 |
 | 其他 CUDA 请求 | 量化、在线 LoRA、存在未匹配或非 DiT 投影的 LoRA、长条件、非 512²、串行 CFG、CFG=1、DPM++ SDE、非 High 显存模式等不自动进入 Sage。指定 `--attention sage` 要求使用该管线，不会静默改选 | 常规 FP16 记录见[混合矩阵](mixed-matrix.md)。SM75 保留原生 CUDA 路径，本轮无实机通过记录 |
 | Vulkan | 继续使用独立 Vulkan 着色器。Vulkan-only 编译无需 CUDA Toolkit，显式 Sage 不可用 | [设备与数值边界](vulkan.md)。本轮 AMD、Intel 和 Linux GPU 尚无同条件通过记录 |
 | 复现旧精度 | 支持混合注意力时，`--precision auto --attention fp16` 固定旧 FP16 对照路径。高精度回归使用 `--precision precise`，Vulkan 也可使用原 `--vulkan-precise` | [历史求解器矩阵](solver-matrix.md)与[独立阈值验证](numerical-validation.md) |

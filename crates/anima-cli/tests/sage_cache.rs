@@ -37,8 +37,9 @@ fn open(gpu: Cuda) -> Result<Engine<Cuda>> {
 
 fn draw(engine: &mut Engine<Cuda>, req: &Request) -> Result<(Vec<u8>, u64)> {
     let image = engine.generate(req, |_, _| true)?;
-    ensure!((image.width, image.height, image.stats.cfg_batch) == (512, 512, 2));
-    ensure!(image.rgb.len() == 512 * 512 * 3);
+    ensure!((image.width, image.height, image.stats.cfg_batch) == (req.width, req.height, 2));
+    ensure!(engine.precision().sage_resolution == Some([req.width, req.height]));
+    ensure!(image.rgb.len() == req.width * req.height * 3);
     ensure!(image.rgb.iter().any(|&v| v != image.rgb[0]), "flat image");
     ensure!(image.stats.peak >= image.stats.live && image.stats.live > 0);
     engine.trim()?;
@@ -170,6 +171,61 @@ fn sage_cache() -> Result<()> {
     println!(
         "SM89 Sage A/B/A, cancellation and error recovery matched, {} tracked resident bytes",
         first.1
+    );
+    Ok(())
+}
+
+/// Identical token counts alone cannot distinguish the two orientations.
+/// Compare with a cold engine so a table retained for *both* runs cannot
+/// make an incorrect implementation pass a simple A/B/A replay.
+#[test]
+#[ignore = "requires SM89 with standard BF16 Anima, Qwen and VAE"]
+fn sage_spatial_cache() -> Result<()> {
+    let gpu = Cuda::new(0)?;
+    if !gpu.capabilities().native_bf16 {
+        eprintln!("SKIP sage_spatial_cache: requires SM89");
+        return Ok(());
+    }
+    let mut engine = open(gpu)?;
+    let request = |width, height| Request {
+        prompt: "a red cabin in a snowy forest, sunrise".into(),
+        negative: "low quality, blurry".into(),
+        seed: 1234,
+        steps: 2,
+        sampler: Sampler::Dpm2m,
+        scheduler: Scheduler::Normal,
+        width,
+        height,
+        ..Default::default()
+    };
+    let base = request(512, 512);
+    let portrait = request(832, 1216);
+    let landscape = request(1216, 832);
+    let a = draw(&mut engine, &base)?;
+    let b = draw(&mut engine, &portrait)?;
+    let c = draw(&mut engine, &landscape)?;
+    ensure!(
+        c.0 != b.0 && c.1 == b.1,
+        "orientation change reused pixels or retained allocations"
+    );
+    ensure!(
+        draw(&mut engine, &portrait)? == b,
+        "portrait drifted after landscape"
+    );
+    rejected(
+        engine.prepare_precision(&request(1664, 608)),
+        "unsupported Sage image size",
+    )?;
+    draw(&mut engine, &request(768, 768))?;
+    draw(&mut engine, &request(1024, 1024))?;
+    ensure!(
+        draw(&mut engine, &base)? == a,
+        "512 image or residency changed after larger requests"
+    );
+    drop(engine);
+    ensure!(
+        draw(&mut open(Cuda::new(0)?)?, &landscape)? == c,
+        "landscape differs from fresh engine"
     );
     Ok(())
 }

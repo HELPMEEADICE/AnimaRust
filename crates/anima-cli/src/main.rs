@@ -62,6 +62,7 @@ struct Options {
     vae_precision: Option<Precision>,
     /// DiT attention (auto, fp16, reference, or sage).
     /// Auto prefers Sage on supported SM89 BF16 models with 512x512 batched CFG and high memory.
+    /// Explicit sage also permits experimental 768x768, 1024x1024, 832x1216 and 1216x832.
     #[arg(long, default_value = "auto")]
     attention: Attention,
     /// Execute positive and negative conditions serially even when both fit.

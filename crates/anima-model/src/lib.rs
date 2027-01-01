@@ -356,7 +356,20 @@ impl<B: Backend> Engine<B> {
                 choice.prepared = Some(PreparedRequest::new(req));
             }
         }
+        self.bind_sage_size(req.width, req.height)?;
         Ok(self.net.plan)
+    }
+    fn bind_sage_size(&mut self, width: usize, height: usize) -> Result<()> {
+        if self.sage.is_some() {
+            // The adaptive policy still falls back for all larger images.
+            // They require an explicit request for the experimental pipeline.
+            ensure!(
+                anima_tensor::supported_sage_size(width, height),
+                "unsupported Sage image size {width}x{height}"
+            );
+            self.net.plan.sage_resolution = Some([width, height]);
+        }
+        Ok(())
     }
     /// Detach standalone operations from the last prepared or generated request.
     /// Use this for unrelated inputs with identical prompts or dimensions.
@@ -595,12 +608,11 @@ impl<B: Backend> Engine<B> {
     }
     fn decode_image(&mut self, z: &[f32], width: usize, height: usize) -> Result<Vec<f32>> {
         if let Some(sage) = &mut self.sage {
+            let y = sage.decode_image(z, width, height)?;
             ensure!(
-                (width, height) == (512, 512),
-                "SageAttention requires 512x512 images"
+                y.len() == width * height * 3,
+                "invalid Sage VAE output shape"
             );
-            let y = sage.decode(z)?;
-            ensure!(y.len() == 512 * 512 * 3, "invalid Sage VAE output shape");
             Ok(y)
         } else {
             self.net.decode(z, height / 8, width / 8)
@@ -625,6 +637,7 @@ impl<B: Backend> Engine<B> {
                 ((width, height) != (512, 512)).then_some("Sage requires a 512x512 request"),
             );
         }
+        self.bind_sage_size(width, height)?;
         self.net.gpu.profile_label("image.begin");
         let result = self.decode_image(z, width, height);
         self.net.gpu.profile_label("image.end");
@@ -664,10 +677,6 @@ impl<B: Backend> Engine<B> {
         if self.sage.is_some() {
             check_sage_trace(req.trace.as_deref())?;
             ensure!(
-                (w, h) == (512, 512),
-                "SageAttention requires 512x512 images"
-            );
-            ensure!(
                 req.cfg != 1.,
                 "SageAttention requires two CFG branches (CFG != 1)"
             );
@@ -690,7 +699,7 @@ impl<B: Backend> Engine<B> {
             let n = negative
                 .as_ref()
                 .context("missing Sage negative condition")?;
-            sage.prepare(&self.net.read(&positive)?, &self.net.read(n)?)?;
+            sage.prepare_image(&self.net.read(&positive)?, &self.net.read(n)?, w, h)?;
             self.net.cfg_batch = 2;
         }
         self.net.gpu.sync()?;

@@ -14,9 +14,10 @@ __device__ __forceinline__ float rounded(float x) { return value(bits(x)); }
 // One block materializes one output pixel's 3x3 neighborhood. Only the
 // final temporal plane of a causal convolution sees a nonzero input.
 extern "C" __global__ void col_b(const uint4 *x, uint4 *out, int start,
-                                int side, int groups, int up, int stripe) {
+                                int in_width, int in_height, int groups,
+                                int up, int stripe) {
     int row = start + blockIdx.x;
-    int width = side << up;
+    int width = in_width << up, height = in_height << up;
     int y = row / width, x0 = row % width;
     for (int j = threadIdx.x; j < 9 * groups; j += blockDim.x) {
         // Each strip of channels visits the nine taps in row order.
@@ -24,8 +25,8 @@ extern "C" __global__ void col_b(const uint4 *x, uint4 *out, int start,
         int group = j / (9 * stripe) * stripe + j % stripe;
         int dy = y + p / 3 - 1, dx = x0 + p % 3 - 1;
         uint4 a = make_uint4(0, 0, 0, 0);
-        if (unsigned(dy) < unsigned(width) && unsigned(dx) < unsigned(width)) {
-            int pixel = (dy >> up) * side + (dx >> up);
+        if (unsigned(dy) < unsigned(height) && unsigned(dx) < unsigned(width)) {
+            int pixel = (dy >> up) * in_width + (dx >> up);
             a = x[pixel * groups + group];
         }
         out[blockIdx.x * (9 * groups) + j] = a;
@@ -85,11 +86,12 @@ __device__ __forceinline__ void mma(float *acc, unsigned a0, unsigned a1,
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// First spatial convolution, HWC 64x64x16 to 64x64x384. Each warp
+// First spatial convolution, HWC HxWx16 to HxWx384. Each warp
 // holds a 16x32 output tile. Visit the nine taps in logical order, with
 // no K remainder moved to the start and no im2col or bias scratch.
-extern "C" __global__ void first_conv_b(const B *x, const B *w,
-                                         const B *bias, B *out) {
+__device__ __forceinline__ void first_conv(const B *x, const B *w,
+                                           const B *bias, B *out,
+                                           int width, int height) {
     int lane = threadIdx.x & 31;
     int g = lane >> 2, k = (lane & 3) * 2;
     int row = 16 * blockIdx.x + g;
@@ -101,9 +103,9 @@ extern "C" __global__ void first_conv_b(const B *x, const B *w,
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
             int r = row + half * 8;
-            int i = r / 64 + tap / 3 - 1, j = r % 64 + tap % 3 - 1;
-            if (unsigned(i) < 64 && unsigned(j) < 64) {
-                const B *src = x + (i * 64 + j) * 16 + k;
+            int i = r / width + tap / 3 - 1, j = r % width + tap % 3 - 1;
+            if (unsigned(i) < unsigned(height) && unsigned(j) < unsigned(width)) {
+                const B *src = x + (i * width + j) * 16 + k;
                 a[half] = load2(src);
                 a[half+2] = load2(src + 8);
             }
@@ -126,18 +128,28 @@ extern "C" __global__ void first_conv_b(const B *x, const B *w,
     }
 }
 
-// Wan output head, 512x512x96 -> RGB. Reuse each input across the RGB
+extern "C" __global__ void first_conv_b(const B *x, const B *w,
+                                       const B *bias, B *out) {
+    first_conv(x, w, bias, out, 64, 64);
+}
+extern "C" __global__ void first_conv_hw_b(const B *x, const B *w,
+                                          const B *bias, B *out, int width, int height) {
+    first_conv(x, w, bias, out, width, height);
+}
+
+// Wan output head, HxWx96 -> RGB. Reuse each input across the RGB
 // filters and the 16x8 output tile. One extra word per pixel reduces bank
 // conflicts between adjacent threads. The halo is zero outside the picture.
-extern "C" __global__ void rgb_b(const B *x, const B *w, const B *bias, B *out) {
+__device__ __forceinline__ void rgb(const B *x, const B *w, const B *bias,
+                                    B *out, int width, int height) {
     __shared__ unsigned patch[10*18][49];
     int t = threadIdx.x;
     int top = 8 * blockIdx.y, left = 16 * blockIdx.x;
     for (int j = t; j < 10*18*48; j += 128) {
         int p = j / 48, c = j % 48;
         int i = top + p / 18 - 1, k = left + p % 18 - 1;
-        patch[p][c] = unsigned(i) < 512 && unsigned(k) < 512
-                    ? load2(x + (i * 512 + k) * 96 + 2 * c) : 0;
+        patch[p][c] = unsigned(i) < unsigned(height) && unsigned(k) < unsigned(width)
+                    ? load2(x + (i * width + k) * 96 + 2 * c) : 0;
     }
     __syncthreads();
     float z[3] = {};
@@ -153,17 +165,26 @@ extern "C" __global__ void rgb_b(const B *x, const B *w, const B *bias, B *out) 
                 z[f] = fmaf(a, value(w[(9 * f + tap) * 96 + c]), z[f]);
         }
     }
-    int dst = (top + t / 16) * 512 + left + t % 16;
+    int dst = (top + t / 16) * width + left + t % 16;
     #pragma unroll
     for (int f = 0; f < 3; ++f)
         out[3 * dst + f] = bits(rounded(z[f]) + value(bias[f]));
 }
 
+extern "C" __global__ void rgb_b(const B *x, const B *w, const B *bias, B *out) {
+    rgb(x, w, bias, out, 512, 512);
+}
+extern "C" __global__ void rgb_hw_b(const B *x, const B *w, const B *bias, B *out) {
+    rgb(x, w, bias, out, gridDim.x * 16, gridDim.y * 8);
+}
+
 // One warp produces 16 queries x 128 output channels. Recompute QK for
-// each third of D to avoid a 4096² score matrix or FP32 partials in DRAM.
+// each third of D to avoid a full score matrix or FP32 partials in DRAM.
 // K blocks follow the observed 128-key BF16 CUTLASS path, with FP32
 // online maxima, denominator and output, and BF16 P for the PV product.
-extern "C" __global__ void spatial_b(const B *qkv, B *out) {
+template<bool Dynamic>
+__device__ __forceinline__ void spatial(const B *qkv, B *out) {
+    const int rows = Dynamic ? gridDim.x * 64 : 4096;
     constexpr int stride = 3 * 384;
     int lane = threadIdx.x % 32;
     int r = lane / 4, t = 2 * (lane % 4);
@@ -174,7 +195,11 @@ extern "C" __global__ void spatial_b(const B *qkv, B *out) {
     float peak[2] = {-1.e30f, -1.e30f}, denom[2] = {};
     constexpr float scale = 0.05103103630798288f;  // 1/sqrt(384)
     constexpr float log2e = 1.4426950408889634f;
-    for (int tile = 0; tile < 4096; tile += 128) {
+    for (int tile = 0; tile < rows; tile += 128) {
+        // The rectangular cases end with exactly 64 keys. The branch
+        // guarding every MMA is warp-uniform. No extra input is allocated.
+        const bool short_tile = Dynamic && tile + 128 > rows;
+        const bool last = tile + 128 >= rows;
         const B *k = qkv + (tile + r) * stride + 384 + t;
         float p[16][4] = {};
         #pragma unroll 1
@@ -183,8 +208,10 @@ extern "C" __global__ void spatial_b(const B *qkv, B *out) {
             unsigned c = load2(q+d+8), e = load2(q+d+8*stride+8);
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                const B *s = k + j * 8 * stride + d;
-                mma(p[j], a, b, c, e, load2(s), load2(s+8));
+                if (j < 8 || !short_tile) {
+                    const B *s = k + j * 8 * stride + d;
+                    mma(p[j], a, b, c, e, load2(s), load2(s+8));
+                }
             }
         }
         // The 32x128 global-accumulator SDPA kernel scales scores in
@@ -198,7 +225,8 @@ extern "C" __global__ void spatial_b(const B *qkv, B *out) {
             for (int j = 0; j < 16; ++j) {
                 #pragma unroll
                 for (int i = u; i < u + 2; ++i) {
-                    p[j][i] = __fmul_rn(__fmul_rn(p[j][i], scale), log2e);
+                    p[j][i] = j >= 8 && short_tile ? __uint_as_float(0xff800000u)
+                                                  : __fmul_rn(__fmul_rn(p[j][i], scale), log2e);
                     mx = fmaxf(mx, p[j][i]);
                 }
             }
@@ -223,7 +251,7 @@ extern "C" __global__ void spatial_b(const B *qkv, B *out) {
                 total += sum;
             }
             denom[h] = total;
-            alpha[h] = tile == 4096 - 128 ? 1.f / total : 1.f;
+            alpha[h] = last ? 1.f / total : 1.f;
             beta[h] = alpha[h] * rescale;
         }
         // Each PV tile starts at zero. Apply the online renormalization
@@ -233,6 +261,7 @@ extern "C" __global__ void spatial_b(const B *qkv, B *out) {
             float partial[4] = {};
             #pragma unroll
             for (int j = 0; j < 16; j += 2) {
+                if (j >= 8 && short_tile) continue;
                 unsigned a = pair(bits(p[j][0]),bits(p[j][1]));
                 unsigned b = pair(bits(p[j][2]),bits(p[j][3]));
                 unsigned c = pair(bits(p[j+1][0]),bits(p[j+1][1]));
@@ -242,7 +271,7 @@ extern "C" __global__ void spatial_b(const B *qkv, B *out) {
             }
             #pragma unroll
             for (int i = 0; i < 4; ++i)
-                acc[d][i] = tile != 4096 - 128
+                acc[d][i] = !last
                     ? fmaf(beta[i/2], acc[d][i], partial[i])
                     : fmaf(alpha[i/2], partial[i], __fmul_rn(beta[i/2], acc[d][i]));
         }
@@ -253,4 +282,11 @@ extern "C" __global__ void spatial_b(const B *qkv, B *out) {
         for (int i = 0; i < 4; ++i)
             out[(row + (i/2)*8)*384 + col + d*8 + t + i%2] = bits(acc[d][i]);
     }
+}
+
+extern "C" __global__ void spatial_b(const B *qkv, B *out) {
+    spatial<false>(qkv, out);
+}
+extern "C" __global__ void spatial_hw_b(const B *qkv, B *out) {
+    spatial<true>(qkv, out);
 }

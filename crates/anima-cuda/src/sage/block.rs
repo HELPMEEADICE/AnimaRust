@@ -12,12 +12,91 @@ use cudarc::driver::*;
 use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc, sync::Arc};
 
 type Buf = CudaSlice<u16>;
-const IMAGE: usize = 2048 * 2048;
+
+/// The two CFG branches share a row-major patch grid, but not activations.
+/// Bound both dimensions before multiplying. Even the largest packed MLP
+/// matrix has 8192 * 8192 BF16 elements and fits the Lt and PTX index limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Grid {
+    cols: usize,
+    rows: usize,
+}
+
+impl Grid {
+    pub(super) const REFERENCE: Self = Self { cols: 32, rows: 32 };
+
+    pub(super) fn checked(width: usize, height: usize) -> Result<Self> {
+        ensure!(
+            anima_tensor::supported_sage_size(width, height),
+            "unsupported Sage geometry {width}x{height}"
+        );
+        Ok(Self {
+            cols: width / 16,
+            rows: height / 16,
+        })
+    }
+
+    pub(super) fn cols(self) -> usize {
+        self.cols
+    }
+
+    pub(super) fn tokens(self) -> usize {
+        self.rows * self.cols
+    }
+
+    pub(super) fn words(self) -> usize {
+        2 * self.tokens() * 2048
+    }
+
+    fn latent(self) -> usize {
+        self.tokens() * 64
+    }
+
+    // One 2x2 patch has 16 channels and four zero padding words at input.
+    // The output projection instead orders the same values by (dy, dx, c).
+    fn patchify(self, latent: &[u16]) -> Result<Vec<u16>> {
+        ensure!(latent.len() == 2 * self.latent(), "invalid latent batch");
+        let mut patches = vec![0; 2 * self.tokens() * 68];
+        for (i, patch) in patches.as_chunks_mut::<68>().0.iter_mut().enumerate() {
+            let top = 2 * (i / self.cols % self.rows);
+            let left = 2 * (i % self.cols);
+            let batch = i / self.tokens();
+            for (j, word) in patch[..64].iter_mut().enumerate() {
+                let plane = batch * 16 + j / 4;
+                let row = plane * 2 * self.rows + top + j / 2 % 2;
+                *word = latent[row * 2 * self.cols + left + j % 2];
+            }
+        }
+        Ok(patches)
+    }
+
+    fn unpatchify(self, values: &[u16]) -> Result<Vec<u16>> {
+        ensure!(
+            values.len() == 2 * self.latent(),
+            "invalid prediction batch"
+        );
+        let mut out = vec![0; values.len()];
+        for (i, patch) in values.as_chunks::<64>().0.iter().enumerate() {
+            let top = 2 * (i / self.cols % self.rows);
+            let left = 2 * (i % self.cols);
+            let batch = i / self.tokens();
+            for (j, &word) in patch.iter().enumerate() {
+                let plane = batch * 16 + j % 16;
+                let row = plane * 2 * self.rows + top + j / 32;
+                out[row * 2 * self.cols + left + j / 16 % 2] = word;
+            }
+        }
+        Ok(out)
+    }
+}
+
 struct Block {
     stream: Arc<CudaStream>,
     capture: Capture,
     sage: Arc<CudaModule>,
     ops: Arc<CudaModule>,
+    grid: Grid,
+    angles: CudaFunction,
     table: CudaSlice<f32>,
     weights: Weights,
     merged: anima_tensor::MergedDit,
@@ -62,19 +141,9 @@ impl Block {
     }
 
     fn embeds(&mut self, latent: &[u16], t: f32) -> Result<(Buf, Buf, Buf)> {
-        ensure!(
-            latent.len() == 2 * 65536 && t.is_finite(),
-            "invalid batch of latents"
-        );
+        ensure!(t.is_finite(), "invalid timestep");
         self.capture.stage("sage.patch");
-        let mut patches = vec![0u16; 2048 * 68];
-        for (i, patch) in patches.as_chunks_mut::<68>().0.iter_mut().enumerate() {
-            for (j, word) in patch[..64].iter_mut().enumerate() {
-                let row = 2 * (i / 32 % 32) + j / 2 % 2;
-                let col = 2 * (i % 32) + j % 2;
-                *word = latent[(i / 1024 * 16 + j / 4) * 4096 + row * 64 + col];
-            }
-        }
+        let patches = self.grid.patchify(latent)?;
         let patches = self.capture.upload(&self.stream, "sage.latent", &patches)?;
         self.compare("x_embedder.proj.0", &patches)?;
         let x = self.linear(&patches, "x_embedder.proj.1", 68, 2048)?;
@@ -133,18 +202,18 @@ impl Block {
         let down = self.linear(time, "final_layer.adaln_modulation.1", 2048, 256)?;
         let mut m = self.linear(&down, "final_layer.adaln_modulation.2", 256, 4096)?;
         ensure!(
-            x.len() == IMAGE && m.len() == 8192 && global.len() == 12288,
+            x.len() == self.grid.words() && m.len() == 8192 && global.len() == 12288,
             "invalid final layer"
         );
         // SAFETY: ada_b overwrites every aligned element of the exact
-        // 2048x2048 output before use. On error the stream drops it unread.
-        let mut y = unsafe { self.stream.alloc::<u16>(IMAGE)? };
+        // [2*M,2048] output before use. On error the stream drops it unread.
+        let mut y = unsafe { self.stream.alloc::<u16>(self.grid.words())? };
         let add = self.ops.load_function("add_b")?;
         let ada = self.ops.load_function("ada_b")?;
         // SAFETY: the exact first grid accesses 4096 columns per batch
         // with a 6144-element stride for global. Only m[i] changes in place.
         // The null u64 norm pointer disables its store. The normalization launch
-        // owns 2048 rows, reads two full 2048-channel vectors per batch
+        // owns M rows per branch, reads two full 2048-channel vectors per batch
         // and synchronizes its shared memory. Buffers are private, aligned
         // and kept alive by stream ordering until the final projection.
         unsafe {
@@ -164,21 +233,13 @@ impl Block {
                 .arg(&0u64) // no diagnostic norm output
                 .arg(&mut y)
                 .arg(&4096i32)
-                .launch(config(2048, 1, 1, 128))?;
+                .launch(config(2 * self.grid.tokens(), 1, 1, 128))?;
         }
         let tokens = self.linear(&y, "final_layer.linear", 2048, 64)?;
         let packed = self
             .capture
             .download(&self.stream, "sage.prediction", &tokens)?;
-        let mut out = vec![0u16; 2 * 65536];
-        for (i, patch) in packed.as_chunks::<64>().0.iter().enumerate() {
-            for (j, &word) in patch.iter().enumerate() {
-                let row = 2 * (i / 32 % 32) + j / 32;
-                let col = 2 * (i % 32) + j / 16 % 2;
-                out[(i / 1024 * 16 + j % 16) * 4096 + row * 64 + col] = word;
-            }
-        }
-        Ok(out)
+        self.grid.unpatchify(&packed)
     }
     fn weights(&self, name: &str, shape: &[usize]) -> Result<Rc<Buf>> {
         let key = if [
@@ -249,7 +310,7 @@ impl Block {
     }
     fn unary(&self, mut x: Buf, gelu: bool) -> Result<Buf> {
         ensure!(
-            x.len() == if gelu { IMAGE * 4 } else { 4096 },
+            x.len() == if gelu { self.grid.words() * 4 } else { 4096 },
             "invalid activation"
         );
         let f = self.ops.load_function("unary_b")?;
@@ -297,7 +358,7 @@ impl Block {
     }
     fn ada(&mut self, x: &Buf, m: &Buf, part: &str) -> Result<Buf> {
         ensure!(
-            x.len() == IMAGE && m.len() == 12288,
+            x.len() == self.grid.words() && m.len() == 12288,
             "invalid modulation operands"
         );
         let f = self.ops.load_function("ada_b")?;
@@ -308,14 +369,14 @@ impl Block {
         // earlier reads are possible and errors release unused allocations.
         let (mut n, mut y) = unsafe {
             let norm = if record {
-                Some(self.stream.alloc::<u16>(IMAGE)?)
+                Some(self.stream.alloc::<u16>(self.grid.words())?)
             } else {
                 None
             };
-            (norm, self.stream.alloc::<u16>(IMAGE)?)
+            (norm, self.stream.alloc::<u16>(self.grid.words())?)
         };
-        // SAFETY: one block per 2048-column row, four warps and 1024 rows
-        // per conditioning vector. Aligned nonaliasing buffers live through
+        // SAFETY: one block per 2048-column row, four warps and exactly M
+        // rows per conditioning vector. Aligned nonaliasing buffers live through
         // ordered launches. The CUDA barriers protect shared partial sums.
         unsafe {
             let _event = self.capture.begin(&self.stream, "sage.adaln")?;
@@ -328,7 +389,7 @@ impl Block {
             }
             args.arg(&mut y)
                 .arg(&6144i32)
-                .launch(config(2048, 1, 1, 128))?;
+                .launch(config(2 * self.grid.tokens(), 1, 1, 128))?;
         }
         if let Some(norm) = &n {
             self.compare(&format!("{part}.norm"), norm)?;
@@ -338,13 +399,14 @@ impl Block {
     }
     fn gate(&self, x: &mut Buf, z: &Buf, m: &Buf) -> Result<()> {
         ensure!(
-            x.len() == IMAGE && z.len() == IMAGE && m.len() == 12288,
+            x.len() == self.grid.words() && z.len() == self.grid.words() && m.len() == 12288,
             "invalid gate operands"
         );
         let f = self.ops.load_function("gate_b")?;
         let _event = self.capture.begin(&self.stream, "sage.gate_residual")?;
-        // SAFETY: each thread reads then replaces its own BF16 x[i]. Gate indices
-        // are in the last 2048 columns of each modulation. Disjoint buffers
+        // SAFETY: each thread reads then replaces its own BF16 x[i]. Each
+        // branch has M*8 full CTAs. Gate indices are in the last 2048
+        // columns of each modulation. Disjoint aligned buffers
         // belong to one stream, which orders accesses before reclamation.
         unsafe {
             self.stream
@@ -352,13 +414,13 @@ impl Block {
                 .arg(x)
                 .arg(z)
                 .arg(m)
-                .launch(config(IMAGE / 256, 1, 1, 256))?;
+                .launch(config(self.grid.words() / 256, 1, 1, 256))?;
         }
         Ok(())
     }
     fn cross_project(&mut self, input: &Buf, key: &str) -> Result<Buf> {
         let (k, length) = if key == "q" {
-            (2048, 1024)
+            (2048, self.grid.tokens())
         } else {
             (1024, 512)
         };
@@ -422,13 +484,18 @@ impl Block {
         };
         let packed = {
             let _event = self.capture.begin(&self.stream, "cublaslt.sage.qkv")?;
-            self.lt
-                .project(x, &w, [2048, 6144, 2048], Dtype::BF16, None)?
+            self.lt.project(
+                x,
+                &w,
+                [2 * self.grid.tokens(), 6144, 2048],
+                Dtype::BF16,
+                None,
+            )?
         };
         if (self.validate && self.index == 0) || self.inspect == Some(self.index) {
             let data = self.capture.download(&self.stream, "sage.trace", &packed)?;
             for (i, key) in ["q", "k", "v"].iter().enumerate() {
-                let mut values = Vec::with_capacity(IMAGE);
+                let mut values = Vec::with_capacity(self.grid.words());
                 for row in data.chunks_exact(6144) {
                     values.extend_from_slice(&row[i * 2048..(i + 1) * 2048]);
                 }
@@ -452,6 +519,7 @@ impl Block {
             self.weights("self_attn.k_norm", &[128])?.as_ref(),
             &self.table,
             &self.capture,
+            self.grid,
         )
     }
     fn attention(&mut self, x: &Buf, context: &Buf, part: &str) -> Result<Buf> {
@@ -468,7 +536,7 @@ impl Block {
             let q = self.cross_project(x, "q")?;
             if keep && let Some(kv) = &self.cross_kv[self.index] {
                 self.capture.stage("sage.cross.attention");
-                let hnd = kv.attention(&self.sage, &q, &self.capture)?;
+                let hnd = kv.attention(&self.sage, &q, &self.capture, self.grid.tokens())?;
                 return self.output_projection(hnd, part);
             }
             [
@@ -499,7 +567,8 @@ impl Block {
                 )?;
             }
         }
-        let shape = Shape::checked(2, 1024, if spatial { 1024 } else { 512 })?;
+        let m = self.grid.tokens();
+        let shape = Shape::checked(2, m, if spatial { m } else { 512 })?;
         self.capture.stage(if spatial {
             "sage.self.attention"
         } else {
@@ -519,7 +588,13 @@ impl Block {
             self.capture.stage("sage.trace");
             self.save_positive(
                 "rope",
-                &chain::transpose(&self.sage, &qkv[0], false, &self.capture)?,
+                &chain::transpose(
+                    &self.sage,
+                    &qkv[0],
+                    chain::Layout::Query,
+                    &self.capture,
+                    self.grid,
+                )?,
             )?;
         }
         self.output_projection(hnd, part)
@@ -531,7 +606,13 @@ impl Block {
         } else {
             "sage.cross.attention"
         });
-        let nhd = chain::transpose(&self.sage, &hnd, false, &self.capture)?;
+        let nhd = chain::transpose(
+            &self.sage,
+            &hnd,
+            chain::Layout::Attention,
+            &self.capture,
+            self.grid,
+        )?;
         self.compare(&format!("{part}.output_proj.in"), &nhd)?;
         self.capture.stage(if spatial {
             "sage.self.output"
@@ -548,9 +629,9 @@ impl Block {
         self.linear(&y, "mlp.layer2", 8192, 2048)
     }
     fn save_positive(&self, name: &str, buf: &Buf) -> Result<()> {
-        ensure!(buf.len() == IMAGE, "unexpected dump length");
+        ensure!(buf.len() == self.grid.words(), "unexpected dump length");
         let a = self.capture.download(&self.stream, "sage.trace", buf)?;
-        save(&self.root, name, &expand(&a[IMAGE / 2..]))
+        save(&self.root, name, &expand(&a[self.grid.words() / 2..]))
     }
     fn run(&mut self, mut x: Buf, time: &Buf, global: &Buf, context: &Buf) -> Result<Buf> {
         for part in ["self_attn", "cross_attn", "mlp"] {
@@ -587,13 +668,14 @@ impl Block {
             return Ok(x);
         }
         let values = self.stream.clone_dtoh(&x)?;
-        let data = bytes(&self.root, &key, IMAGE * 2)?;
-        let bad = values[IMAGE / 2..]
+        let branch = self.grid.words() / 2;
+        let data = bytes(&self.root, &key, branch * 4)?;
+        let bad = values[branch..]
             .iter()
             .zip(data.as_chunks::<4>().0)
             .filter(|(a, b)| (u32::from(**a) << 16) != u32::from_le_bytes(**b))
             .count();
-        println!("{key} mismatches={bad}/{}", IMAGE / 2);
+        println!("{key} mismatches={bad}/{branch}");
         self.errors += bad;
         Ok(x)
     }
@@ -613,13 +695,13 @@ pub fn validate(
 
     let mut b = create(stream, sage, root, fx.weights, true, Capture::default())?;
     let (mut x, t, global) = if predict {
-        let latent = bf(&dir, "latent", 2 * 65536)?;
+        let latent = bf(&dir, "latent", 2 * b.grid.latent())?;
         let ts = bytes(&dir, "t", 8)?;
         ensure!(ts[..4] == ts[4..], "time mismatch between CFG branches");
         b.embeds(&latent, f32::from_le_bytes(ts[..4].try_into()?))?
     } else {
         (
-            read("x_embedder", IMAGE)?,
+            read("x_embedder", b.grid.words())?,
             read("t_embedding_norm", 4096)?,
             read("global", 12288)?,
         )
@@ -633,7 +715,7 @@ pub fn validate(
     if predict {
         let out = b.final_layer(&x, &time, &global)?;
         b.errors += check(&dir, "dit.out", out.iter().copied().map(u16::to_le_bytes))?;
-        for (branch, name) in out.chunks_exact(65536).zip(["neg_pred", "pred"]) {
+        for (branch, name) in out.chunks_exact(b.grid.latent()).zip(["neg_pred", "pred"]) {
             b.errors += check(
                 root,
                 name,
@@ -658,12 +740,17 @@ fn create(
     let depth = weights
         .dense_bf16_dit_blocks()
         .context("Sage requires 28 or 40 complete dense BF16 Anima blocks")?;
+    let grid = Grid::REFERENCE;
+    let angles = norm::angles(stream)?;
+    let table = norm::table(stream, &angles, grid)?;
     Ok(Block {
         stream: stream.clone(),
         capture,
         sage: sage.clone(),
         ops,
-        table: norm::table(stream)?,
+        grid,
+        angles,
+        table,
         weights,
         merged: Default::default(),
         cache: RefCell::default(),
@@ -770,16 +857,33 @@ impl anima_tensor::SagePipeline for Pipeline {
         self.block.merged = weights;
     }
     fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()> {
+        self.prepare_image(positive, negative, 512, 512)
+    }
+    fn prepare_image(
+        &mut self,
+        positive: &[f32],
+        negative: &[f32],
+        width: usize,
+        height: usize,
+    ) -> Result<()> {
         self.block.capture.stage("sage.condition");
         self.block.cross_kv.fill_with(|| None);
         self.condition = None;
         self.step = 0;
+        let grid = Grid::checked(width, height)?;
         ensure!(
             positive.len() == 512 * 1024
                 && negative.len() == 512 * 1024
                 && positive.iter().chain(negative).all(|v| v.is_finite()),
             "expected two complete 512-row conditions"
         );
+        // Orientation matters even when the number of tokens is unchanged.
+        // Keep the previous table and its matching grid if regeneration fails.
+        if grid != self.block.grid {
+            let table = norm::table(&self.block.stream, &self.block.angles, grid)?;
+            self.block.table = table;
+            self.block.grid = grid;
+        }
         let mut words = pack(negative);
         words.extend(pack(positive));
         self.condition = Some(self.block.capture.upload(
@@ -791,8 +895,8 @@ impl anima_tensor::SagePipeline for Pipeline {
     }
     fn predict(&mut self, latent: &[f32], t: f32, trace: Option<&Path>) -> Result<[Vec<f32>; 2]> {
         ensure!(
-            latent.len() == 65536 && latent.iter().all(|x| x.is_finite()),
-            "invalid 512-square latent"
+            latent.len() == self.block.grid.latent() && latent.iter().all(|x| x.is_finite()),
+            "invalid Sage latent"
         );
         let b = &mut self.block;
         let context = self
@@ -827,11 +931,16 @@ impl anima_tensor::SagePipeline for Pipeline {
         if let Some(dir) = &b.step_dir {
             write_words(dir, "pred", &output)?;
         }
-        let (n, p) = output.split_at(65536);
+        let (n, p) = output.split_at(b.grid.latent());
         Ok([expand(p), expand(n)])
     }
     fn decode(&mut self, z: &[f32]) -> Result<Vec<f32>> {
-        self.decoder.decode(z)
+        self.decode_image(z, 512, 512)
+    }
+    fn decode_image(&mut self, z: &[f32], width: usize, height: usize) -> Result<Vec<f32>> {
+        let grid = Grid::checked(width, height)?;
+        ensure!(z.len() == grid.latent(), "invalid decoder latent");
+        self.decoder.decode(z, width, height)
     }
     fn resident_bytes(&self) -> u64 {
         let b = &self.block;
@@ -845,5 +954,51 @@ impl anima_tensor::SagePipeline for Pipeline {
             .sum();
         (weights + context + kv + super::lt::LIMIT + b.table.len() * 4) as u64
             + self.decoder.resident_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sage_patch_layout_and_bounds() -> Result<()> {
+        for (w, h) in [(0, 0), (usize::MAX, 512), (512, 768), (1040, 1040)] {
+            assert!(Grid::checked(w, h).is_err());
+        }
+        assert_eq!(Grid::checked(512, 512)?, Grid::REFERENCE);
+        for (w, h, m) in [
+            (512, 512, 1024),
+            (768, 768, 2304),
+            (1024, 1024, 4096),
+            (832, 1216, 3952),
+            (1216, 832, 3952),
+        ] {
+            let grid = Grid::checked(w, h)?;
+            assert_eq!(grid.tokens(), m);
+            assert_eq!(grid.latent(), w * h / 4);
+            assert_eq!(grid.words(), 2 * m * 2048);
+            let samples: Vec<_> = (0..2 * grid.latent())
+                .map(|i| (i ^ (i >> 16)) as u16)
+                .collect();
+            let patches = grid.patchify(&samples)?;
+            assert!(grid.patchify(&samples[1..]).is_err());
+            assert!(grid.unpatchify(&samples[1..]).is_err());
+            let mut packed = vec![0; samples.len()];
+            for (i, p) in patches.chunks_exact(68).enumerate() {
+                assert_eq!(&p[64..], &[0; 4]);
+                let first =
+                    i / m * grid.latent() + (i % m / (w / 16)) * (w / 4) + (i % (w / 16)) * 2;
+                assert_eq!(p[0], samples[first]);
+                assert_eq!(p[2], samples[first + w / 8]);
+                for c in 0..16 {
+                    for j in 0..4 {
+                        packed[i * 64 + j * 16 + c] = p[4 * c + j];
+                    }
+                }
+            }
+            assert_eq!(grid.unpatchify(&packed)?, samples);
+        }
+        Ok(())
     }
 }

@@ -227,15 +227,15 @@ impl PackedKv {
         module: &Arc<CudaModule>,
         q: &CudaSlice<u16>,
         capture: &profile::Capture,
+        m: usize,
     ) -> Result<CudaSlice<u16>> {
         let stream = q.stream();
-        // Fixed production geometry only, never dispatch this for a probe or a tail.
         const HEADS: usize = 32;
-        const M: usize = 1024;
         const N: usize = 512;
         const C: usize = HEADS * 128;
         ensure!(
-            q.len() == M * C
+            matches!(m, 1024 | 2304 | 3952 | 4096)
+                && q.len() == m * C
                 && self.ki.len() == N * C
                 && self.vf.len() == N * C
                 && self.ks.len() == HEADS * N / 16
@@ -246,13 +246,17 @@ impl PackedKv {
                 && Arc::ptr_eq(stream, self.vs.stream()),
             "cross attention cache geometry or stream mismatch"
         );
-        let mut qi = stream.alloc_zeros::<u8>(M * C)?;
-        let mut qs = stream.alloc_zeros::<f32>(HEADS * M / 4)?;
-        let mut y = stream.alloc_zeros::<u16>(M * C)?;
+        let mp = m.next_multiple_of(128);
+        let mut qi = stream.alloc_zeros::<u8>(mp * C)?;
+        let mut qs = stream.alloc_zeros::<f32>(HEADS * mp / 4)?;
+        let mut y = stream.alloc_zeros::<u16>(mp * C)?;
         let q8 = module.load_function("quant_q")?;
         let attn = module.load_function("sage_attention")?;
-        // SAFETY: The two full, unpadded HND grids are bounded by the checks
-        // above. All addresses are driver aligned. Only quant_k dereferences
+        // SAFETY: quant_q masks reads beyond m and writes to the padded mp
+        // pitch. Attention consumes that pitch, including the output of
+        // synthetic queries, against exactly 512 unpadded keys. The next
+        // layout transform discards these extra queries. All addresses are
+        // driver aligned. Only quant_k dereferences
         // the mean and centered arguments; quant_q uses no K data and its
         // two unused ABI slots carry the read-only Q address. The five input
         // arrays are immutable. Disjoint outputs are stream ordered, and
@@ -266,9 +270,9 @@ impl PackedKv {
                 .arg(&mut qs)
                 .arg(q)
                 .arg(q)
-                .arg(&(M as u32))
-                .arg(&(M as u32))
-                .launch(config(M / 4, HEADS, 1, 128))?;
+                .arg(&(m as u32))
+                .arg(&(mp as u32))
+                .launch(config(mp / 4, HEADS, 1, 128))?;
             drop(event);
             let _event = capture.begin(stream, "sage.attention")?;
             stream
@@ -282,7 +286,7 @@ impl PackedKv {
                 .arg(&mut y)
                 .arg(&(N as u32))
                 .arg(&(N as u32))
-                .launch(config(M / 64, HEADS, 1, 128))?;
+                .launch(config(mp / 64, HEADS, 1, 128))?;
         }
         Ok(y)
     }
@@ -325,7 +329,7 @@ fn execute(
     let mut vs = stream.alloc_zeros::<f32>(channels)?;
     let mean = module.load_function(match (batch, n) {
         (_, 1024) => "mean_k_1024",
-        (2, 2304 | 3952 | 4096) if reference.is_some() => "mean_k_30",
+        (2, 2304 | 3952 | 4096) => "mean_k_30",
         _ => "mean_k",
     })?;
     let q8 = module.load_function("quant_q")?;
@@ -557,9 +561,34 @@ fn generated_ptx() -> String {
     )
 }
 
+// A real Forge capture names its subdirectories "self" and "cross".
+// Use the native HND geometry for each call. The independent Python
+// verifier also checks source hashes, strides, CFG order and operator names.
+fn captured_shape(trace: &serde_json::Value) -> Result<Shape> {
+    ensure!(
+        trace["layout"] == "HND" && trace["masked"] == false && trace["causal"] == false,
+        "expected unmasked non-causal HND attention"
+    );
+    let dims = |key: &str| -> Result<[usize; 4]> {
+        Ok(serde_json::from_value(
+            trace["tensors"][key]["shape"].clone(),
+        )?)
+    };
+    let [batch, heads, m, d] = dims("q")?;
+    let [b, h, n, k] = dims("k")?;
+    ensure!(
+        (heads, d) == (16, 128)
+            && (b, h, k) == (batch, heads, d)
+            && dims("v")? == [b, h, n, k]
+            && dims("out")? == [batch, heads, m, d],
+        "unexpected Q, K, V or output geometry"
+    );
+    Shape::checked(batch, m, n)
+}
+
 /// Run the independent fixed-input diagnostic modes of the check_sage example.
 pub fn probe(path: &std::ffi::OsStr, option: Option<std::ffi::OsString>) -> Result<()> {
-    let source = generated_ptx() + &qk::long_mean();
+    let source = generated_ptx();
     if path == "--ptx" {
         print!("{source}");
         return Ok(());
@@ -617,6 +646,18 @@ pub fn probe(path: &std::ffi::OsStr, option: Option<std::ffi::OsString>) -> Resu
             },
             shape,
         )]
+    } else if root.join("manifest.json").try_exists()? {
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("manifest.json"))?)?;
+        let spatial = captured_shape(&meta["traces"]["self"])?;
+        let cross = captured_shape(&meta["traces"]["cross"])?;
+        ensure!(
+            spatial.queries == spatial.keys
+                && spatial.batch == cross.batch
+                && spatial.queries == cross.queries,
+            "inconsistent attention capture"
+        );
+        vec![("self", spatial), ("cross", cross)]
     } else {
         vec![
             ("self", Shape::checked(2, 1024, 1024)?),
@@ -667,6 +708,20 @@ mod tests {
                 words[0]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn captured_shape_keeps_real_query_and_key_lengths() -> Result<()> {
+        let mut trace = serde_json::json!({
+        "layout":"HND","causal":false,"masked":false,"tensors":{
+            "q":{"shape":[2,16,3952,128]},"out":{"shape":[2,16,3952,128]},
+            "k":{"shape":[2,16,512,128]},"v":{"shape":[2,16,512,128]}
+        }});
+        let shape = captured_shape(&trace)?;
+        assert_eq!((shape.batch, shape.queries, shape.keys), (2, 3952, 512));
+        trace["tensors"]["out"]["shape"][2] = 3968.into();
+        assert!(captured_shape(&trace).is_err());
         Ok(())
     }
 

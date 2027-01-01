@@ -6,6 +6,8 @@ three model hashes to a precision_bench config from the same installation.
 Offline LoRA captures require --dispatch --block-inputs and ordered file
 digests. The validated profile covers all ten dense projections per block.
 Each run covers one DiT depth. --dit-blocks can pin it in advance.
+The default scope remains 512x512. --large is an independent, explicit
+Sage experiment on the standard 28-block model with Forge --dispatch.
 """
 
 import argparse
@@ -32,6 +34,7 @@ from precision_bench import SOLVERS, check_sage_forge, check_sage_native, sha256
 
 
 DIT_PARAMETERS = {28: 1_956_405_248, 40: 2_786_883_584}
+LARGE_RESOLUTIONS = ((768, 768), (1024, 1024), (832, 1216), (1216, 832))
 
 
 def tensor_directory(path, widths):
@@ -256,9 +259,11 @@ def model_depth(meta):
 
 def stage_shapes(meta, depth):
     """Derive the entire root inventory independently of the manifest's block and step keys."""
-    latent = [1, 16, 1, 64, 64]
-    expected = dict(noise=latent, pred=latent, neg_pred=latent, rope=[1, 1024, 16, 128],
-                    attn=[1, 1024, 2048], vae=[512, 512, 3], rgb=[512, 512, 3])
+    h, w = meta["args"]["height"], meta["args"]["width"]
+    latent = [1, 16, 1, h // 8, w // 8]
+    tokens = (h // 16) * (w // 16)
+    expected = dict(noise=latent, pred=latent, neg_pred=latent, rope=[1, tokens, 16, 128],
+                    attn=[1, tokens, 2048], vae=[h, w, 3], rgb=[h, w, 3])
     for prefix in ("", "neg_"):
         for key in ("qwen_ids", "t5_ids"):
             name = prefix + key
@@ -268,29 +273,42 @@ def stage_shapes(meta, depth):
             expected[name] = [1, ids[1]]
         expected[prefix + "text"] = [1, expected[prefix + "qwen_ids"][1], 1024]
         expected[prefix + "cond"] = [1, 512, 1024]
-    expected.update({f"block{i}": [1, 1, 32, 32, 2048] for i in range(depth)})
+    expected.update({f"block{i}": [1, 1, h // 16, w // 16, 2048] for i in range(depth)})
     expected.update({f"step{i+1}": latent for i in range(meta["args"]["steps"])})
     exact("root stages and shapes", meta["shapes"], expected)
 
 
-def command(exe, folder, meta, attention="sage"):
+def command(exe, folder, meta, attention="sage", *, large=False):
     if attention not in ("auto", "sage"):
         raise ValueError("Sage validation requires --attention auto or sage")
     check_sage_forge(meta)
     a = meta["args"]
     lora_specs(meta)
-    if ((a["width"], a["height"]) != (512, 512) or a["serial"] is not False
+    size = a["width"], a["height"]
+    if any(type(v) is not int for v in size):
+        raise ValueError("Expected integer image dimensions")
+    if large:
+        if (size not in LARGE_RESOLUTIONS or attention != "sage" or a["lora"]
+                or (a["steps"], a["sampler"], a["scheduler"], a["cfg"], a["shift"]) !=
+                   (12, "dpmpp-2m", "normal", 4., 1.) or a.get("dispatch") is not True):
+            raise ValueError("--large requires a supported large resolution, --attention sage, Forge --dispatch, "
+                             "12-step DPM++ 2M Normal, CFG 4, shift 1 and no LoRA")
+        models = Path(a["forge"]) / "models"
+        exact("standard Forge model paths", meta["models"], [str((models / f).resolve()) for f in forge_bench.FILES])
+    elif size != (512, 512):
+        raise ValueError("Expected 512x512. Use --large for the separate Sage experiment")
+    if (a["serial"] is not False
             or not math.isfinite(a["cfg"]) or a["cfg"] <= 1
             or type(a["steps"]) is not int or not 1 <= a["steps"] <= 1000
             or type(a["seed"]) is not int or not 0 <= a["seed"] < 2**32):
-        raise ValueError("Expected 512x512, CPU seed and batched CFG > 1")
+        raise ValueError("Expected supported step count, CPU seed and batched CFG > 1")
     solver = a["sampler"]
     if solver not in SOLVERS or a["scheduler"] != SOLVERS[solver]:
         raise ValueError("Unsupported sampler/scheduler pair")
     name, scheduler, function = forge_bench.SOLVERS[solver]
     exact("sampler function", meta["sampler_function"], function or "sample_euler")
     expected = (f"Steps: {a['steps']}, Sampler: {name}, Schedule type: {scheduler}, "
-                f"CFG scale: {a['cfg']}, Seed: {a['seed']}, Size: 512x512,")
+                f"CFG scale: {a['cfg']}, Seed: {a['seed']}, Size: {a['width']}x{a['height']},")
     if expected not in meta["infotext"].splitlines()[-1] or f"RNG: CPU, Shift: {a['shift']}," not in meta["infotext"]:
         raise ValueError("Sampling parameters disagree with Forge infotext")
     argv, batch = matrix.launch(exe, "cuda", folder, meta)
@@ -325,21 +343,22 @@ def source_checks(ref, meta, depth=None):
         if not path.is_relative_to(forge) or sha256(path) != digest:
             raise ValueError(f"Different Forge source: {key}")
     layers, layer_sha = read(ref / "diag/layers.json")
-    latent = ["bfloat16", 2, 16, 1, 64, 64]
+    h, w = meta["args"]["height"], meta["args"]["width"]
+    latent = ["bfloat16", 2, 16, 1, h // 8, w // 8]
     exact("DiT input", layers["dit"]["inputs"], [latent, ["float32", 2]])
     exact("DiT output", layers["dit"]["outputs"], latent)
     exact("context", layers["dit"]["kwargs"]["context"], ["bfloat16", 2, 1, 512, 1024])
     if depth is not None:
         outputs = {k: v["outputs"] for k, v in layers.items() if k.startswith("dit.blocks.") and k.count(".") == 2}
         exact("Forge block layers", outputs,
-              {f"dit.blocks.{i}": ["bfloat16", 2, 1, 32, 32, 2048] for i in range(depth)})
+              {f"dit.blocks.{i}": ["bfloat16", 2, 1, h // 16, w // 16, 2048] for i in range(depth)})
         if meta["args"]["lora"]:
             for i in range(depth):
                 for name, shape in PROJECTIONS.items():
                     key = f"dit.blocks.{i}.{name}"
                     exact(f"merged {key} dtype and shape", layers[key]["weight"], ["bfloat16", *shape])
-    exact("VAE input", layers["vae.decoder"]["inputs"], [["bfloat16", 1, 16, 1, 64, 64]])
-    exact("VAE output", layers["vae.decoder"]["outputs"], [["bfloat16", 1, 3, 1, 512, 512]])
+    exact("VAE input", layers["vae.decoder"]["inputs"], [["bfloat16", 1, 16, 1, h // 8, w // 8]])
+    exact("VAE output", layers["vae.decoder"]["outputs"], [["bfloat16", 1, 3, 1, h, w]])
     return layer_sha
 
 
@@ -373,9 +392,35 @@ def fingerprints(ref, meta):
     extra = []
     if meta["args"]["lora"]:
         extra = ["diag/calls.json", *(f"diag/dit.blocks.0.{name}.weight.bin" for name in PROJECTIONS)]
+    elif (meta["args"]["width"], meta["args"]["height"]) in LARGE_RESOLUTIONS:
+        extra = ["diag/calls.json"]
     return {name: sha256(ref / name) for name in
             ("manifest.json", "results.json", "environment.json", "diag/layers.json", "result.png",
              *extra, *(k + ".bin" for k in meta["shapes"]))}
+
+
+def large_dispatch(ref, meta, depth):
+    """The Forge dispatch hook counts the first and last denoising steps together."""
+    a = meta["args"]
+    exact("large model depth", depth, 28)
+    exact("large dispatch capture", a.get("dispatch"), True)
+    rows, digest = read(ref / "diag/calls.json")
+    queries = (a["width"] // 16) * (a["height"] // 16)
+    calls = [r for r in rows if r["op"].startswith("sageattention_qattn_")]
+    expected = {}
+    for kind, keys in (("self_attn", queries), ("cross_attn", 512)):
+        specs = probe_sage.specs(2, queries, keys)
+        names = ("q_int8", "k_int8", "v_fp8", "out", "q_scale", "k_scale", "v_scale")
+        inputs = [[specs[key][0], *specs[key][1]] for key in names]
+        for i in range(depth):
+            path = f"dit.blocks.{i}.{kind}"
+            expected[path] = dict(path=path, op=probe_sage.KERNEL, inputs=inputs,
+                                  outputs=["float32", 0], count=2)
+    exact("SM89 dispatch paths", sorted(r["path"] for r in calls), sorted(expected))
+    for row in calls:
+        exact(f"SM89 dispatch {row['path']}", row, expected[row["path"]])
+    return dict(kernel=probe_sage.KERNEL, queries=queries, calls=sum(r["count"] for r in calls),
+                observed_steps=[1, a["steps"]], sha256=digest)
 
 
 def preflight(ref, meta, benchmark, cache):
@@ -398,15 +443,43 @@ def preflight(ref, meta, benchmark, cache):
     exact("root stage files", sorted(p.stem for p in ref.glob("*.bin")), sorted(meta["shapes"]))
     hashes = fingerprints(ref, meta)
     exact("layer digest", hashes["diag/layers.json"], layers)
+    if (meta["args"]["width"], meta["args"]["height"]) in LARGE_RESOLUTIONS:
+        checks["dispatch"] = large_dispatch(ref, meta, depth)
+        exact("dispatch digest", hashes["diag/calls.json"], checks["dispatch"]["sha256"])
     return dict(checks, dit_blocks=depth, model_sha256=models, files_sha256=hashes)
 
 
-def check_cli(stats, meta, depth=None):
+def check_large_cli(stats, meta, depth):
+    # The paired timing validator deliberately requires 512x512. This separate
+    # experimental profile must authenticate the actual width and height.
+    w, h = meta["args"]["width"], meta["args"]["height"]
+    if (w, h) not in LARGE_RESOLUTIONS or depth != 28:
+        raise ValueError("Expected a standard 28-block large resolution experiment")
+    plan = stats["precision"]
+    expected = dict(mode="auto", sage=True, accelerated_bf16=True, dit_blocks=28, dit="bf16",
+                    source_text_weights=True, text="fp32-dense", residual="bf16", sampler="fp32",
+                    quantized=False, resolution=[w, h], condition_rows=512, fallback=None)
+    for key, value in expected.items():
+        if key not in plan:
+            raise ValueError(f"Missing large Sage {key}")
+        exact(f"large Sage {key}", plan[key], value)
+    for key, markers in (("attention", ("SageAttention", "SM89", "INT8", "E4M3FN")),
+                         ("gemm", ("cuBLASLt", "BF16", "FP32")),
+                         ("vae", ("BF16", "FP32")), ("vae_attention", ("BF16", "FP32"))):
+        if not isinstance(plan.get(key), str) or any(marker not in plan[key] for marker in markers):
+            raise ValueError(f"Unexpected CUDA Sage {key} kernel")
+    exact("large Sage memory", stats["memory"], "High")
+
+
+def check_cli(stats, meta, depth=None, *, large=False):
     if depth is None:
         depth = model_depth(meta)
     exact("Sage backend", stats["backend"], "cuda")
     exact("active Sage route", stats["precision"].get("sage"), True)
-    check_sage_native(stats["precision"], [stats])
+    if large:
+        check_large_cli(stats, meta, depth)
+    else:
+        check_sage_native(stats["precision"], [stats])
     if depth != 28 or "dit_blocks" in stats["precision"]:
         exact("CLI dit_blocks", stats["precision"].get("dit_blocks"), depth)
     pairs = lora_specs(meta)
@@ -439,7 +512,8 @@ def run_case(args, ref, folder, config, benchmark, cache, expected_depth=None):
         meta, digest = read(ref / "manifest.json")
         job["manifest_sha256"] = digest
         json.dumps(meta, allow_nan=False)
-        argv = command(args.exe, folder, meta, config["attention"])
+        large = config.get("large", False)
+        argv = command(args.exe, folder, meta, config["attention"], large=large)
         job.update(args=meta["args"], forge_precision=meta["precision"],
                    forge_attention=meta["attention"], sm=meta["sm"])
         checks = preflight(ref, meta, benchmark, cache)
@@ -461,7 +535,7 @@ def run_case(args, ref, folder, config, benchmark, cache, expected_depth=None):
                 stdout = folder / "stdout.jsonl"
                 if stdout.is_file():
                     exact("CLI output", read(stdout)[0], stats)  # Also reject duplicate JSON fields.
-                check_cli(stats, meta, depth)
+                check_cli(stats, meta, depth, large=large)
             except Exception as exc:
                 errors.append(f"CLI: {exc}")
             # Preserve every failed or missing stage, even for a partial CLI trace.
@@ -488,12 +562,19 @@ def run(args):
     limits, limits_sha = read(matrix.LIMITS)
     benchmark, config_sha = read(args.benchmark_config) if args.benchmark_config else (None, None)
     depth = getattr(args, "dit_blocks", None)
+    large = getattr(args, "large", False)
+    if large:
+        if depth not in (None, 28) or args.attention != "sage":
+            raise ValueError("--large requires --attention sage and the 28-block model")
+        depth = 28
     config = dict(backend="cuda", precision="auto", attention=args.attention, memory="high",
                   requested_dit_blocks=depth,
                   verify_only=args.verify_only, references=list(map(str, refs)),
                   limits=limits, limits_sha256=limits_sha, benchmark_config_sha256=config_sha,
                   benchmark_config=str(args.benchmark_config) if benchmark else None,
                   model_digest_source="benchmark config" if benchmark else "current files only")
+    if large:
+        config["large"] = True
     if not args.verify_only:
         config.update(exe=str(args.exe), exe_sha256=sha256(args.exe),
                       inputs=str(args.inputs), inputs_sha256=sha256(args.inputs))
@@ -512,8 +593,10 @@ def run(args):
     jobs, cache = [], {}
     with ((args.out / "summary.jsonl").open("x", encoding="utf-8") as log,
           (args.out / "metrics.csv").open("x", encoding="utf-8", newline="") as out):
+        dimensions = ["width", "height"] if large else []
         table = csv.DictWriter(out, fieldnames=["index", "case", "seed", "sampler", "passed", "stage",
-                               "stage_passed", "exact", *matrix.METRICS, "errors", "case_errors", "dit_blocks"],
+                               "stage_passed", "exact", *matrix.METRICS, "errors", "case_errors", "dit_blocks",
+                               *dimensions],
                                lineterminator="\n")
         table.writeheader()
         for index, ref in enumerate(refs, 1):
@@ -529,6 +612,7 @@ def run(args):
             a = job.get("args", {})
             for row in rows or [{}]:
                 table.writerow(dict(index=index, case=ref.name, seed=a.get("seed"), sampler=a.get("sampler"),
+                                    **{d: a.get(d) for d in dimensions},
                                     passed=job["passed"], stage=row.get("stage"),
                                     stage_passed=not row["errors"] if row else None, exact=row.get("exact"),
                                     **row.get("metrics", {}), errors=" | ".join(row.get("errors", [])),
@@ -554,6 +638,9 @@ def main():
                    help="Require one depth. By default the first valid checkpoint determines it.")
     p.add_argument("--attention", choices=("auto", "sage"), default="sage",
                    help="Both modes require the actual CUDA SM89 Sage pipeline, including auto")
+    p.add_argument("--large", action="store_true",
+                   help="Separate --attention sage experiment on 768x768, 1024x1024, 832x1216 or 1216x832. "
+                        "Use Forge --dispatch, standard 28 blocks and 12-step DPM++ 2M Normal.")
     p.add_argument("--verify-only", action="store_true", help="Check references only, CPU, no Rust commands")
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()

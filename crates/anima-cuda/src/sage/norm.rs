@@ -1,5 +1,6 @@
-//! First-block image Q/K in the 512² SM89 probe. Each warp normalizes
-//! one 128-channel head, rotates split halves and writes Sage's HND layout.
+//! Each warp normalizes one 128-channel head, rotates split halves and
+//! writes Sage's unpadded HND input layout.
+use super::block::Grid;
 #[cfg(not(anima_embedded_ptx))]
 use crate::source;
 use anyhow::Result;
@@ -9,19 +10,25 @@ use std::{fmt::Write, sync::Arc};
 
 /// Same 44/42/42 split and frequency rounding as the model's spatial_phases.
 /// One frame has zero temporal phase. Each table row is [cos(64), sin(64)].
-pub fn table(stream: &Arc<CudaStream>) -> Result<CudaSlice<f32>> {
+fn phases(grid: Grid) -> Vec<f32> {
     let half = |x| f16::from_f32(x).to_f32();
     let theta = 10000. * 4f32.powf(42. / 40.);
     let freq =
         std::array::from_fn::<_, 21, _>(|j| half(1. / half(theta.powf(half(j as f32 / 21.)))));
-    let mut phases = vec![0.; 1024 * 64];
+    let mut phases = vec![0.; grid.tokens() * 64];
     for (index, row) in phases.as_chunks_mut::<64>().0.iter_mut().enumerate() {
-        for (start, pos) in [(22, index / 32), (43, index % 32)] {
+        for (start, pos) in [(22, index / grid.cols()), (43, index % grid.cols())] {
             for (j, &f) in freq.iter().enumerate() {
                 row[start + j] = pos as f32 * f;
             }
         }
     }
+    phases
+}
+
+// Hold the function (and its owning module) for the lifetime of a pipeline.
+// Changing the image dimensions should not recompile the backend kernels.
+pub(super) fn angles(stream: &Arc<CudaStream>) -> Result<CudaFunction> {
     // Reuse the CUDA backend's image_angles on this same stream. Host
     // sin_cos perturbs values near BF16 rounding boundaries in RoPE.
     #[cfg(anima_embedded_ptx)]
@@ -35,44 +42,54 @@ pub fn table(stream: &Arc<CudaStream>) -> Result<CudaSlice<f32>> {
         },
     )?;
     let module = stream.context().load_module(ptx)?;
-    let f = module.load_function("image_angles")?;
+    Ok(module.load_function("image_angles")?)
+}
+
+pub(super) fn table(
+    stream: &Arc<CudaStream>,
+    f: &CudaFunction,
+    grid: Grid,
+) -> Result<CudaSlice<f32>> {
+    let phases = phases(grid);
+    let n = phases.len();
     let input = stream.clone_htod(&phases)?;
-    let mut out = stream.alloc_zeros(1024 * 128)?;
-    // SAFETY: the 65536 threads read one FP32 phase and write two
+    let mut out = stream.alloc_zeros(grid.tokens() * 128)?;
+    // SAFETY: n <= 4096 * 64. Each active thread reads one phase and writes two
     // non-overlapping aligned entries per lane, one in each half row.
     // All buffers share the stream, synchronized before dropping the module.
     unsafe {
         stream
-            .launch_builder(&f)
+            .launch_builder(f)
             .arg(&input)
             .arg(&mut out)
-            .arg(&65536i32)
-            .launch(LaunchConfig::for_num_elems(65536))?;
+            .arg(&(n as i32))
+            .launch(LaunchConfig::for_num_elems(n as u32))?;
     }
     stream.synchronize()?;
     Ok(out)
 }
 
-/// Grid (4096, B, 1), block (128, 1, 1). Four disjoint, naturally aligned
-/// buffers: BF16 [B,1024,3,16,128], BF16 [128], FP32 [1024,128] from table(),
-/// BF16 [B,16,1024,128]. The probe launches once for Q and once for K.
+/// Grid (4*M, B, 1), block (128, 1, 1). Four disjoint, naturally aligned
+/// buffers: BF16 [B,M,3,16,128], BF16 [128], FP32 [M,128] from table(),
+/// BF16 [B,16,M,128]. Launch once for Q and once for K.
 pub fn ptx() -> String {
     let mut code = String::from(
         r#"
 .visible .entry sage_norm(
     .param .u64 input, .param .u64 weight,
-    .param .u64 table, .param .u64 output, .param .u32 offset
+    .param .u64 table, .param .u64 output, .param .u32 offset, .param .u32 tokens
 )
 .reqntid 128, 1, 1
 {
     .reg .b64 %in,%w,%trig,%out;
-    .reg .u32 %b,%thread,%lane,%row,%head,%token,%index;
+    .reg .u32 %b,%thread,%lane,%row,%head,%token,%index,%m;
     .reg .b16 %zero,%h<4>,%wh<4>;
     .reg .f32 %x<4>,%scale<4>,%sum,%tmp,%inv,%c,%s,%a,%z;
     ld.param.u64 %in,[input];
     ld.param.u64 %w,[weight];
     ld.param.u64 %trig,[table];
     ld.param.u64 %out,[output];
+    ld.param.u32 %m,[tokens];
     mov.u32 %b,%ctaid.y;
     mov.u32 %thread,%tid.x;
     mov.u32 %row,%ctaid.x;
@@ -81,7 +98,8 @@ pub fn ptx() -> String {
     mad.lo.u32 %row,%row,4,%thread;
     and.b32 %head,%row,15;
     shr.u32 %token,%row,4;
-    mad.lo.u32 %index,%b,16384,%row;
+    mad.lo.u32 %index,%b,%m,%token;
+    mad.lo.u32 %index,%index,16,%head;
     mad.lo.u32 %index,%index,128,%lane;
     shr.u32 %thread,%index,11;
     mad.lo.u32 %index,%thread,4096,%index;
@@ -92,7 +110,7 @@ pub fn ptx() -> String {
     mad.lo.u32 %index,%token,128,%lane;
     mad.wide.u32 %trig,%index,4,%trig;
     mad.lo.u32 %index,%b,16,%head;
-    mad.lo.u32 %index,%index,1024,%token;
+    mad.lo.u32 %index,%index,%m,%token;
     mad.lo.u32 %index,%index,128,%lane;
     mad.wide.u32 %out,%index,2,%out;
     mov.b16 %zero,0;
@@ -161,4 +179,24 @@ pub fn ptx() -> String {
     }
     code.push_str("    ret;\n}\n");
     code
+}
+
+#[test]
+fn sage_rope_orientation() -> Result<()> {
+    let portrait = Grid::checked(832, 1216)?;
+    let landscape = Grid::checked(1216, 832)?;
+    assert_ne!(portrait, landscape);
+    for grid in [portrait, landscape] {
+        let a = phases(grid);
+        assert_eq!(a.len(), 3952 * 64);
+        let row = &a[52 * 64..53 * 64];
+        assert_eq!(&row[..22], &[0.; 22]);
+        let coords = if grid == portrait {
+            (1., 0.)
+        } else {
+            (0., 52.)
+        };
+        assert_eq!((row[22], row[43]), coords);
+    }
+    Ok(())
 }

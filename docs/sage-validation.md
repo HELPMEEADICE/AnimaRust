@@ -107,3 +107,23 @@ foreach ($name in 'bf16-block-01','bf16-euler-01','bf16-euler-a-01') {
 }
 Remove-Item Env:ANIMA_SAGE_TRACE
 ```
+
+## A64 标准版大尺寸自由采样
+
+在 A62 开发包之后，显式 `--attention sage` 新增四种尺寸。标准版、12 步 DPM++ 2M / Normal、seed 1234、CPU RNG、合批 CFG 4、shift 1、无 LoRA。高显存 SM89，文本按源权重升至 FP32，BF16 DiT 和 VAE，原生 SageAttention2。各尺寸在 Forge 独立运行并用 Torch Dispatch 检查首尾两个时间步的全部 28 层，每组 112 个 INT8 QK / FP8 V 调用。每个参考也保存首步第一块的原始双分支数据。CLI 只用请求参数和种子生成，不读取中间参考张量。
+
+| 宽×高 | 真实 / 补齐查询行 | 达标 | 逐字节一致 | VAE 相对 RMSE | RGB 最大差 | PSNR dB | SSIM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 768×768 | 2304 / 2304 | 55 | 53 | 0.003969 | 29 | 55.024 | 0.998802 |
+| 1024×1024 | 4096 / 4096 | 55 | 55 | 0 | 0 | ∞ | 1 |
+| 832×1216 | 3952 / 3968 | 55 | 53 | 0.002919 | 14 | 57.698 | 0.999302 |
+| 1216×832 | 3952 / 3968 | 55 | 53 | 0.003887 | 30 | 55.444 | 0.999343 |
+
+每条轨迹的词元、文本、条件、初始噪声、RoPE、注意力、28 层、双分支预测和 12 步 latent 全等。其余六项都在 VAE 与 RGB。实卡缓存测试另用两步请求在同一引擎切换 512²、竖图、横图、竖图、768²、1024²、512²，中途拒绝相同面积的非法尺寸，并用新引擎复验横图。转置丢弃补齐行及零值 V 测试通过。
+
+原始输入和输出位于 `artifacts/mp/large/bf16-{宽}x{高}-01` 与 `sage-matrix-large-a64`。数据表 SHA256 为 `904baab859b894dd2a0654168cde0841aab90d973203bb50f564de220c4cb7d5`，程序为 `anima-cli-a64.exe`。本轮有诊断开销，不能作为整图计时。此处只覆盖标准版单一采样配置。复现时为每次测试指定新目录。
+
+```powershell
+& $py -I -B tools/forge_precision.py --forge $forge --out $ref --profile default --solver dpmpp-2m --steps 12 --seed 1234 --shift 1 --width 768 --height 768 --dispatch --sage --block-inputs
+& $py -I -B tools/sage_matrix.py --large --dit-blocks 28 --attention sage --benchmark-config $config --exe $cli --inputs $inputs --references $ref --out $fresh
+```

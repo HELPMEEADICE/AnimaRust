@@ -373,6 +373,131 @@ class SageMatrixTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sage.stage_shapes(dict(self.meta, shapes=wrong), 40)
 
+    def large_meta(self, w, h):
+        paths = [str(Path(self.meta["args"]["forge"]) / "models" / f) for f in sage.forge_bench.FILES]
+        a = dict(self.meta["args"], width=w, height=h, steps=12, sampler="dpmpp-2m", scheduler="normal",
+                 dispatch=True, model=paths[0], text_encoder=paths[1], vae=paths[2])
+        info = (f"lake\nNegative prompt: rain\nSteps: 12, Sampler: DPM++ 2M, Schedule type: Normal, "
+                f"CFG scale: 4.0, Seed: 7, Size: {w}x{h}, RNG: CPU, Shift: 1.0, Version: test")
+        latent = [1, 16, 1, h // 8, w // 8]
+        shapes = self.shapes(28)
+        shapes.update(noise=latent, pred=latent, neg_pred=latent, attn=[1, w*h//256, 2048],
+                      rope=[1, w*h//256, 16, 128], vae=[h, w, 3], rgb=[h, w, 3])
+        shapes.update({f"block{i}": [1, 1, h//16, w//16, 2048] for i in range(28)})
+        shapes.update({f"step{i+1}": latent for i in range(12)})
+        return dict(self.meta, args=a, precision=self.counts(28), models=paths, infotext=info,
+                    sampler_function="sample_dpmpp_2m", shapes=shapes, cfg_batches=[[1, 0]] * 12)
+
+    @staticmethod
+    def dispatch_rows(n):
+        rows = []
+        for i in range(28):
+            for stage, m in (("self_attn", n), ("cross_attn", 512)):
+                padded = (m + 63) // 64 * 64
+                inputs = [["int8", 2, 16, n, 128], ["int8", 2, 16, m, 128],
+                          ["float8_e4m3fn", 2, 16, 128, padded], ["bfloat16", 2, 16, n, 128],
+                          ["float32", 2, 16, (n+127)//128*32], ["float32", 2, 16, padded//16],
+                          ["float32", 2, 16, 128]]
+                rows.append(dict(path=f"dit.blocks.{i}.{stage}", op=sage.probe_sage.KERNEL, count=2,
+                                 inputs=inputs, outputs=["float32", 0]))
+        return rows
+
+    def test_large_geometries_require_explicit_sage_and_full_plan(self):
+        for w, h, n in ((768, 768, 2304), (1024, 1024, 4096), (832, 1216, 3952), (1216, 832, 3952)):
+            meta = self.large_meta(w, h)
+            with self.assertRaisesRegex(ValueError, "512x512"):
+                sage.command(self.exe, self.ref, meta)
+            argv = sage.command(self.exe, self.ref, meta, large=True)
+            for flag, value in (("--width", str(w)), ("--height", str(h)), ("--attention", "sage")):
+                self.assertEqual(argv[argv.index(flag) + 1], value)
+            sage.stage_shapes(meta, 28)
+            self.assertEqual(len(meta["shapes"]), 55)
+            data = self.ref / "diag/calls.json"
+            data.write_text(json.dumps(self.dispatch_rows(n)), encoding="utf-8")
+            audit = sage.large_dispatch(self.ref, meta, 28)
+            self.assertEqual((audit["calls"], audit["queries"]), (112, n))
+            plan = dict(self.plan, dit_blocks=28, resolution=[w, h])
+            stats = dict(self.stats, precision=plan, steps_s=[1.] * 12)
+            sage.check_cli(stats, meta, 28, large=True)
+            with self.assertRaises(ValueError):
+                sage.check_cli(stats, meta, 28)
+            for change in (dict(sage=False), dict(resolution=[512, 512]), dict(memory="Low"),
+                           dict(dit_blocks=40), dict(vae="fp16"), dict(fallback="other"), dict(quantized=True),
+                           dict(condition_rows=n), dict(attention="FP16"), dict(gemm="cuBLASLite")):
+                bad = (dict(stats, **change) if "memory" in change else
+                       dict(stats, precision=dict(plan, **change)))
+                with self.subTest(change=change, size=(w, h)), self.assertRaises(ValueError):
+                    sage.check_cli(bad, meta, 28, large=True)
+
+    def test_large_rejects_wrong_workload_and_missing_or_unpadded_dispatch(self):
+        meta = self.large_meta(832, 1216)
+        with self.assertRaises(ValueError):
+            sage.command(self.exe, self.ref, meta, "auto", large=True)
+        for w, h in ((512, 512), (768, 1024), (1024, 1008)):
+            with self.assertRaises(ValueError):
+                sage.command(self.exe, self.ref, self.large_meta(w, h), large=True)
+        for change in (dict(dispatch=False), dict(steps=20), dict(sampler="euler"), dict(cfg=3),
+                       dict(scheduler="uniform"), dict(shift=3.), dict(lora=["adapter"])):
+            with patch.dict(meta["args"], change), self.assertRaises(ValueError):
+                sage.command(self.exe, self.ref, meta, large=True)
+        with self.assertRaisesRegex(ValueError, "standard Forge model"):
+            sage.command(self.exe, self.ref, dict(meta, models=self.meta["models"]), large=True)
+        flipped = self.large_meta(1216, 832)
+        for key in ("step12", "noise", "block27", "rgb", "vae"):
+            with patch.dict(meta["shapes"], {key: flipped["shapes"][key]}), self.assertRaises(ValueError):
+                sage.stage_shapes(meta, 28)
+        stats = dict(self.stats, steps_s=[1.] * 12, precision=dict(self.plan, dit_blocks=28, resolution=[1216, 832]))
+        with self.assertRaisesRegex(ValueError, "resolution"):
+            sage.check_cli(stats, meta, 28, large=True)
+        rows = self.dispatch_rows(3952)
+        wrong = self.dispatch_rows(3952)[0]
+        wrong["inputs"][2][-1] = 3952  # V must be padded to 3968.
+        for bad in (rows[:-1], rows + [rows[0]], [wrong, *rows[1:]],
+                    [dict(rows[0], count=1), *rows[1:]], [dict(rows[0], op="sdpa"), *rows[1:]]):
+            (self.ref / "diag/calls.json").write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "SM89 dispatch"):
+                sage.large_dispatch(self.ref, meta, 28)
+
+    def test_large_reference_only_validates_55_nodes_and_real_layer_geometry(self):
+        meta = self.large_meta(832, 1216)
+        for f in meta["models"]:
+            Path(f).parent.mkdir(parents=True, exist_ok=True)
+            Path(f).write_bytes(b"fixture")
+        env = {name: meta[name] for name in self.env}
+        for name, data in (("environment.json", env), ("manifest.json", meta),
+                           ("results.json", dict(meta, process_seconds=3.)),
+                           ("diag/calls.json", self.dispatch_rows(3952))):
+            (self.ref / name).write_text(json.dumps(data), encoding="utf-8")
+        for name in meta["shapes"]:
+            (self.ref / (name + ".bin")).touch()
+        path = self.ref / "diag/layers.json"
+        layers = json.loads(path.read_bytes())
+        latent = ["bfloat16", 2, 16, 1, 152, 104]
+        layers["dit"].update(inputs=[latent, ["float32", 2]], outputs=latent)
+        layers["vae.decoder"].update(inputs=[["bfloat16", 1, 16, 1, 152, 104]],
+                                     outputs=[["bfloat16", 1, 3, 1, 1216, 832]])
+        layers.update({f"dit.blocks.{i}": dict(outputs=["bfloat16", 2, 1, 76, 52, 2048]) for i in range(28)})
+        path.write_text(json.dumps(layers), encoding="utf-8")
+        self.args.large, self.args.verify_only, self.args.benchmark_config = True, True, None
+        for bad in (dict(attention="auto"), dict(dit_blocks=40)):
+            with patch.dict(vars(self.args), bad), self.assertRaises(ValueError):
+                sage.run(self.args)
+        with (patch.object(sage, "bf16_shapes", side_effect=self.weights(28)),
+              patch.object(sage.matrix, "verify", return_value={"nodes": 55}),
+              patch.object(sage.matrix, "execute") as child, redirect_stdout(StringIO())):
+            self.assertEqual(sage.run(self.args), 0)
+            child.assert_not_called()
+        report = json.loads((self.args.out / "report.json").read_bytes())
+        self.assertTrue(report["config"]["large"])
+        self.assertEqual(report["dit_blocks"], 28)
+        checks = report["jobs"][0]["checks"]
+        self.assertEqual(checks["nodes"], 55)
+        self.assertEqual(checks["dispatch"]["sha256"], checks["files_sha256"]["diag/calls.json"])
+        layers["vae.decoder"]["outputs"][0][-2:] = [832, 1216]
+        path.write_text(json.dumps(layers), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "VAE output"):
+            sage.source_checks(self.ref, meta, 28)
+
     def test_40_block_preflight_checks_worker_layers_count_and_files(self):
         # The tensor reader and model payloads are separate checks. Only test the
         # inventories here, without creating multi-gigabyte mock model files.

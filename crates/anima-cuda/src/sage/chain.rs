@@ -1,6 +1,7 @@
 //! First self-attention from a single fixed BF16 input to the output projection.
 //! Checks run after the last projection, with no reference tensor reinjection.
 use super::{
+    block::Grid,
     config,
     lt::{Dtype, Session},
     norm,
@@ -42,14 +43,21 @@ impl<'a> Chain<'a> {
             &self.packed,
             &qw,
             &kw,
-            &norm::table(stream)?,
+            &norm::table(stream, &norm::angles(stream)?, Grid::REFERENCE)?,
             &Capture::default(),
+            Grid::REFERENCE,
         )
     }
 
     pub fn finish(&mut self, module: &Arc<CudaModule>, output: &CudaSlice<u16>) -> Result<usize> {
         let stream = self.packed.stream();
-        let nhd = transpose(module, output, false, &Capture::default())?;
+        let nhd = transpose(
+            module,
+            output,
+            Layout::Attention,
+            &Capture::default(),
+            Grid::REFERENCE,
+        )?;
         let w = stream.clone_htod(&self.trace.weight("self_attn.output_proj", &[2048, 2048])?)?;
         let projected = self
             .lt
@@ -93,20 +101,21 @@ impl<'a> Chain<'a> {
     }
 }
 
-pub fn inputs(
+pub(super) fn inputs(
     module: &Arc<CudaModule>,
     packed: &CudaSlice<u16>,
     qw: &CudaSlice<u16>,
     kw: &CudaSlice<u16>,
     table: &CudaSlice<f32>,
     capture: &Capture,
+    grid: Grid,
 ) -> Result<Inputs> {
     let stream = packed.stream();
     ensure!(
-        packed.len() == 3 * ELEMENTS
+        packed.len() == 3 * grid.words()
             && qw.len() == 128
             && kw.len() == 128
-            && table.len() == 1024 * 128
+            && table.len() == grid.tokens() * 128
             && Arc::ptr_eq(stream, qw.stream())
             && Arc::ptr_eq(stream, kw.stream())
             && Arc::ptr_eq(stream, table.stream()),
@@ -115,7 +124,7 @@ pub fn inputs(
     let f = module.load_function("sage_norm")?;
 
     let normalized = |index: u32, gamma: &CudaSlice<u16>| -> Result<CudaSlice<u16>> {
-        let mut out = stream.alloc_zeros(ELEMENTS)?;
+        let mut out = stream.alloc_zeros(grid.words())?;
         let _event = capture.begin(
             stream,
             if index == 0 {
@@ -125,8 +134,9 @@ pub fn inputs(
             },
         )?;
         // SAFETY: the two callers select Q/K at offsets 0 and 2048 of
-        // packed [2048,6144]. Each warp owns 128 lanes of output data.
-        // Gamma has 128 elements and table is 1024x128 FP32. Naturally
+        // packed [2*M,6144]. Four warps process four distinct 128-channel
+        // heads per block. Gamma has 128 elements and table is Mx128 FP32.
+        // Grid bounds M to 4096, keeping offsets within u32. Naturally
         // aligned device allocations share the stream and cudarc's
         // guards order accesses before reclamation, including on error.
         unsafe {
@@ -137,41 +147,59 @@ pub fn inputs(
                 .arg(table)
                 .arg(&mut out)
                 .arg(&index)
-                .launch(config(4096, 2, 1, 128))?;
+                .arg(&(grid.tokens() as u32))
+                .launch(config(4 * grid.tokens(), 2, 1, 128))?;
         }
         Ok(out)
     };
     Ok([
         normalized(0, qw)?,
         normalized(2048, kw)?,
-        transpose(module, packed, true, capture)?,
+        transpose(module, packed, Layout::PackedV, capture, grid)?,
     ])
 }
 
-pub fn transpose(
+pub(super) enum Layout {
+    PackedV,
+    Query,
+    Attention,
+}
+
+pub(super) fn transpose(
     module: &Arc<CudaModule>,
     input: &CudaSlice<u16>,
-    from_v: bool,
+    layout: Layout,
     capture: &Capture,
+    grid: Grid,
 ) -> Result<CudaSlice<u16>> {
     let stream = input.stream();
-    let f = module.load_function(if from_v { "sage_v_hnd" } else { "sage_out_nhd" })?;
-    ensure!(
-        input.len() == if from_v { 3 * ELEMENTS } else { ELEMENTS },
-        "unexpected transpose input"
-    );
-    let mut out = stream.alloc_zeros(ELEMENTS)?;
-    let _event = capture.begin(stream, if from_v { "sage.v_hnd" } else { "sage.out_nhd" })?;
-    // SAFETY: each thread copies a unique 16-byte vector. A row has 128
-    // BF16 channels, the packed V offset and both strides are multiples of
-    // 16 bytes. All bounded offsets refer to disjoint aligned allocations
-    // in this context. Stream ordering protects lifetime up to completion.
+    let m = grid.tokens();
+    // The fused attention kernel pads every head independently. Raw Q and
+    // V are compact, including the unpadded Q consumed by a diagnostic dump.
+    let (name, event, pitch, expected) = match layout {
+        Layout::PackedV => ("sage_v_hnd", "sage.v_hnd", m, 3 * grid.words()),
+        Layout::Query => ("sage_out_nhd", "sage.out_nhd", m, grid.words()),
+        Layout::Attention => {
+            let pitch = m.next_multiple_of(128);
+            ("sage_out_nhd", "sage.out_nhd", pitch, 2 * pitch * 2048)
+        }
+    };
+    ensure!(input.len() == expected, "unexpected transpose input");
+    let f = module.load_function(name)?;
+    let mut out = stream.alloc_zeros(grid.words())?;
+    let _event = capture.begin(stream, event)?;
+    // SAFETY: each CTA copies one real token of one branch, 256 unique
+    // 16-byte vectors. HND head stride is pitch*128 words with M<=pitch<=4096.
+    // Both NHD strides and the packed V offset are multiples of 16 bytes.
+    // All bounded offsets refer to disjoint aligned allocations in this
+    // context. Stream ordering protects lifetime up to completion.
     unsafe {
         stream
             .launch_builder(&f)
             .arg(input)
             .arg(&mut out)
-            .launch(config(2048, 1, 1, 256))?;
+            .arg(&(pitch as u32))
+            .launch(config(m, 2, 1, 256))?;
     }
     Ok(out)
 }
@@ -184,22 +212,25 @@ pub fn layouts() -> String {
     ] {
         src.push_str(&format!(
             r#"
-.visible .entry {name}(.param .u64 src, .param .u64 dst)
+.visible .entry {name}(.param .u64 src, .param .u64 dst, .param .u32 pitch)
 .reqntid 256,1,1
 {{
     .reg .u64 %in,%out;
-    .reg .u32 %token,%head,%lane,%n,%h,%r<4>;
+    .reg .u32 %token,%head,%lane,%n,%h,%b,%m,%pitch,%r<4>;
     ld.param.u64 %in,[src];
     ld.param.u64 %out,[dst];
+    ld.param.u32 %pitch,[pitch];
     mov.u32 %token,%ctaid.x;
+    mov.u32 %b,%ctaid.y;
+    mov.u32 %m,%nctaid.x;
     mov.u32 %lane,%tid.x;
-    mad.lo.u32 %n,%token,{stride},{base};
+    mad.lo.u32 %n,%b,%m,%token;
+    mad.lo.u32 %n,%n,{stride},{base};
     mad.lo.u32 %n,%lane,8,%n;
     shr.u32 %head,%lane,4;
     and.b32 %lane,%lane,15;
-    mad.lo.u32 %h,%head,1024,%token;
-    shr.u32 %head,%token,10;
-    mad.lo.u32 %h,%head,15360,%h;
+    mad.lo.u32 %head,%b,16,%head;
+    mad.lo.u32 %h,%head,%pitch,%token;
     mul.lo.u32 %h,%h,128;
     mad.lo.u32 %h,%lane,8,%h;
     mad.wide.u32 %in,%{read},2,%in;
@@ -212,4 +243,39 @@ pub fn layouts() -> String {
         ));
     }
     src
+}
+
+#[test]
+#[ignore = "requires an SM89 CUDA device"]
+fn sage_padded_output_layout() -> Result<()> {
+    let ctx = CudaContext::new(0)?;
+    ensure!(ctx.compute_capability()? == (8, 9), "requires SM89");
+    let stream = ctx.default_stream();
+    let module = ctx.load_module(cudarc::nvrtc::Ptx::from_src(super::generated_ptx()))?;
+    let grid = Grid::checked(832, 1216)?;
+    let m = grid.tokens();
+    let pitch = m.next_multiple_of(128);
+    let mut hnd = vec![u16::MAX; 32 * pitch * 128];
+    for (head, slab) in hnd.chunks_exact_mut(pitch * 128).enumerate() {
+        for (i, x) in slab[..m * 128].iter_mut().enumerate() {
+            *x = ((head * 101 + i) % 65535) as u16;
+        }
+    }
+    let input = stream.clone_htod(&hnd)?;
+    let nhd = transpose(
+        &module,
+        &input,
+        Layout::Attention,
+        &Capture::default(),
+        grid,
+    )?;
+    let words = stream.clone_dtoh(&nhd)?;
+    assert_eq!(words.len(), grid.words());
+    for (i, chunk) in words.chunks_exact(128).enumerate() {
+        let head = i / (16 * m) * 16 + i % 16;
+        let row = i / 16 % m;
+        let first = (head * pitch + row) * 128;
+        assert_eq!(chunk, &hnd[first..first + 128]);
+    }
+    Ok(())
 }

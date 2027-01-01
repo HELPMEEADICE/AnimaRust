@@ -65,6 +65,8 @@ pub struct Plan {
     pub source_text_weights: bool,
     pub half_attention: bool,
     pub sage: bool,
+    /// Width and height of the prepared Sage request, in output pixels.
+    pub sage_resolution: Option<[usize; 2]>,
     /// Populated after inspecting the model, independent of the file name.
     pub dit_blocks: Option<usize>,
     /// Automatic selection is resolved against the model and the request.
@@ -127,6 +129,7 @@ impl PrecisionPolicy {
             mixed_vae,
             half_attention,
             sage,
+            sage_resolution: None,
             auto_fallback: None,
             allow_cfg_batch: sage || (half_attention && !self.serial_cfg),
             float_text: text == Precision::Auto,
@@ -155,7 +158,7 @@ impl Plan {
                 "vae": "BF16 implicit MMA stem, tiled im2col and cuBLASLt (no split-K), FP32 accumulation and RGB FMA, BF16 bias and residual",
                 "vae_attention": "BF16 Tensor Core SDPA, FP32 online softmax and accumulation",
                 "residual": "bf16", "normalization": "fp32 reduction, bf16 output",
-                "sampler": "fp32", "cfg": "two batched branches", "resolution": [512, 512],
+                "sampler": "fp32", "cfg": "two batched branches", "resolution": self.sage_resolution,
                 "condition_rows": 512, "quantized": false, "quantization": null,
                 "fallback": null, "packed_mlp_kernel": null, "packed_gelu_col": false,
                 "memory_accounting": "Backend tracked live and peak plus current Sage resident bytes. Includes one 32 MiB Lt workspace shared by DiT and VAE. Excludes transient Sage activations and kernel allocation peaks.",
@@ -210,6 +213,20 @@ mod tests {
         assert!(plan.sage && plan.allow_cfg_batch && !plan.half_attention && !plan.packed);
         assert!(plan.float_text && plan.source_text_weights && plan.mixed_dit && plan.mixed_vae);
         let report = plan.report();
+        assert!(report["resolution"].is_null());
+        for size in [
+            [512, 512],
+            [768, 768],
+            [1024, 1024],
+            [832, 1216],
+            [1216, 832],
+        ] {
+            let prepared = Plan {
+                sage_resolution: Some(size),
+                ..plan
+            };
+            assert_eq!(prepared.report()["resolution"], serde_json::json!(size));
+        }
         assert_eq!(report["experimental"], true);
         assert_eq!(report["dit"], "bf16");
         assert!(report["fallback"].is_null());

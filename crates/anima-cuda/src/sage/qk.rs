@@ -8,6 +8,7 @@ use std::fmt::Write;
 pub fn ptx() -> String {
     let mut source = String::from(MEAN);
     source.push_str(&mean_1024());
+    source.push_str(&long_mean());
     for query in [true, false] {
         source.push_str(&quant(query));
     }
@@ -231,9 +232,9 @@ skip:
 // For B=2 and 16 heads, Torch on the measured 80-SM Ada has 32 output
 // tiles and a target grid of 960 blocks. At 2304, 3952 or 4096 keys it
 // therefore uses 30 CTAs per output, each with four warps. Reproduce
-// those partial sums in one CTA per 32 channels. This diagnostic entry
-// is appended only to the independent fixed-input probe.
-pub(super) fn long_mean() -> String {
+// those partial sums in one CTA per 32 channels. The dispatcher limits
+// the tree to these three lengths and two CFG branches.
+fn long_mean() -> String {
     let mut s = String::from(
         r#"
 .visible .entry mean_k_30(.param .u64 input, .param .u64 mean, .param .u32 n)

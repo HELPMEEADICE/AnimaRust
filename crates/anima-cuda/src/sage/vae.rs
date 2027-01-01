@@ -1,4 +1,4 @@
-//! Fixed 512² one-frame Wan decoder. Packed BF16 parameters belong to one
+//! Single-frame Wan decoder. Packed BF16 parameters belong to one
 //! model and stream. Activations and decoded pixels are local to each call.
 use super::{
     config,
@@ -29,6 +29,58 @@ const STD: [f32; 16] = [
 ];
 const TILE: usize = 8192;
 type Buf = CudaSlice<u16>;
+
+/// Constructed only for the supported pixel grids below and their three
+/// powers-of-two upsampling stages. All indices, including RGB and BF16
+/// convolution offsets, fit i32. Each stage covers complete 64-pixel groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Grid {
+    width: usize,
+    height: usize,
+}
+
+impl Grid {
+    fn latent(width: usize, height: usize) -> Result<Self> {
+        ensure!(
+            anima_tensor::supported_sage_size(width, height),
+            "unsupported Wan output {width}x{height}"
+        );
+        Ok(Self {
+            width: width / 8,
+            height: height / 8,
+        })
+    }
+
+    fn pixels(self) -> usize {
+        self.width * self.height
+    }
+
+    fn upsample(self) -> Result<Self> {
+        ensure!(
+            self.width <= 608 && self.height <= 608 && self.pixels() <= 512 * 512,
+            "invalid Wan upsample size"
+        );
+        Ok(Self {
+            width: self.width * 2,
+            height: self.height * 2,
+        })
+    }
+
+    fn stripe(self, r: usize, c: usize, n: usize, up: bool) -> usize {
+        // Preserve the observed 512² reduction order. Use the same packing
+        // for matching spatial workloads at other resolutions. The trace
+        // records this choice so new cuDNN shapes can be checked separately.
+        if r == 1 || c == 16 || n == 3 {
+            c
+        } else if (c == 384 && (self.pixels() == 4096 || up))
+            || (self.pixels() == 16384 && c == 192 && n == 384)
+        {
+            64
+        } else {
+            32
+        }
+    }
+}
 
 /// Single-decode debug capture compatible with tools/trace_sage_vae.py.
 /// Copies only live HWC tensors, except for explicitly labelled norm probes.
@@ -68,11 +120,9 @@ impl Trace {
             || name.starts_with("decoder.middle.1")
     }
 
-    fn write(&mut self, name: &str, side: usize, words: &[u16], replay: bool) -> Result<()> {
+    fn write(&mut self, name: &str, grid: Grid, words: &[u16], replay: bool) -> Result<()> {
         ensure!(
-            matches!(side, 64 | 128 | 256 | 512)
-                && !words.is_empty()
-                && words.len().is_multiple_of(side * side),
+            !words.is_empty() && words.len().is_multiple_of(grid.pixels()),
             "invalid HWC shape for {name}"
         );
         ensure!(
@@ -92,7 +142,7 @@ impl Trace {
         self.nodes.insert(
             name.to_owned(),
             json!({
-                "file": file, "index": index, "shape": [side, side, words.len() / (side * side)],
+                "file": file, "index": index, "shape": [grid.height, grid.width, words.len() / grid.pixels()],
                 "dtype": "bfloat16", "layout": "HWC", "bytes": size_of_val(words),
                 "origin": if replay { "norm_replay" } else { "live" }
             }),
@@ -119,7 +169,9 @@ pub(super) struct Decoder {
     model: Weights,
     lt: Session,
     ops: Arc<CudaModule>,
-    cache: HashMap<String, Rc<Buf>>,
+    // One live packing per parameter. Repack only if an image-size change
+    // selects another channel traversal for that same immutable weight.
+    cache: HashMap<String, (usize, Rc<Buf>)>,
 }
 
 impl Decoder {
@@ -147,7 +199,7 @@ impl Decoder {
         })
     }
 
-    fn dump(&mut self, name: &str, side: usize, data: &Buf, replay: bool) -> Result<()> {
+    fn dump(&mut self, name: &str, grid: Grid, data: &Buf, replay: bool) -> Result<()> {
         if let Some(t) = &mut self.trace
             && t.selected(name)
         {
@@ -155,28 +207,32 @@ impl Decoder {
             let words = self
                 .capture
                 .download(&self.stream, "sage.vae.trace", data)?;
-            t.write(name, side, &words, replay)?;
+            t.write(name, grid, &words, replay)?;
         }
         Ok(())
     }
 
     /// The pipeline counts the common Lt workspace once alongside the DiT.
     pub(super) fn resident_bytes(&self) -> u64 {
-        self.cache.values().map(|w| w.num_bytes() as u64).sum()
+        self.cache.values().map(|(_, w)| w.num_bytes() as u64).sum()
     }
 
-    // Each exact parameter name has one layout in this immutable model. Return
-    // a shared owner so projecting with it never clones the device allocation.
+    // A stripe of zero denotes an unpacked vector. Replacement happens after
+    // successful upload. Rc and stream ordering protect any outstanding use
+    // of the old layout without retaining multiple resolutions in the cache.
     fn parameter(
         &mut self,
         name: &str,
         words: usize,
         planes: usize,
+        stripe: usize,
         pack: impl FnOnce(&[[u8; 2]]) -> Vec<u16>,
     ) -> Result<Rc<Buf>> {
-        if let Some(buf) = self.cache.get(name) {
+        if let Some((cached, buf)) = self.cache.get(name) {
             ensure!(buf.len() == words, "inconsistent cached shape for {name}");
-            return Ok(Rc::clone(buf));
+            if *cached == stripe {
+                return Ok(Rc::clone(buf));
+            }
         }
         let bytes = self
             .model
@@ -192,7 +248,8 @@ impl Decoder {
             self.capture
                 .upload(&self.stream, "sage.vae.weight", &packed)?,
         );
-        self.cache.insert(name.to_owned(), Rc::clone(&buf));
+        self.cache
+            .insert(name.to_owned(), (stripe, Rc::clone(&buf)));
         Ok(buf)
     }
 
@@ -203,12 +260,12 @@ impl Decoder {
             ),
             "invalid channel vector {name}"
         );
-        self.parameter(name, len, 1, |raw| {
+        self.parameter(name, len, 1, 0, |raw| {
             raw.iter().copied().map(u16::from_le_bytes).collect()
         })
     }
 
-    fn conv(&mut self, x: &Buf, prefix: &str, side: usize, up: bool) -> Result<Buf> {
+    fn conv(&mut self, x: &Buf, prefix: &str, grid: Grid, up: bool) -> Result<Buf> {
         let name = format!("{prefix}.weight");
         let shape = self
             .model
@@ -220,16 +277,16 @@ impl Decoder {
             _ => anyhow::bail!("invalid {name} layout"),
         };
         ensure!(
-            matches!(side, 64 | 128 | 256 | 512)
-                && matches!(r, 1 | 3)
+            matches!(r, 1 | 3)
                 && matches!(time, 1 | 3)
                 && matches!(c, 16 | 96 | 192 | 384)
                 && matches!(n, 3 | 16 | 96 | 192 | 384 | 1152)
                 && Arc::ptr_eq(x.stream(), &self.stream)
-                && x.len() == side * side * c
-                && (!up || (side < 512 && r == 3)),
+                && x.len() == grid.pixels() * c
+                && (!up || r == 3),
             "invalid convolution {name}"
         );
+        let output = if up { grid.upsample()? } else { grid };
         self.capture.stage(if up {
             "sage.vae.upsample"
         } else if r == 1 {
@@ -240,17 +297,15 @@ impl Decoder {
         // A single frame observes just the last causal plane. Convert
         // [out,in,t,r,s] -> [out,r,s,in] by moving the raw BF16 words.
         let k = r * r * c;
-        // The single-frame decoder fixes each weight's side and role.
-        // Select the channel traversal seen in that layer's Forge trace.
-        let stripe = if r == 1 || c == 16 || n == 3 {
-            c
-        } else if (c == 384 && (side == 64 || up)) || (side == 128 && c == 192 && n == 384) {
-            64
-        } else {
-            32
-        };
+        let stripe = grid.stripe(r, c, n, up);
         ensure!(c.is_multiple_of(stripe), "invalid Wan channel strip");
-        let w = self.parameter(&name, n * k, time, |raw| {
+        if self.trace.is_some() {
+            eprintln!(
+                "vae-conv {prefix} {}x{} C={c} N={n} R={r} up={up} stripe={stripe}",
+                grid.width, grid.height
+            );
+        }
+        let w = self.parameter(&name, n * k, time, stripe, |raw| {
             let mut packed = vec![0u16; n * k];
             for o in 0..n {
                 for i in 0..c {
@@ -264,38 +319,54 @@ impl Decoder {
             packed
         })?;
         let bias = self.vector(&format!("{prefix}.bias"), n)?;
-        let column = self.ops.load_function("col_b")?;
-        let finish = self.ops.load_function("bias_b")?;
-        let pixels = side * side * if up { 4 } else { 1 };
-        let rows = TILE.min(pixels);
+        let pixels = output.pixels();
         let mut y = self.stream.alloc_zeros::<u16>(pixels * n)?;
-        if !up && (side, c, r, n) == (64, 16, 3, 384) {
-            let kernel = self.ops.load_function("first_conv_b")?;
+        if !up && (c, r, n) == (16, 3, 384) {
+            let fixed = (grid.width, grid.height) == (64, 64);
+            let kernel = self.ops.load_function(if fixed {
+                "first_conv_b"
+            } else {
+                "first_conv_hw_b"
+            })?;
             {
                 let _event = self.capture.begin(&self.stream, "sage.vae.first_conv")?;
-                // SAFETY: 256x3 CTAs tile [4096,384] without overlap.
-                // Every warp covers 16x32 outputs and loads aligned BF16
-                // pairs from the checked [64,64,16] and [384,9,16] tensors.
-                // Boundary taps are zero, bias has 384 entries. All buffers
-                // belong to the same stream and cudarc orders their release.
+                let width = grid.width as i32;
+                let height = grid.height as i32;
+                // SAFETY: each CTA covers 16 pixels x 128 output channels,
+                // exactly tiling [H*W,384]. Both variants read aligned BF16
+                // pairs from [H,W,16] and [384,9,16] with zero exterior taps.
+                // Only the dynamic ABI takes W,H. The bias has 384 entries,
+                // and cudarc guards order all uses before stream release.
                 unsafe {
-                    self.stream
-                        .launch_builder(&kernel)
-                        .arg(x)
-                        .arg(w.as_ref())
-                        .arg(bias.as_ref())
-                        .arg(&mut y)
-                        .launch(config(256, 3, 1, 128))?;
+                    let mut args = self.stream.launch_builder(&kernel);
+                    args.arg(x).arg(w.as_ref()).arg(bias.as_ref()).arg(&mut y);
+                    if !fixed {
+                        args.arg(&width).arg(&height);
+                    }
+                    args.launch(config(pixels / 16, 3, 1, 128))?;
                 }
             }
-            self.dump(prefix, side, &y, false)?;
+            self.dump(prefix, output, &y, false)?;
             return Ok(y);
         }
-        if !up && (side, c, r, n) == (512, 96, 3, 3) {
-            let kernel = self.ops.load_function("rgb_b")?;
+        if n == 3 {
+            ensure!(
+                !up && (c, r) == (96, 3)
+                    && grid.width.is_multiple_of(16)
+                    && grid.height.is_multiple_of(8),
+                "invalid RGB projection"
+            );
+            let kernel = self
+                .ops
+                .load_function(if (grid.width, grid.height) == (512, 512) {
+                    "rgb_b"
+                } else {
+                    "rgb_hw_b"
+                })?;
             {
                 let _event = self.capture.begin(&self.stream, "sage.vae.rgb")?;
-                // SAFETY: 32x64 CTAs each write 16x8 disjoint RGB pixels.
+                // SAFETY: the exact grid defines W,H for the dynamic kernel.
+                // Every CTA writes 16x8 disjoint RGB pixels.
                 // The shared 10x18 halo uses 48 aligned input pairs and one
                 // padding word per pixel, with a full CTA barrier before
                 // reads. The checked 3x9x96 filter and 3 biases are immutable.
@@ -307,34 +378,38 @@ impl Decoder {
                         .arg(w.as_ref())
                         .arg(bias.as_ref())
                         .arg(&mut y)
-                        .launch(config(32, 64, 1, 128))?;
+                        .launch(config(grid.width / 16, grid.height / 8, 1, 128))?;
                 }
             }
-            self.dump(prefix, side, &y, false)?;
+            self.dump(prefix, output, &y, false)?;
             return Ok(y);
         }
-        let mut col = if r == 3 {
-            Some(self.stream.alloc_zeros::<u16>(rows * k)?)
-        } else {
-            None
-        };
-        for first in (0..pixels).step_by(rows) {
-            // 64² and all subsequent powers of four divide into complete
-            // 4096/8192-row tiles. A 1x1 projection needs no im2col.
+        let column = self.ops.load_function("col_b")?;
+        let finish = self.ops.load_function("bias_b")?;
+        let mut col: Option<Buf> = None;
+        for first in (0..pixels).step_by(TILE) {
+            // Lt consumes exactly M*K words. Reuse complete im2col tiles and
+            // allocate a smaller last tile for non-divisible pixel counts.
+            let rows = TILE.min(pixels - first);
+            ensure!((rows * n).is_multiple_of(256), "unaligned Wan bias tile");
+            if r == 3 && col.as_ref().is_none_or(|buf| buf.len() != rows * k) {
+                col = Some(self.stream.alloc_zeros(rows * k)?);
+            }
             let slice;
             let a = if let Some(ref mut dst) = col {
                 let _event = self.capture.begin(&self.stream, "sage.vae.im2col")?;
                 // SAFETY: driver allocations are aligned for uint4 and c is
                 // divisible by eight BF16s. Each block writes exactly 9*c
-                // words, checks the upsampled pixel before reading x, and
-                // finishes before the same stream projects or reuses dst.
+                // words, checks both upsampled coordinates against H and W,
+                // and finishes before the same stream projects or reuses dst.
                 unsafe {
                     self.stream
                         .launch_builder(&column)
                         .arg(x)
                         .arg(&mut *dst)
                         .arg(&(first as i32))
-                        .arg(&(side as i32))
+                        .arg(&(grid.width as i32))
+                        .arg(&(grid.height as i32))
                         .arg(&((c / 8) as i32))
                         .arg(&i32::from(up))
                         .arg(&((stripe / 8) as i32))
@@ -373,38 +448,37 @@ impl Decoder {
             }
         }
         // Save the entire post-bias tensor before any subsequent in-place add.
-        self.dump(prefix, if up { side * 2 } else { side }, &y, false)?;
+        self.dump(prefix, output, &y, false)?;
         Ok(y)
     }
 
-    fn norm(&mut self, x: &Buf, prefix: &str, side: usize, silu: bool) -> Result<Buf> {
+    fn norm(&mut self, x: &Buf, prefix: &str, grid: Grid, silu: bool) -> Result<Buf> {
         self.capture.stage("sage.vae.norm");
-        let y = self.norm_kernel(x, prefix, side, silu)?;
+        let y = self.norm_kernel(x, prefix, grid, silu)?;
         if self.trace.as_ref().is_some_and(|t| t.selected(prefix)) {
             if silu {
                 // The fused launch only materializes the activation. Observe
                 // the pre-SiLU BF16 output with the same input and weights,
                 // without replacing the live result or reusing this probe.
                 self.capture.stage("sage.vae.trace");
-                let probe = self.norm_kernel(x, prefix, side, false)?;
-                self.dump(prefix, side, &probe, true)?;
+                let probe = self.norm_kernel(x, prefix, grid, false)?;
+                self.dump(prefix, grid, &probe, true)?;
                 let (parent, index) = prefix.rsplit_once('.').context("invalid Wan norm key")?;
                 let activation = match index {
                     "0" => "1",
                     "3" => "4",
                     _ => anyhow::bail!("unexpected fused norm {prefix}"),
                 };
-                self.dump(&format!("{parent}.{activation}"), side, &y, false)?;
+                self.dump(&format!("{parent}.{activation}"), grid, &y, false)?;
             } else {
-                self.dump(prefix, side, &y, false)?;
+                self.dump(prefix, grid, &y, false)?;
             }
         }
         Ok(y)
     }
 
-    fn norm_kernel(&mut self, x: &Buf, prefix: &str, side: usize, silu: bool) -> Result<Buf> {
-        ensure!(matches!(side, 64 | 128 | 256 | 512), "invalid VAE side");
-        let rows = side * side;
+    fn norm_kernel(&mut self, x: &Buf, prefix: &str, grid: Grid, silu: bool) -> Result<Buf> {
+        let rows = grid.pixels();
         let c = x.len() / rows;
         ensure!(
             matches!(c, 96 | 192 | 384)
@@ -425,7 +499,7 @@ impl Decoder {
         )?;
         // SAFETY: eight half-warps per CTA own eight distinct pixels. All
         // lanes participate in shuffles with independent 16-lane groups.
-        // Fixed sides are multiples of 64, each row and gamma have c words.
+        // All pixel counts are multiples of 64. Each row and gamma have c words.
         // BF16 slices are naturally aligned and freed in stream order.
         unsafe {
             self.stream
@@ -465,90 +539,104 @@ impl Decoder {
         Ok(y)
     }
 
-    fn resnet(&mut self, x: Buf, prefix: &str, side: usize) -> Result<Buf> {
-        let mut y = self.norm(&x, &format!("{prefix}.residual.0"), side, true)?;
-        y = self.conv(&y, &format!("{prefix}.residual.2"), side, false)?;
-        y = self.norm(&y, &format!("{prefix}.residual.3"), side, true)?;
-        y = self.conv(&y, &format!("{prefix}.residual.6"), side, false)?;
+    fn resnet(&mut self, x: Buf, prefix: &str, grid: Grid) -> Result<Buf> {
+        let mut y = self.norm(&x, &format!("{prefix}.residual.0"), grid, true)?;
+        y = self.conv(&y, &format!("{prefix}.residual.2"), grid, false)?;
+        y = self.norm(&y, &format!("{prefix}.residual.3"), grid, true)?;
+        y = self.conv(&y, &format!("{prefix}.residual.6"), grid, false)?;
         let out = if x.len() != y.len() {
-            let skip = self.conv(&x, &format!("{prefix}.shortcut"), side, false)?;
+            let skip = self.conv(&x, &format!("{prefix}.shortcut"), grid, false)?;
             self.add(&skip, y)?
         } else {
             self.add(&x, y)?
         };
-        self.dump(prefix, side, &out, false)?;
+        self.dump(prefix, grid, &out, false)?;
         Ok(out)
     }
 
-    fn attention(&mut self, x: Buf) -> Result<Buf> {
-        ensure!(x.len() == 4096 * 384, "invalid spatial attention shape");
-        let norm = self.norm(&x, "decoder.middle.1.norm", 64, false)?;
-        let qkv = self.conv(&norm, "decoder.middle.1.to_qkv", 64, false)?;
-        ensure!(qkv.len() == 4096 * 1152, "invalid spatial QKV");
+    fn attention(&mut self, x: Buf, grid: Grid) -> Result<Buf> {
+        let rows = grid.pixels();
+        ensure!(
+            x.len() == rows * 384 && rows.is_multiple_of(64),
+            "invalid spatial attention shape"
+        );
+        let norm = self.norm(&x, "decoder.middle.1.norm", grid, false)?;
+        let qkv = self.conv(&norm, "decoder.middle.1.to_qkv", grid, false)?;
+        ensure!(qkv.len() == rows * 1152, "invalid spatial QKV");
         self.capture.stage("sage.vae.attention");
         let mut y = self.stream.alloc_zeros::<u16>(x.len())?;
-        let kernel = self.ops.load_function("spatial_b")?;
-        // SAFETY: 64 blocks x four full warps x 16 queries, three groups of
-        // 128 output columns. The 4096x1152 QKV allocation is 4-byte aligned
-        // and all packed loads start at even BF16 channels. No partial MMA
-        // tiles or overlapping writes. Projection and drops share the stream.
+        let kernel = self.ops.load_function(if rows == 4096 {
+            "spatial_b"
+        } else {
+            "spatial_hw_b"
+        })?;
+        // SAFETY: each CTA has four full warps of 16 queries and owns one
+        // of three disjoint groups of 128 output columns. The x grid gives
+        // the exact row count divided by 64. A trailing half tile skips the
+        // missing K/V loads and masks those scores before normalization.
+        // QKV is 4-byte aligned, packed loads start at even BF16 channels.
+        // The same stream orders projection, attention and release.
         unsafe {
             let _event = self.capture.begin(&self.stream, "sage.vae.sdpa")?;
             self.stream
                 .launch_builder(&kernel)
                 .arg(&qkv)
                 .arg(&mut y)
-                .launch(config(64, 3, 1, 128))?;
+                .launch(config(rows / 64, 3, 1, 128))?;
         }
-        self.dump("decoder.middle.1.proj.in", 64, &y, false)?;
-        let y = self.conv(&y, "decoder.middle.1.proj", 64, false)?;
+        self.dump("decoder.middle.1.proj.in", grid, &y, false)?;
+        let y = self.conv(&y, "decoder.middle.1.proj", grid, false)?;
         let out = self.add(&x, y)?;
-        self.dump("decoder.middle.1", 64, &out, false)?;
+        self.dump("decoder.middle.1", grid, &out, false)?;
         Ok(out)
     }
 
     /// Decode channel-major latent values to interleaved RGB in Wan's native range.
-    pub(super) fn decode(&mut self, z: &[f32]) -> Result<Vec<f32>> {
+    pub(super) fn decode(&mut self, z: &[f32], width: usize, height: usize) -> Result<Vec<f32>> {
         self.capture.stage("sage.vae.input");
+        let mut grid = Grid::latent(width, height)?;
+        let rows = grid.pixels();
         ensure!(
-            z.len() == 65_536 && z.iter().all(|v| v.is_finite()),
+            z.len() == rows * 16 && z.iter().all(|v| v.is_finite()),
             "invalid VAE latent"
         );
         self.stream.context().bind_to_thread()?;
         self.trace = Trace::open()?;
-        let mut input = vec![0u16; 65_536];
+        let mut input = vec![0u16; z.len()];
         for (i, pixel) in input.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             for c in 0..16 {
-                pixel[c] = bf16::from_f32(z[c * 4096 + i] * STD[c] + MEAN[c]).to_bits();
+                pixel[c] = bf16::from_f32(z[c * rows + i] * STD[c] + MEAN[c]).to_bits();
             }
         }
         let mut x = self
             .capture
             .upload(&self.stream, "sage.vae.input", &input)?;
-        self.dump("conv2.in", 64, &x, false)?;
-        x = self.conv(&x, "conv2", 64, false)?;
-        x = self.conv(&x, "decoder.conv1", 64, false)?;
-        x = self.resnet(x, "decoder.middle.0", 64)?;
-        x = self.attention(x)?;
-        x = self.resnet(x, "decoder.middle.2", 64)?;
-        let mut side = 64;
+        self.dump("conv2.in", grid, &x, false)?;
+        x = self.conv(&x, "conv2", grid, false)?;
+        x = self.conv(&x, "decoder.conv1", grid, false)?;
+        x = self.resnet(x, "decoder.middle.0", grid)?;
+        x = self.attention(x, grid)?;
+        x = self.resnet(x, "decoder.middle.2", grid)?;
         for i in 0..15 {
             let prefix = format!("decoder.upsamples.{i}");
             if i % 4 == 3 {
-                x = self.conv(&x, &format!("{prefix}.resample.1"), side, true)?;
-                side *= 2;
-                self.dump(&prefix, side, &x, false)?;
+                x = self.conv(&x, &format!("{prefix}.resample.1"), grid, true)?;
+                grid = grid.upsample()?;
+                self.dump(&prefix, grid, &x, false)?;
             } else {
-                x = self.resnet(x, &prefix, side)?;
+                x = self.resnet(x, &prefix, grid)?;
             }
         }
-        x = self.norm(&x, "decoder.head.0", side, true)?;
-        x = self.conv(&x, "decoder.head.2", side, false)?;
-        ensure!(x.len() == 512 * 512 * 3, "invalid VAE output");
+        x = self.norm(&x, "decoder.head.0", grid, true)?;
+        x = self.conv(&x, "decoder.head.2", grid, false)?;
+        ensure!(
+            (grid.width, grid.height) == (width, height) && x.len() == width * height * 3,
+            "invalid VAE output"
+        );
         self.capture.stage("sage.vae.output");
         let words = self.capture.download(&self.stream, "sage.vae.output", &x)?;
         if let Some(mut trace) = self.trace.take() {
-            trace.write("decoder", 512, &words, false)?;
+            trace.write("decoder", grid, &words, false)?;
             trace.finish()?;
         }
         let image: Vec<_> = words
@@ -557,5 +645,60 @@ impl Decoder {
             .collect();
         ensure!(image.iter().all(|x| x.is_finite()), "non-finite VAE output");
         Ok(image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wan_dynamic_tiles_and_offsets() -> Result<()> {
+        for (width, height, rows, tail) in [
+            (512, 512, 4096, 0),
+            (768, 768, 9216, 0),
+            (1024, 1024, 16384, 0),
+            (832, 1216, 15808, 64),
+            (1216, 832, 15808, 64),
+        ] {
+            let mut grid = Grid::latent(width, height)?;
+            assert_eq!(grid.pixels(), rows);
+            assert_eq!(grid.pixels() % 128, tail);
+            for level in 0..=3 {
+                let pixels = grid.pixels();
+                assert!(pixels.is_multiple_of(64));
+                for first in (0..pixels).step_by(TILE) {
+                    let count = TILE.min(pixels - first);
+                    assert!((1..=8192).contains(&count));
+                    for c in [16, 96, 192, 384, 1152] {
+                        assert!((count * c).is_multiple_of(256));
+                        assert!(i32::try_from((first + count) * c).is_ok());
+                    }
+                }
+                if level < 3 {
+                    grid = grid.upsample()?;
+                }
+            }
+            assert_eq!(grid, Grid { width, height });
+            assert!(grid.width.is_multiple_of(16) && grid.height.is_multiple_of(8));
+        }
+        for (w, h) in [(0, 0), (512, 1024), (1216, 1216), (usize::MAX, 832)] {
+            assert!(Grid::latent(w, h).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wan_stripes_depend_on_spatial_size() -> Result<()> {
+        let small = Grid::latent(512, 512)?;
+        let large = Grid::latent(1024, 1024)?;
+        assert_eq!(small.stripe(3, 384, 384, false), 64);
+        assert_eq!(large.stripe(3, 384, 384, false), 32);
+        assert_eq!(large.stripe(3, 384, 192, true), 64);
+        assert_eq!(small.upsample()?.stripe(3, 192, 384, false), 64);
+        assert_eq!(large.upsample()?.stripe(3, 192, 384, false), 32);
+        assert_eq!(small.stripe(1, 384, 1152, false), 384);
+        assert_eq!(small.stripe(3, 96, 3, false), 96);
+        Ok(())
     }
 }

@@ -30,15 +30,22 @@ fn generate(path: &Path, out: &Path, replay: bool) -> Result<()> {
             .with_context(|| format!("missing {name}"))
     };
     let steps = a["steps"].as_u64().context("missing steps")? as usize;
+    let dimension = |name: &str| -> Result<usize> {
+        Ok(usize::try_from(
+            a[name]
+                .as_u64()
+                .with_context(|| format!("missing {name}"))?,
+        )?)
+    };
+    let (width, height) = (dimension("width")?, dimension("height")?);
     ensure!(
-        a["width"] == 512
-            && a["height"] == 512
+        anima_tensor::supported_sage_size(width, height)
             && a["rng"] == "cpu"
             && a["lora"] == serde_json::json!([])
             && a["profile"] == "default"
             && a["serial"] == false
             && (1..=10000).contains(&steps),
-        "expected a 512-square default merged CFG run with CPU RNG and no adapters"
+        "expected a supported default merged CFG run with CPU RNG and no adapters"
     );
     fs::create_dir(out)?;
     let gpu = anima_cuda::Cuda::new(0)?;
@@ -55,7 +62,7 @@ fn generate(path: &Path, out: &Path, replay: bool) -> Result<()> {
     )?;
     let image = if replay {
         let raw = fs::read(path.join(format!("step{steps}.bin")))?;
-        ensure!(raw.len() == 65536 * 4, "invalid reference size");
+        ensure!(raw.len() == width * height, "invalid reference size");
         let z: Vec<_> = raw
             .as_chunks::<4>()
             .0
@@ -64,7 +71,7 @@ fn generate(path: &Path, out: &Path, replay: bool) -> Result<()> {
             .map(f32::from_le_bytes)
             .collect();
         let start = Instant::now();
-        let y = engine.decode_latent(&z, 512, 512)?;
+        let y = engine.decode_latent(&z, width, height)?;
         let decode = start.elapsed();
         let rgb = engine.quantize_rgb(&y);
         save(out, "vae", &y)?;
@@ -75,8 +82,8 @@ fn generate(path: &Path, out: &Path, replay: bool) -> Result<()> {
         )?;
         let (live, peak) = engine.memory();
         Image {
-            width: 512,
-            height: 512,
+            width,
+            height,
             rgb,
             stats: Stats {
                 cfg_batch: 0,
@@ -89,6 +96,8 @@ fn generate(path: &Path, out: &Path, replay: bool) -> Result<()> {
         }
     } else {
         let req = Request {
+            width,
+            height,
             prompt: field("prompt")?.to_owned(),
             negative: field("negative")?.to_owned(),
             seed: a["seed"].as_u64().context("missing seed")?,

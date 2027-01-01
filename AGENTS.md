@@ -16,3 +16,5 @@
 - 缺省 BF16 / SageAttention2、显式 FP16 / PyTorch 与 Precise 分开验收。SM89 定长算子复验使用 tools/sage_shapes.py 和 check_sage，保留全部九项位差。禁止据首块结果启用整网路径。
 - 明确区分默认 Forge BF16/Sage 与显式 Forge FP16 的参考。SM89 试验用 `--precision auto --attention sage --memory high`。Sage 的 1024 行 K 平滑须匹配四向量、四 warp、16 个 CTA 部分和的归约次序。V 的零缩放通道必须输出有限零。更改算法后复测 `tools/check_sage_shapes.py`、全零 V 实卡测试及三种求解器自由采样。每次使用独立空的 trace 目录。
 - Auto 的 Sage 决策在请求阶段完成。精度切换须同时作废文本、条件、权重与 KV 缓存。调用 `engine.prepare_precision(req)` 查看生成前的实际选择。历史显式 FP16 对照固定 `--attention fp16`，默认 BF16 对照用 `tools/sage_matrix.py --attention auto` 并核验真实 Sage 路由。两条参考不可混用。
+
+- A62 之后的四种大尺寸先用显式 `--attention sage` 验收。运行 `tools/sage_matrix.py --large` 时参考须带 `--dispatch`，禁止混入 512 参考。大尺寸 K 归约另用 `tools/sage_large_shapes.py` 检查，真实首块可对 `diag/sage` 运行 `check_sage`。相同词元数的横竖图必须重建 RoPE，查询头步幅和有效行数不可混用。实卡切换测试为 `sage_spatial_cache`。

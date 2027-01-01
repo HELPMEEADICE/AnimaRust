@@ -1,4 +1,4 @@
-// SM89 inference kernels for two 512x512 CFG branches.
+// SM89 inference kernels for two equal-sized CFG branches.
 // BF16 tensors use their native bit layout. Arithmetic rounds at the same
 // boundaries as the BF16 Forge model. The reduction helper comes from
 // kernels/cuda/normalization.cu in the same translation unit.
@@ -25,7 +25,9 @@ extern "C" __global__ void add_b(B *x, const B *global, int width) {
 
 extern "C" __global__ void gate_b(B *x, const B *branch, const B *mod) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
-    int b=i/(1024*2048);
+    // Each branch has M rows of 8 whole CTAs. No padded attention rows
+    // survive the HND -> NHD conversion, including rectangular requests.
+    int b=blockIdx.x>=gridDim.x/2;
     float gate=expand_b(mod[b*6144+4096+i%2048]);
     x[i]=round_b(fmaf(gate,expand_b(branch[i]),expand_b(x[i])));
 }
@@ -34,7 +36,7 @@ extern "C" __global__ void ada_b(const B *x, const B *mod, B *norm, B *out, int 
     int row=blockIdx.x;
     int tid=threadIdx.x;
     x+=row*2048;
-    mod+=row/1024*width;
+    mod+=(blockIdx.x>=gridDim.x/2)*width;
     out+=row*2048;
     float2 r=make_float2(0.f,0.f);
     int total=0;
