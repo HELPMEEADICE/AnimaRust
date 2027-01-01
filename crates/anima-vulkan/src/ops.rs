@@ -1,4 +1,4 @@
-use crate::{Buf, Vulkan, memory::Kind};
+use crate::{Buf, LegacyAlignment, Vulkan, memory::Kind};
 use anima_tensor::{Backend, Op};
 use anyhow::{Context, Result, ensure};
 use half::f16;
@@ -439,6 +439,61 @@ fn text_chunk(m: usize, n: usize, k: usize) -> usize {
     }
 }
 
+// Preserve the original mixed and Precise schedules. A legacy experiment
+// changes only dense Gemm and can align text and DiT independently.
+fn projection_slice(
+    [m, n, k]: [usize; 3],
+    mixed: bool,
+    aligned: bool,
+    sdpa64: bool,
+    legacy: LegacyAlignment,
+) -> usize {
+    let dit = aligned || legacy.dit_gemm;
+    match (m, n, k) {
+        (_, 1024 | 3072 | 4096, _) if aligned || legacy.text_gemm => text_chunk(m, n, k),
+        (17..=32, 1024, 2048 | 3072) => k / 2,
+        (2..=6, 1024, 3072) => 384,
+        (2..=16, 1024, 4096) if sdpa64 => 256,
+        (17..=35 | 64, 1024, 4096) if sdpa64 => 2048,
+        (51..=63, 1024, 4096) if sdpa64 => 832,
+        (384 | 768, 64, 2048) if mixed || dit => 704,
+        (384 | 768, 2048, 2048) if dit => 704,
+        (384, 8192, 2048) if dit => 1024,
+        (384, 2048, 8192) if dit => 832,
+        (256 | 512, 2048, 8192) if dit => 1664,
+        (256 | 512, 64, 2048) if mixed || dit => 448,
+        (768 | 1024 | 1536 | 2048 | 4096, 2048, 8192) if dit => 2752,
+        _ => k,
+    }
+}
+
+#[test]
+fn legacy_long_prompt_projection_routes() -> Result<()> {
+    let off = LegacyAlignment::default();
+    let text = "text-gemm".parse()?;
+    let dit = "dit".parse()?;
+    for (shape, split, stage) in [
+        ([687, 1024, 2048], 704, text),
+        ([687, 1024, 3072], 1024, text),
+        ([781, 1024, 4096], 1408, text),
+        ([768, 2048, 2048], 704, dit),
+        ([768, 2048, 8192], 2752, dit),
+        ([768, 64, 2048], 704, dit),
+    ] {
+        let other = if stage == text { dit } else { text };
+        for plan in [off, other] {
+            assert_eq!(projection_slice(shape, false, false, true, plan), shape[2]);
+        }
+        assert_eq!(projection_slice(shape, false, true, true, off), split);
+        assert_eq!(projection_slice(shape, false, false, true, stage), split);
+    }
+    assert_eq!(
+        projection_slice([768, 64, 2048], true, false, true, off),
+        704
+    );
+    Ok(())
+}
+
 #[test]
 fn text_intervals_match_reference_scan() {
     let mut checked = 0;
@@ -510,6 +565,8 @@ impl Backend for Vulkan {
             },
             attention: if compensated {
                 "compensated cooperative"
+            } else if let Some(label) = self.legacy.attention_label() {
+                label
             } else if coop {
                 "FP32 tiled / online"
             } else {
@@ -1103,22 +1160,17 @@ impl Backend for Vulkan {
                     Fp8 { e5m2, .. } => 256 + u32::from(e5m2),
                     _ => 0,
                 };
-                let slice = match (m, n, k) {
-                    (_, 1024 | 3072 | 4096, _) if self.device.aligned => text_chunk(m, n, k),
-                    (17..=32, 1024, 2048 | 3072) => k / 2,
-                    (2..=6, 1024, 3072) => 384,
-                    (2..=16, 1024, 4096) if self.device.sdpa64 => 256,
-                    (17..=35 | 64, 1024, 4096) if self.device.sdpa64 => 2048,
-                    (51..=63, 1024, 4096) if self.device.sdpa64 => 832,
-                    (384 | 768, 64, 2048) if mixed_dense || self.device.aligned => 704,
-                    (384 | 768, 2048, 2048) if self.device.aligned => 704,
-                    (384, 8192, 2048) if self.device.aligned => 1024,
-                    (384, 2048, 8192) if self.device.aligned => 832,
-                    (256 | 512, 2048, 8192) if self.device.aligned => 1664,
-                    (256 | 512, 64, 2048) if mixed_dense || self.device.aligned => 448,
-                    (768 | 1024 | 1536 | 2048 | 4096, 2048, 8192) if self.device.aligned => 2752,
-                    _ => k,
-                };
+                let slice = projection_slice(
+                    [m, n, k],
+                    mixed_dense,
+                    self.device.aligned,
+                    self.device.sdpa64,
+                    if matches!(op, Gemm { .. }) && !mixed_dense {
+                        self.legacy
+                    } else {
+                        LegacyAlignment::default()
+                    },
+                );
                 let params = [
                     m as u32,
                     n as u32,
@@ -1224,6 +1276,11 @@ impl Backend for Vulkan {
                     0,
                 ];
                 let subgroups = grid(rows.div_ceil(4));
+                let legacy = if matches!(op, Attention { .. }) {
+                    self.legacy
+                } else {
+                    LegacyAlignment::default()
+                };
                 match (self.device.subgroup32, dim) {
                     (true, 128)
                         if self.device.text_sdpa
@@ -1235,14 +1292,21 @@ impl Backend for Vulkan {
                     {
                         launch!("sdpa_text128", params, grid(q.div_ceil(16) * heads))
                     }
-                    (true, 128) if self.compensated_attention(128) && !causal && heads == kv => {
+                    (true, 128)
+                        if !causal
+                            && heads == kv
+                            && (self.compensated_attention(128) || legacy.sdpa128(q, k)) =>
+                    {
                         launch!("sdpa128", params, grid(q.div_ceil(16) * heads))
                     }
                     (true, 128) if self.device.shuffle && causal && k <= 32 && q == k => {
                         launch!("causal_short", params, subgroups)
                     }
                     (true, 128)
-                        if self.device.aligned && causal && (33..=1024).contains(&k) && q == k =>
+                        if (self.device.aligned || legacy.qwen)
+                            && causal
+                            && (33..=1024).contains(&k)
+                            && q == k =>
                     {
                         launch!("causal_long", params, subgroups)
                     }
@@ -1267,7 +1331,7 @@ impl Backend for Vulkan {
                         if self.compensated_attention(64)
                             && !causal
                             && heads == kv
-                            && (self.device.aligned || (q <= 64 && k <= 64)) =>
+                            && (self.device.aligned || legacy.adapter || (q <= 64 && k <= 64)) =>
                     {
                         launch!("sdpa64", params, grid(q.div_ceil(16) * heads))
                     }

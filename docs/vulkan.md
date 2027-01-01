@@ -149,3 +149,10 @@ A55 在通过能力检查的 RTX 4080 SUPER 上默认启用双行调制。其他
 实卡 `round128_matches_separate_fp32_bits` 覆盖舍入中点、正负零、次正规数、溢出边界和密集归约，4,194,304 个 FP32 结果与两次 dispatch 逐位一致。日志在 `artifacts/mp/vkround-unit-a54.log`。独立自由采样 `artifacts/mp/large/vkround-a54` 覆盖标准和 2.9B DPM++ 2M 及长提示两种求解器。232 项达标，224 项和全部 48 步 latent 逐字节相同，232 项误差与 A50 一致。详见[整图性能](performance-optimization.md)。
 A57 同时启用双行调制和 round128，在 `artifacts/mp/large/vkround-a57` 逐一确认四份 CLI 报告包含两个内核。232 项达标、224 项逐字节一致，48 步 latent 全部逐字节一致。整份指标 CSV 与单独启用 round128 的 A54 相同，各行也与 A50 对应样例一致。
 A58 起仅在 RTX 4080 SUPER（10de:2702）的混合投影上默认启用 round128。可用 `ANIMA_VK_ROUND_GEMM=0` 保留独立舍入。其他具备相同协作矩阵能力的 NVIDIA 设备仍需显式选择。两轮配对数据见[性能记录](performance-optimization.md)。
+## A60 旧版长提示的分项复验
+
+仅在显式 `--vulkan-fast` 下读取 `ANIMA_VK_LEGACY_ALIGN`。这是对旧版 FP32 激活路径的差分诊断，Auto、`--precision fast`、Precise 都不读取。用逗号选择 `text-gemm`（文本分段）、`qwen`（因果长序列）、`adapter`（长 64 维补偿注意力）、`dit`（DiT 分段）、`square` 或 `rect`（128 维的 Q、K 序列长度相同或不同）。`text` 代表前三项，`all` 开启六项，缺省和 `0` 均关闭。需要相应协作矩阵、子组和共享内存能力。JSON 的 `legacy_alignment` 记录实际开关，实验值不可用于声称旧路径原有的速度。
+
+在 512×384、种子 9876、Shift 3、12 步、Qwen 687 和 T5 781 词元的原始长提示上跑了[12 种配置、24 条完整轨迹](benchmark/legacy-long-a60.csv)。原始数据 `artifacts/mp/large/legacy-v60-test-0` 至 `-11`。每次执行 `tools/solver_matrix.py --references artifacts/round2/more --original artifacts --devices vulkan --long-prompt --vulkan-fast`，指定独立 `--out` 和 v60 `--exe`。所有失败都保留。
+
+缺省时第一处偏差为正向 text，DPM++ 2M 末步相对 RMSE 0.034469。仅 `text` 时首次偏差移至 RoPE，DPM++ 2M 达标但 Euler A 未达标。再加 `dit` 时首次偏差是 attention，DPM++ 2M 末步相对 RMSE 0.052357。再单独加 `square` 时首差为 block0。只有六项全开在这批测试中同时通过两个求解器，24 步 latent 全部逐字节一致，其代价包含完整补偿注意力，不能算作快速解法。未将它设为旧版吞吐路径默认值。正式复现高精度时仍使用 Precise。显式 FP16 对应独立 Forge 参考的两条长提示在新 Vulkan 混合路径上均已达标。

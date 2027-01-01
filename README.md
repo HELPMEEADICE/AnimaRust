@@ -8,6 +8,8 @@ Anima 系列的 Rust 原生文生图引擎。当前为 **0.1.0-dev**，提供命
 
 Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的加权提示。CUDA 与 Vulkan 精确模式通过 20 组对照。Vulkan 快速模式在一组长提示 DPM++ 2M 测试中未达到原阈值。需要复现时使用支持精确模式的显卡并指定 `--vulkan-precise`。
 
+最新代码在 SM89 上支持 28/40 层的稠密 DiT 离线 LoRA。标准版 512²、12 步 DPM++ 2M 的[配对基准](docs/paired-performance.md)验证了全部 16 对 RGB，10 张热图从请求到主机 RGB 的中位耗时为 CUDA 752.400 ms、Forge 864.825 ms。CUDA 的 VAE 更慢，整卡占用也更高。此结果限于该硬件、输入和计时口径。Vulkan 独立混合精度路径的实测见[投影优化](docs/performance-optimization.md)。
+
 [A50 Windows 开发包实测](docs/release-a50.md)覆盖 CUDA、Vulkan 和双端构建，包含 [SageAttention2 整网](docs/sage-validation.md)。解压后跑了六组独立检查，双端程序另通过 9 组默认 BF16、20 组显式 FP16 和 20 组 Precise 自由采样。保留 [A33 历史快照](docs/release-a33.md)。
 
 ## 选择精度

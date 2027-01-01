@@ -89,3 +89,4 @@ A50 解压快照之后，SM89 上的 40 层稠密 BF16 模型也可在 512²、�
 | Silvermoon v2329B | seed 1234，67/67 | seed 6311，75/75 | seed 6312，83/83 |
 
 独立 CPU 随机源、Shift 1、CFG 4。所有单元格均为逐字节一致项数，保留全部 40 层、两路预测、每步 latent、VAE 与 RGB。合计 450 项，其中 120 项为去噪步。[逐项结果](benchmark/sage-40-a53.csv)与 `artifacts/mp/large/sage-matrix-a53-40` 对应。另在同一程序上复验标准 28 层的三种 12 步求解器，165 项全部逐字节一致，见 `sage-matrix-a53-28`。
+A61 的联合 DiT、Qwen 秩 8 LoRA 在标准版显式 FP16 上已通过双端自由采样，CUDA Auto 确认选择与显式 FP16 一致的基础计划，见[文本分支验收](text-lora.md)。默认 BF16 Sage 对含文本矩阵的合并继续回退。旧版长提示诊断开关仅用于[分项复验](vulkan.md)。

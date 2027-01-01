@@ -1,4 +1,5 @@
 //! Vulkan compute backend. All model operations execute as SPIR-V kernels.
+mod legacy;
 mod memory;
 mod ops;
 mod profile;
@@ -6,6 +7,7 @@ mod queue;
 mod text_reduction;
 use anyhow::{Context, Result, ensure};
 use gpu_allocator::MemoryLocation;
+pub use legacy::LegacyAlignment;
 pub use memory::{Buf, devices};
 use memory::{Device, Kind, Pool};
 use queue::Queue;
@@ -14,6 +16,7 @@ use std::{cell::RefCell, rc::Rc};
 /// One Vulkan device with a single ordered compute and transfer queue.
 pub struct Vulkan {
     device: Rc<Device>,
+    legacy: LegacyAlignment,
     pool: Rc<Pool>,
     queue: RefCell<Queue>,
 }
@@ -24,8 +27,8 @@ impl Vulkan {
         self.device.cooperative
     }
 
-    /// Whether compensated attention is selected for eligible equal-head
-    /// non-causal attention problems with this head dimension.
+    /// Whether compensated attention is enabled by the normal device plan.
+    /// Excludes shape-specific legacy experiments.
     pub fn compensated_attention(&self, dim: usize) -> bool {
         self.device.shuffle
             && match dim {
@@ -51,6 +54,31 @@ impl Vulkan {
         Self::open(index, Some(precise))
     }
 
+    /// Replay a legacy fast trace with selected reference kernels. Never
+    /// silently substitute a different experiment on an unsupported device.
+    pub fn with_legacy_alignment(index: usize, plan: LegacyAlignment) -> Result<Self> {
+        let mut gpu = Self::with_precision(index, false)?;
+        let shared = gpu.device.limits.max_compute_shared_memory_size;
+        ensure!(
+            !(plan.text_gemm || plan.dit_gemm) || gpu.cooperative_matrix(),
+            "legacy GEMM alignment requires cooperative matrices"
+        );
+        ensure!(
+            !plan.qwen || (gpu.device.shuffle && shared >= 16 * 1024),
+            "legacy Qwen alignment requires 32-lane shuffle and 16 KiB of shared memory"
+        );
+        ensure!(
+            !(plan.adapter || plan.square || plan.rect) || gpu.compensated_attention(64),
+            "legacy compensated attention requires enabled 16x8x8 matrix support and 32-lane shuffle"
+        );
+        ensure!(
+            !(plan.square || plan.rect) || shared >= 20 * 1024,
+            "legacy sdpa128 requires 20 KiB of shared memory"
+        );
+        gpu.legacy = plan;
+        Ok(gpu)
+    }
+
     /// Prefer compensated attention where hardware permits. Only feature
     /// availability selects the path. Driver and shader failures propagate.
     pub fn prefer_precision(index: usize) -> Result<Self> {
@@ -62,6 +90,7 @@ impl Vulkan {
         let queue = RefCell::new(Queue::new(device.clone())?);
         Ok(Self {
             device,
+            legacy: LegacyAlignment::default(),
             queue,
             pool: Rc::default(),
         })

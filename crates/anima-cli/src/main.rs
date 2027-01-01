@@ -72,8 +72,12 @@ struct Options {
     #[arg(long)]
     vulkan_precise: bool,
     /// Prefer throughput over reference rounding for Vulkan DiT attention.
+    /// Optional ANIMA_VK_LEGACY_ALIGN diagnostics apply only to this switch.
     #[arg(long, conflicts_with = "vulkan_precise")]
     vulkan_fast: bool,
+    #[cfg(feature = "vulkan")]
+    #[arg(skip)]
+    legacy_alignment: anima_vulkan::LegacyAlignment,
     #[arg(long, default_value_t = 0)]
     device: usize,
     #[arg(long)]
@@ -242,6 +246,19 @@ fn run<B: Backend>(
     let mut precision = engine.prepare_precision(&req)?.report();
     if opt.vulkan_fast {
         precision["mode"] = json!("legacy-vulkan-fast");
+        #[cfg(feature = "vulkan")]
+        if opt.legacy_alignment != anima_vulkan::LegacyAlignment::default() {
+            let a = opt.legacy_alignment;
+            precision["experimental"] = json!(true);
+            precision["legacy_alignment"] = json!({
+                "text_gemm_reference_splits": a.text_gemm,
+                "qwen_causal_long_33_to_1024": a.qwen,
+                "adapter_sdpa64_over_64": a.adapter,
+                "dit_gemm_reference_splits": a.dit_gemm,
+                "sdpa128_square": a.square,
+                "sdpa128_rectangular": a.rect,
+            });
+        }
     }
     eprintln!("{device_name} precision: {precision}");
     let precision_init_s = prepare.elapsed().as_secs_f64();
@@ -427,8 +444,16 @@ fn main() -> Result<()> {
                     let precise = opt.precision == Some(Precision::Precise) && !opt.vulkan_fast;
                     let sensitive = opt.dit_precision == Some(Precision::Precise)
                         || opt.attention == Attention::Reference;
-                    let gpu = if precise || opt.vulkan_fast {
-                        Vulkan::with_precision(opt.device, precise)?
+                    let gpu = if opt.vulkan_fast {
+                        if let Some(value) = std::env::var_os("ANIMA_VK_LEGACY_ALIGN") {
+                            opt.legacy_alignment = value
+                                .to_str()
+                                .context("ANIMA_VK_LEGACY_ALIGN requires UTF-8")?
+                                .parse()?;
+                        }
+                        Vulkan::with_legacy_alignment(opt.device, opt.legacy_alignment)?
+                    } else if precise {
+                        Vulkan::with_precision(opt.device, true)?
                     } else if sensitive && configured.is_none() {
                         Vulkan::prefer_precision(opt.device)?
                     } else {
