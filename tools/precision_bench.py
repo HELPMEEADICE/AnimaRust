@@ -71,11 +71,12 @@ def runs(c):
             yield backend, index + 1, count
 
 
-def gpu_sample():
-    command = ["nvidia-smi", "-i", "0", "--query-gpu=" + GPU_FIELDS, "--format=csv,noheader,nounits"]
+def gpu_sample(*, capability=False):
+    fields = GPU_FIELDS + (",compute_cap" if capability else "")
+    command = ["nvidia-smi", "-i", "0", "--query-gpu=" + fields, "--format=csv,noheader,nounits"]
     result = subprocess.check_output(command, text=True, stderr=subprocess.STDOUT, timeout=10)
     values = next(csv.reader([result.strip()], skipinitialspace=True))
-    return dict(zip(GPU_FIELDS.split(","), values, strict=True))
+    return dict(zip(fields.split(","), values, strict=True))
 
 
 def monitor(directory, command, *, env, cwd=None, check=True):
@@ -196,6 +197,48 @@ def check_cfg(c, job):
                          f"{job['cfg_batch']}, expected {expected}")
 
 
+def check_sage_config(c):
+    if "vulkan" in c["engines"] or c["forge_precision"] != "default":
+        raise ValueError("Sage requires Forge default and CUDA SM89, no Vulkan")
+    if (c["memory"] != "high" or c["precision"] != "auto"
+            or any(c[k + "_precision"] not in (None, "auto") for k in ("dit", "text", "vae"))):
+        raise ValueError("Sage requires --memory high and Auto precision for every component")
+    if (c["width"], c["height"]) != (512, 512) or cfg_batch(c) != 2 or c["lora"]:
+        raise ValueError("Sage requires 512x512, batched CFG with CFG > 1, and no LoRA")
+
+
+def check_sage_forge(report):
+    if report.get("sm") != [8, 9] or report.get("profile") != "default":
+        raise ValueError("Sage requires Forge default on SM89")
+    expected = dict(dit="attention_sage", qwen="attention_pytorch", vae="pytorch_attention_vae")
+    for name, function in expected.items():
+        if report.get("attention", {}).get(name) != function:
+            raise ValueError(f"Unexpected Forge {name} attention, expected {function}")
+    for name in ("dit", "text", "vae"):
+        counts = report.get("precision", {}).get(name, {})
+        if (set(counts) != {"torch.bfloat16"} or counts["torch.bfloat16"] <= 0
+                or report.get("packed_parameters", {}).get(name) != {}):
+            raise ValueError(f"Sage requires unpacked BF16 Forge {name} weights")
+
+
+def check_sage_native(plan, jobs):
+    # A CLI supporting --attention does not by itself guarantee the SM89 pipeline ran.
+    expected = dict(mode="auto", sage=True, accelerated_bf16=True, dit="bf16",
+                    source_text_weights=True, text="fp32-dense", residual="bf16",
+                    sampler="fp32", quantized=False, resolution=[512, 512], fallback=None)
+    for key, value in expected.items():
+        if key not in plan or plan[key] != value:
+            raise ValueError(f"Unexpected CUDA Sage {key}, expected {value!r}")
+    for key, markers in (("attention", ("SageAttention", "SM89", "INT8", "E4M3FN")),
+                         ("gemm", ("cuBLASLt", "BF16", "FP32")),
+                         ("vae", ("BF16", "FP32")), ("vae_attention", ("BF16", "FP32"))):
+        if any(marker not in (plan.get(key) or "") for marker in markers):
+            raise ValueError(f"Unexpected CUDA Sage {key} kernel")
+    for job in jobs:
+        if job.get("memory") != "High":
+            raise ValueError(f"CUDA Sage seed {job['seed']} did not use High memory")
+
+
 def run(c, out, backend, launch, count):
     reuse = backend == "forge" and c["forge_results"]
     folder = (Path(reuse) if reuse else out) / f"{backend}-{launch}"
@@ -212,6 +255,8 @@ def run(c, out, backend, launch, count):
         if (report["models"] != c["files"] or report["rng"] != c["rng"]
                 or report["profile"] != c["forge_precision"]):
             raise ValueError(f"Forge metadata mismatch in {folder}")
+        if c.get("attention") == "sage":
+            check_sage_forge(report)
         jobs = report["images"]
         first = dict(started_unix_ns=report["started_unix_ns"], lora_s=report["lora_s"],
                      model_open_s=report["load_seconds"], initialize_s=report["initialize_seconds"])
@@ -224,6 +269,10 @@ def run(c, out, backend, launch, count):
         if (not isinstance(precision, dict) or precision.get("mode") != c["precision"]
                 or any(j["precision"] != precision for j in jobs)):
             raise ValueError(f"Missing or changing native precision in {folder}")
+        if c.get("attention") == "sage":
+            check_sage_native(precision, jobs)
+        elif precision.get("sage"):
+            raise ValueError(f"Unexpected CUDA Sage pipeline in {folder}")
         write(folder / "results.json", jobs)
     if len(jobs) != count:
         raise ValueError(f"Missing images in {folder}")
@@ -387,8 +436,12 @@ def configure(args):
     out = args.out.resolve()
     if out.is_relative_to(forge.parent) or out.exists():
         raise ValueError("Use a new directory outside the Forge installation")
+    sage = args.attention == "sage"
+    if args.memory is None:
+        args.memory = "high" if sage else "auto"
     if args.engines is None:
-        args.engines = list(ENGINES[1:] if args.forge_results else ENGINES)
+        engines = ("forge", "cuda") if sage else ENGINES
+        args.engines = list(engines[1:] if args.forge_results else engines)
     if args.forge_results:
         if "forge" in args.engines or out.is_relative_to(args.forge_results.resolve()):
             raise ValueError("Use a separate native output directory with --forge-results")
@@ -407,6 +460,8 @@ def configure(args):
     if "<lora:" in args.prompt.lower():
         raise ValueError("Use --lora PATH:WEIGHT for both runtimes")
     c = vars(args).copy()
+    if sage:
+        check_sage_config(c)
     c.update(forge=str(forge), out=str(out), scheduler=SOLVERS[args.solver], batch_size=1,
              cfg_batch=cfg_batch(c),
              forge_results=str(args.forge_results.resolve()) if args.forge_results else None,
@@ -447,9 +502,11 @@ def main():
     parser.add_argument("--precision", choices=["auto", "precise", "fast"], default="auto")
     for component in ("dit", "text", "vae"):
         parser.add_argument(f"--{component}-precision", choices=["auto", "precise", "fast"])
-    parser.add_argument("--attention", choices=["auto", "reference", "fp16"])
+    parser.add_argument("--attention", choices=["auto", "reference", "fp16", "sage"],
+                        help="sage selects the experimental Forge default / CUDA SM89 BF16 comparison")
     parser.add_argument("--forge-precision", choices=["default", "fp16"], default="default")
-    parser.add_argument("--memory", choices=["auto", "high", "normal", "low", "cpu-offload"], default="auto")
+    parser.add_argument("--memory", choices=["auto", "high", "normal", "low", "cpu-offload"],
+                        help="Default: high for Sage, auto otherwise")
     parser.add_argument("--serial-cfg", action="store_true", help="Run both engines with serial CFG")
     parser.add_argument("--rng", choices=["CPU", "NV"], default="CPU")
     parser.add_argument("--noise", type=Path, help="Reuse one fixed f32 initial noise on all runs")
@@ -469,7 +526,10 @@ def main():
     c = configure(args)
     if not shutil.which("nvidia-smi"):
         raise RuntimeError("This paired NVIDIA benchmark requires nvidia-smi")
-    c["gpu"] = gpu_sample()
+    sage = c["attention"] == "sage"
+    c["gpu"] = gpu_sample(capability=True) if sage else gpu_sample()
+    if sage and c["gpu"].get("compute_cap") != "8.9":
+        raise ValueError("Sage requires an NVIDIA SM89 GPU")
     out = Path(c["out"])
     if c["forge_results"]:
         verify_previous(c)
@@ -510,12 +570,21 @@ def main():
     ]
     if c["forge_results"]:
         limits.append("Forge was run earlier. Check both telemetry logs for clock, load and thermal differences.")
+    if sage:
+        limits.append("Experimental SM89 SageAttention comparison. Kernel reduction orders, prompt caches "
+                      "and memory policies can differ. Timings do not establish arithmetic equivalence.")
+        if "forge" in c["engines"]:
+            limits.append("Forge default: checked loaded BF16 weights and configured attention functions "
+                          "at each launch. These records do not trace every activation or kernel.")
+        if "cuda" in c["engines"]:
+            limits.append("CUDA Auto high: checked each CLI plan for source weights with FP32 dense text, "
+                          "BF16 DiT and VAE, INT8 QK and E4M3FN PV. See the CLI memory accounting scope.")
     for engine in c["engines"]:
         plans = [p["precision"] for p in processes if p["engine"] == engine]
         if any(p != plans[0] for p in plans):
             raise ValueError(f"Different precision plans across {engine} processes")
         if engine != "forge":
-            for key in ("cfg", "differences"):
+            for key in ("cfg", "differences", "memory_accounting"):
                 if plans[0].get(key):
                     limits.append(f"{engine} {key}: {plans[0][key]}")
     if inputs:

@@ -1,4 +1,5 @@
 """CPU-only checks for paired benchmark accounting and read-only reuse."""
+from collections import Counter
 import hashlib
 import json
 import math
@@ -13,6 +14,17 @@ import precision_bench as bench
 
 
 class TimingTests(unittest.TestCase):
+    def test_capability_query_only_for_sage(self):
+        for enabled in (False, True):
+            fields = bench.GPU_FIELDS + (",compute_cap" if enabled else "")
+            samples = ["data"] * len(bench.GPU_FIELDS.split(","))
+            if enabled:
+                samples.append("8.9")
+            with patch.object(bench.subprocess, "check_output", return_value=", ".join(samples)) as query:
+                row = bench.gpu_sample(capability=enabled)
+            self.assertIn("--query-gpu=" + fields, query.call_args.args[0])
+            self.assertEqual(row.get("compute_cap"), "8.9" if enabled else None)
+
     def test_percentiles(self):
         stats = bench.statistics_row([3, 1, 2])
         self.assertEqual((stats["n"], stats["mean"], stats["median"]), (3, 2, 2))
@@ -98,6 +110,129 @@ class TimingTests(unittest.TestCase):
             image.save(out / "forge-1" / "first.png")
             with self.assertRaises(ValueError):
                 bench.verify_previous(c)
+
+
+class SageTests(unittest.TestCase):
+    def setUp(self):
+        self.plan = dict(mode="auto", sage=True, accelerated_bf16=True, dit="bf16",
+                         source_text_weights=True, text="fp32-dense", residual="bf16",
+                         sampler="fp32", quantized=False, resolution=[512, 512], fallback=None,
+                         memory_accounting="Includes both persistent Lt workspaces.",
+                         attention="SageAttention 2 SM89, per-thread INT8 QK, E4M3FN PV",
+                         gemm="cuBLASLt BF16 x BF16 -> BF16, FP32 accumulation",
+                         vae="BF16 tiled im2col and cuBLASLt, FP32 accumulation",
+                         vae_attention="BF16 Tensor Core SDPA, FP32 online softmax")
+        self.components = ("dit", "text", "vae")
+        self.forge = dict(profile="default", sm=[8, 9], flags=[],
+                          attention=dict(dit="attention_sage", qwen="attention_pytorch",
+                                         vae="pytorch_attention_vae"),
+                          precision={k: {"torch.bfloat16": 20} for k in self.components},
+                          packed_parameters={k: {} for k in self.components})
+
+    def test_reject_unsupported_settings_before_launch(self):
+        c = dict(engines=["forge", "cuda"], forge_precision="default", precision="auto",
+                 dit_precision=None, text_precision="auto", vae_precision=None, memory="high",
+                 width=512, height=512, serial_cfg=False, cfg=4, lora=[])
+        bench.check_sage_config(c)
+        for bad in (dict(engines=["vulkan"]), dict(forge_precision="fp16"), dict(precision="fast"),
+                    dict(dit_precision="precise"), dict(text_precision="fast"), dict(vae_precision="fast"),
+                    dict(memory="low"), dict(memory="auto"), dict(height=768), dict(width=1024),
+                    dict(serial_cfg=True), dict(cfg=1), dict(lora=["fixture"])):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.check_sage_config(dict(c, **bad))
+
+    def test_reject_wrong_forge_path_or_weights(self):
+        bench.check_sage_forge(self.forge)
+        for bad in (dict(sm=[8, 6]), dict(profile="fp16"), dict(attention={}),
+                    dict(attention=dict(self.forge["attention"], dit="attention_pytorch")),
+                    dict(attention=dict(self.forge["attention"], vae="attention_sage")),
+                    dict(packed_parameters=dict(self.forge["packed_parameters"], dit={"int8": 3}))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.check_sage_forge(dict(self.forge, **bad))
+        for name in self.components:
+            precision = dict(self.forge["precision"])
+            precision[name] = {"torch.float16": 1, "torch.bfloat16": 19}
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                bench.check_sage_forge(dict(self.forge, precision=precision))
+
+    def test_reject_native_fallback_and_changed_memory(self):
+        jobs = [dict(memory="High", seed=1234 + i) for i in range(14)]
+        bench.check_sage_native(self.plan, jobs)
+        for bad in (dict(sage=False), dict(dit="fp16"), dict(quantized=True), dict(vae="fp16"),
+                    dict(source_text_weights=False), dict(vae_attention="fp32"),
+                    dict(attention="SDPA"), dict(gemm="cuBLASLt FP16"),
+                    dict(fallback="device lacks BF16"), dict(accelerated_bf16=False)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bench.check_sage_native(dict(self.plan, **bad), jobs)
+        jobs[-1]["memory"] = "Low"
+        with self.assertRaisesRegex(ValueError, "1247"):
+            bench.check_sage_native(self.plan, jobs)
+
+    def test_paired_sage_cold_hot_and_report(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake = root / "fake"
+            fake.write_bytes(b"fixture")
+            gpu = dict(name="Test", uuid="id", driver_version="v1", compute_cap="8.9")
+            image = Image.new("RGB", (512, 512))
+            image.putpixel((3, 4), (255, 255, 255))
+            digest = hashlib.sha256(image.tobytes()).hexdigest()
+
+            def records(folder, engine, count):
+                image.save(folder / bench.image_name(engine, 0, count))
+                bench.write(folder / "process.json", dict(started_ns=1, returncode=0))
+                bench.table(folder / "gpu.csv", [gpu])
+                return [dict(backend=engine, device_name="Test", seed=1234 + i,
+                             png_s=.1 if i == 0 else None, text_s=.1, denoise_s=.5,
+                             vae_s=.2, it_s=24, inference_s=1, peak_mib=3, steps_s=[.04] * 12)
+                        for i in range(count)]
+
+            def isolate(forge, folder, count, *args, **kwargs):
+                jobs = records(folder, "forge", count)
+                for job in jobs:
+                    job.update(cfg_batches=[2] * 12, rgb_sha256=digest)
+                bench.write(folder / "results.json", dict(
+                    self.forge, images=jobs, started_unix_ns=2, initialize_seconds=1,
+                    load_seconds=.5, lora_s=None, rng="CPU", models=[str(fake)] * 3))
+
+            def monitor(folder, command, **kwargs):
+                self.assertEqual(command[1], "benchmark")
+                for flag, value in dict(attention="sage", memory="high", precision="auto", backend="cuda").items():
+                    self.assertEqual(command[command.index("--" + flag) + 1], value)
+                jobs = records(folder, "cuda", int(command[command.index("--batch-size") + 1]))
+                for job in jobs:
+                    job.update(precision=self.plan, memory="High", cfg_batch=2,
+                               started_unix_ns=2, model_open_s=.5, gpu_init_s=.1)
+                (folder / "stdout.log").write_text("\n".join(map(json.dumps, jobs)), encoding="utf-8")
+
+            out = root / "results"
+            argv = ["bench", "--out", str(out), "--attention", "sage", "--exe", str(fake),
+                    "--forge", str(root / "install" / "private"), "--model", str(fake),
+                    "--text-encoder", str(fake), "--vae", str(fake), "--inputs", str(fake)]
+            with (patch.object(sys, "argv", argv), patch.object(bench, "gpu_sample", return_value=gpu),
+                  patch.object(bench, "monitor", monitor), patch.object(bench, "isolate", isolate),
+                  patch.object(bench.shutil, "which", return_value="mock"),
+                  patch.object(bench, "verify_inputs", return_value=dict(errors=[])), patch("builtins.print")):
+                with patch.dict(gpu, compute_cap="7.5"), self.assertRaisesRegex(ValueError, "SM89"):
+                    bench.main()
+                self.assertFalse(out.exists())
+                bench.main()
+            report = json.loads((out / "report.json").read_text("utf-8"))
+            self.assertFalse(report["strict_comparison"])
+            self.assertEqual(report["config"]["engines"], ["forge", "cuda"])
+            self.assertEqual(report["config"]["gpu"]["compute_cap"], "8.9")
+            self.assertTrue(any("SageAttention" in line for line in report["caveats"]))
+            self.assertTrue(any(self.plan["memory_accounting"] in line for line in report["caveats"]))
+            self.assertEqual(len(report["first_rgb"]), 3)
+            self.assertEqual(len(report["processes"]), 6)
+            for engine in ("forge", "cuda"):
+                phases = Counter(r["phase"] for r in report["images"] if r["engine"] == engine)
+                self.assertEqual(phases, dict(cold=3, warmup=3, hot=10))
+                hot = [s for s in report["stats"] if s["engine"] == engine and s["phase"] == "hot"
+                       and s["metric"] == "inference_s"]
+                self.assertEqual([s["n"] for s in hot], [10])
 
 
 if __name__ == "__main__":
