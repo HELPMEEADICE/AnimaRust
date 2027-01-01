@@ -11,10 +11,15 @@ def apply_loras(forge, model, loras):
         return None
     import torch
     from backend.args import dynamic_args
+    from modules import shared
 
     private = Path.cwd() / "private_lora"
     shutil.copytree(forge / "extensions-builtin/sd_forge_lora", private,
                     ignore=shutil.ignore_patterns("__pycache__", ".git"))
+    # Extensions are disabled during initialization. The built-in loader
+    # expects this option and creates its discovery directory when imported.
+    shared.cmd_opts.lora_dir = str(private / "empty")
+    shared.cmd_opts.lora_dirs = []
     sys.path.insert(0, str(private))
     import networks
 

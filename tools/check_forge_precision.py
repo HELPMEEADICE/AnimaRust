@@ -64,6 +64,8 @@ def verify(root):
     observed = [[] for _ in range(2)]
     for step, branch in zip(meta["timesteps"], meta["cfg_batches"], strict=True):
         for t, j in zip(step, branch, strict=True):
+            if j not in (0, 1):
+                raise ValueError(f"Unexpected CFG branch {j}")
             observed[j].append(t)
     if observed != [levels.tolist()] * 2:
         raise ValueError("DiT timesteps disagree with the sampler")

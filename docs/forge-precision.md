@@ -37,8 +37,8 @@
 | 调制、SiLU、gate | D | D→D | D 局部投影加共享投影，D 的 `1 + scale` | 合并 CFG 首块用 WMMA，串行为 GEMV | 原生共享时间和调制，须按 CFG 形态重测 |
 | AdaLN、块残差 | — | R→R | 层归一化 F 统计，`addcmul` 后转 D 送入分支 | H 对照在第一个块前显式 `.float()`，B 缺省除法和输出回 B | 原生 F 残差，H 的调制舍入位置见下 |
 | DiT Q/K/V、MLP、输出投影 | D | D→D | Tensor Core F 累加，B 分段归约精度未锁定 | `cutlass_80_tensorop_*_s16816gemm`、`ampere_*_s1688gemm` | H 乘数、F 累加，部分中间存储为 F |
-| DiT 自注意力 RMS + RoPE | D | D→D | 频率指数、幂和倒数 H，位置和三角表 F | `comfy_kitchen.rms_rope_split_half`，44/42/42 | 融合 F 统计和旋转，H 舍入 |
-| DiT 交叉 Q/K 归一化 | D | D→D | RMSNorm 统计 F，输出 D | `aten.rms_norm` | F 统计后转 H，核对权重舍入 |
+| DiT 自注意力 RMS + RoPE | D | D→D | 频率指数、幂和倒数 H，位置和三角表 F。对照在 RMS 和旋转之间舍入 H | `comfy_kitchen.rms_rope_split_half`，44/42/42 | 融合 F 统计和旋转，H 舍入 |
+| DiT 交叉 Q/K 归一化 | D | D→D | RMSNorm 统计 F，乘完权重后转 D | `aten.rms_norm` | F 统计后转 H，归约顺序与自注意力不同 |
 | DiT 注意力，缺省 | — | B→B | Q/K 逐线程 INT8，V 为 E4M3FN，缩放 F，PV 为 F+H | `sageattention_qattn_sm89.qk_int8_sv_f8_accum_f16_fuse_v_scale_attn_inst_buf` | 暂无此原生路径，不能报告同精度 |
 | DiT 注意力，FP16 对照 | — | H→H | 64×64×128 分块，softmax 内部寄存器精度未直接证实 | `cudnn_generated_fort_native_sdpa_sm80_flash_fprop_wmma_f16_knob_3_64x64x128_4x1x1_kernel0_0` | H 乘积、F 在线归约，归约及概率舍入仍需逐值核查 |
 | GELU、末层 | D | D→D | R 在进入末层前转 D，LayerNorm 输出 D | `aten.gelu`、`FinalLayer` | H GEMM 与 GELU 边界，最终解包按 h,w,c |
@@ -58,6 +58,48 @@
 - 5 组共 3,932,160 个通道的 RGB 与 `floor((clamp(vae,-1,1)+1)*127.5)` 完全相同。仅 FP16 合并 DPM++ 2M 就有 385,167 个通道与 ties-to-even 不同。
 - SM89 上 SageAttention 的 Q/K 逐线程量化、V 的 E4M3FN 缓冲和 F 缩放表均由 Dispatch 记录。安装包 `sageattention/core.py` 按架构和 CUDA 版本分派，SM75 走独立 Triton 分支，SM80/86 的 PV 操作数为 H，SM89 根据版本选择 F+F 或 F+H。仅 SM89 的本次 F+H 分支经过实卡检查。
 
+## 首步 DiT 舍入实验
+
+[只读诊断工具](../tools/check_forge_dit.py)在 CPU 上读取已经捕获的算子输入、输出和原始模型文件。下列数字是每种运算次序与 Forge 对应层输出**数值不等的元素数**。除另有说明外使用 `fp16-serial` 第一步正向条件。全部 Q/K/V 都来自这次独立采样，SDPA 的比较点为输出投影之前，形状为 1024×16×128。每组算子独立重算，诊断没有参与采样。NumPy 2.3.5 的 FP32 矩阵乘法、归约、三角函数和倒平方根的舍入与 GPU 有差异，不能据此推断整网差分合格。
+
+### 自注意力与交叉注意力的 RMS
+
+从 `diag/kernels.json` 取 DiT 第一块中 `rope_kernel` 和 `vectorized_layer_norm_kernel<Half,float,true>` 对应的实际符号。用 `cuobjdump --dump-sass --gpu-architecture sm_89 --function <符号> <文件>` 只读检查本机 `comfy_kitchen/backends/cuda/_C.abi3.pyd`。检查 `torch/lib/torch_cuda.dll` 用其中的 `sm_86` 版本，此安装不含专用 SM89 映像。两者头宽均为 128，每个 warp 先在各 lane 串行累计四个平方，再按 16、8、4、2、1 的步长相加并广播。两者取数有以下区别。
+
+- 自注意力的 lane `i` 依次取 `i, i+32, i+64, i+96`。用 F 计算 `(x * inv_rms) * weight`，写入 H 后再转 F 参与 split-half 旋转，旋转结果写回 H。这与历史 Precise 参考的 F 路径不同。
+- 交叉注意力的 lane `i` 从 `4*i` 开始连续读取四个 H。归一化乘法与权重乘法均为 F，最后写入 H，V 为恒等映射。K 有 1,048,576 个元素，其中 63,488 个非零，填零行仍全部参与比较。
+
+| 固定输入 | Q 不等数 | K 不等数 |
+|---|---:|---:|
+| 自注意力，乘权重后舍入 H 再旋转 | 28 | 27 |
+| 自注意力，直到旋转完成才舍入 H | 217,109 | 217,524 |
+| 交叉注意力，乘权重后舍入 H | 52 | 1 |
+| 交叉注意力，乘权重前再舍入一次 H | 514,895 | 15,455 |
+
+### cuDNN Flash 注意力
+
+从 profiler 内核名得知候选 tile 为 64×64×128。重算时按键位置正向遍历，每次处理 64 列。基准候选对 F 的 QK 分数先乘 `1/sqrt(128)` 再乘 `log2(e)`，两次分别舍入 F。对当前和先前的所有列更新行最大值，用 `exp2` 重标已累积的分母和输出。新增未归一化指数按 F 计入分母，舍入为 H 后与 V 相乘，结果累加到 F，最后除以分母并舍入 H。一次仅替换表中的一个条件，第二组使用 `fp16-euler` 的合并 CFG 再测。
+
+| SDPA 候选，2,097,152 元素 | DPM++ 2M 串行 CFG | Euler 合并 CFG |
+|---|---:|---:|
+| 64 列正向 | 16,956 | 16,898 |
+| 32 列 | 187,649 | 186,551 |
+| 128 列 | 210,286 | 210,059 |
+| 64 列反向 | 531,375 | 530,763 |
+| 不将指数舍入 H 就与 V 相乘 | 435,796 | 433,853 |
+| 分母也使用舍入 H 后的指数 | 24,826 | 25,275 |
+| 按当前分母归一化后舍入 H，再与 V 相乘 | 582,465 | 580,973 |
+| QK 除以 √128 后舍入 H | 414,857 | 415,456 |
+| 合并两个缩放常量后做一次 F 乘法 | 17,551 | 17,295 |
+
+这支持 64 列正向更新、指数作乘数前舍入 H、分母保留 F 的实现。两个缩放常量的处理次序影响较小，CPU 对照不能确定 cuDNN 的精确指令顺序。这里没有使用 CPU 结果替代 Forge 参考。
+
+### 最后一层
+
+Dispatch 记录 `block27` 输出 F，末层 LayerNorm、两个加法、`addcmul` 和 Linear 均输出 H。将最后一个块的残差先舍入 H，按 F 统计 LayerNorm 再转 H，与观测到的 2,097,152 个归一化输出有 305 个不同。省略输入转换后有 643,534 个不同。
+
+令 `g = H(local + shared[:4096])`，前后两半分别给出 shift 和 scale。用捕获的 LayerNorm 输出 `z` 和原文件加载的 H 权重验证 65,536 个末层投影输出。输入为 `H(shift + z * H(1 + scale))` 时有 614 个值不同。省略 `1 + scale` 的 H 舍入后有 13,983 个不同。在加 shift 前另将乘积舍入 H 后有 28,849 个不同。按 `(h,w,c)` 解包实际线性层输出与 `pred` 全部相等。
+
 ## 复现完整参考
 
 选用新的输出目录。原安装只读，工具在输出树复制必要代码，禁写字节码，禁用额外扩展和下载。权重沿用原路径。工具不替换网络层、不改变预测、不回灌参考中间值，所有逐层文件保持小端 FP32。打开 profiler 或导出后耗时不可作为性能数据。
@@ -71,6 +113,8 @@ $py = Join-Path $root 'python\python.exe'
 & $py -I -B tools/forge_precision.py --forge $forge --out artifacts/new-serial --profile fp16 --serial --dispatch --kernels
 & $py -I -B tools/check_forge_precision.py artifacts/new-default
 & $py -I -B tools/check_forge_precision.py --diagnose artifacts/new-fp16 artifacts/new-serial
+$env:OPENBLAS_NUM_THREADS = '1'
+& $py -I -B tools/check_forge_dit.py artifacts/new-serial
 ```
 
 使用 `--solver euler` 对应 Uniform、`--solver euler-a` 对应 Simple、`--solver dpmpp-2m` 对应 Normal。Uniform 沿用 [Forge 基准](forge-benchmark.md) 的显式网格，后两者使用原始调度器。图像为 512²，12 步，CFG 4，shift 1，CPU 种子 1234，标准版、Qwen、Qwen Image VAE，正负提示取自 [forge_bench.py](../tools/forge_bench.py)。`manifest.json` 记录参数、来源哈希、全部节点和实际时间步。详细 I/O、参数、调用和内核在 `diag/{layers,tensors,calls,kernels}.json`。分析器采样 Qwen、适配器和 DiT 的首次第 0 块以及首次 VAE decoder，当前文本先算负提示。Dispatch 是选定算子的调用清单，包含诊断读回操作。每个独立工作进程只运行单图。
@@ -84,3 +128,25 @@ $py = Join-Path $root 'python\python.exe'
 | `fp16-euler-a-v2` | 对照 | Euler A | 合并 | 55 | `f2da665c5c077d0c` |
 
 三种合并 FP16 的像素摘要与历史 [Euler](benchmark/forge.json)、[Euler A](benchmark/forge-euler-a.json)、[DPM++ 2M](benchmark/forge-dpmpp-2m.json) 首图逐字节一致。Euler A 的初始噪声及 11 份祖先增量与独立 Torch CPU 发生器的连续输出逐个相等。第一轮 `fp16-euler-a` 因 RF 包装器按位置传 callback 而中止，原目录保留，使用签名绑定修正后重跑。上述结果核验的是 Python 参考，Rust 验收仍需用原 [阈值](../tools/fp16-flow.json) 逐层核对，包含全部去噪步骤、VAE 和 RGB。单算子结果不能代替完整采样。
+
+## LoRA 与量化模型
+
+同卡另跑四组完整 `process_images`。除模型、LoRA 和精度开关外，均采用上面的 DPM++ 2M / Normal 参数和合并 CFG。下表同时列出模型加载类型和实测的算子类型。对于 PyTorch 的封装张量，`parameter.dtype` 可能是逻辑输出类型，检查 `_qdata` 或 `gguf_cls` 才能辨认物理存储。
+
+| 参考目录 | 文件及实测节点 | 权重、输入与输出 | 累加、暂存和实际算子 | 与 AnimaRust 的差异 |
+|---|---|---|---|---|
+| `fp16-lora-v2` | 标准版 + `jinchi_style_anima_v1.safetensors:0.6`，55 节点 | LoRA 文件 H，rank 32，280 处匹配，未跳过。底模 H，合并结果 H | 通过内置 `sd_forge_lora` 的 `load_lora_for_models`，`online_mode=False`。实测 280 次 F×F→F 的 `aten.mm`，F 缩放，转 H 后加至临时 H 权重 | 原生默认对未旋转输入执行 H 低秩分支。对照需另测非破坏性合并、多个适配器和热切换 |
+| `quant-fp8` | `anima-base-v1.0-fp8.safetensors`，55 节点 | 250 个 `TensorCoreFP8E4M3Layout`，外层 B→B，激活进入量化层前由 B 转 E4M3FN，F 缩放 | 前两块为 B，首个量化 Q 投影在 block2。Dispatch 观察到 `comfy_kitchen.quantize_fp8`。本次仅采样 block0 内核，未直接确认量化层硬件乘法和累加精度 | 原生压缩存储，实际矩阵按 H 乘数、F 累加。不能按 FP8 Tensor Core 对比 |
+| `quant-gguf` | `anima-base-v1.0-Q4_K_S.gguf`，55 节点 | 450 个 Q4_K、60 个 Q5_K 模块。外置 Qwen 为 F，内置 adapter 为 H，DiT、VAE 为 B | `ForgeOperationsGGUF.Linear` 解包，首个 Q 投影实测 B 的乘、减和 B×B→B，Tensor Core F 累加。adapter 对应 H。此处未测整合式 GGUF | 原生量化矩阵解码后使用 H 乘数，条件与普通标准版对照须分开 |
+| `quant-int8` | `Anima-2.9B-preview-v1_int8_convrot.safetensors`，67 节点 | 640 个 `TensorWiseINT8Layout`，底层 INT8，外层 B→B | 首块 16 次 `quantize_int8_rowwise_convrot64_kernel`，6 次 `int8_gemv2_dequant_warp_kernel`，10 次 CUTLASS 16×8×32 Tensor Core 整数乘加。符号含 I32 累加、F 缩放、B 写出 | 原生的 W8A16 路径与 Forge 逐行动态量化 W8A8 不可直接等同 |
+
+这四次均通过 CPU 随机数、时间网格、正负条件调用、有限值、VAE→RGB、PNG 摘要复核。按表格顺序，解码 RGB SHA256 前 16 位为 `4aafd35072cb6abb`、`284098380ff5b43f`、`136aeddb552cd83b`、`03ac308d8c78a5a1`。首次 `fp16-lora` 因禁用扩展后未设置发现目录中止，修复为在隔离副本创建空目录并按原路径加载指定适配器。原始安装和权重均未改写。LoRA 在线模式、文本或 adapter LoRA 对上述精度的影响尚未通过完整 Forge 实测。
+
+```powershell
+$style = Join-Path $forge 'models/Lora/Style/jinchi_style_anima_v1.safetensors'
+& $py -I -B tools/forge_precision.py --forge $forge --out artifacts/new-lora --profile fp16 --lora "${style}:0.6" --dispatch --kernels
+& $py -I -B tools/forge_precision.py --forge $forge --out artifacts/new-fp8 --model artifacts/quant/anima-base-v1.0-fp8.safetensors --dispatch --kernels
+& $py -I -B tools/forge_precision.py --forge $forge --out artifacts/new-gguf --model artifacts/quant/anima-base-v1.0-Q4_K_S.gguf --dispatch --kernels
+& $py -I -B tools/forge_precision.py --forge $forge --out artifacts/new-int8 --model "$forge/models/Stable-diffusion/Anima-2.9B-preview-v1_int8_convrot.safetensors" --dispatch --kernels
+& $py -I -B tools/check_forge_precision.py artifacts/new-lora artifacts/new-fp8 artifacts/new-gguf artifacts/new-int8
+```

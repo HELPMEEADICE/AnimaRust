@@ -63,17 +63,24 @@ def load(forge, out, profile, files=FILES):
                       text=model.forge_objects.clip.cond_stage_model,
                       vae=model.forge_objects.vae.first_stage_model)
     precision = {}
+    packed = {}
     for name, component in components.items():
         counts = Counter()
+        layouts = Counter()
         for p in component.parameters():
             counts[str(p.dtype)] += p.numel()
+            if hasattr(p, "_qdata"):
+                layouts[str(p._layout_cls)] += 1
+            elif getattr(p, "gguf_cls", None) is not None:
+                layouts[p.gguf_cls.__name__] += 1
         precision[name] = dict(counts)
+        packed[name] = dict(layouts)
     metadata = dict(
         gpu=torch.cuda.get_device_name(), sm=torch.cuda.get_device_capability(),
         torch=str(torch.__version__), python=sys.version, cuda=torch.version.cuda,
         engine=type(model).__name__, rng=shared.opts.randn_source, profile=profile,
         flags=flags, models=list(map(str, paths)), initialize_seconds=init - start,
-        load_seconds=loaded - init, precision=precision,
+        load_seconds=loaded - init, precision=precision, packed_parameters=packed,
         allow_tf32=mm.allow_tf32, cudnn_allow_tf32=torch.backends.cudnn.allow_tf32,
         allow_fp16_accumulation=mm.allow_fp16_accumulation,
         allow_fp16_reduced_precision_reduction=mm.allow_fp16_reduced_precision_reduction,
@@ -283,9 +290,13 @@ def worker(a):
                 if getattr(w, "gguf_cls", None) is not None:
                     layers[path]["gguf"] = w.gguf_cls.__name__
             if path.startswith("dit.blocks.0.") and step == 1 and 0 in branch:
-                if path.endswith(("self_attn.q_proj", "self_attn.output_proj", "cross_attn.q_proj", "mlp.layer1")):
+                if path.endswith(("self_attn.q_proj", "self_attn.output_proj", "cross_attn.q_proj",
+                                  "cross_attn.output_proj", "mlp.layer1")):
                     i = branch.index(0)
                     save(path + ".in", args[0][i:i + 1], extra=True)
+            if path == "dit.final_layer.linear" and step == 1 and 0 in branch:
+                i = branch.index(0)
+                save(path + ".in", args[0][i:i + 1], extra=True)
             if path == "vae.conv2":
                 save("vae.input", args[0], extra=True)
             if path in ("text.qwen3_06b.model.layers.0.self_attn.q_proj", "text.qwen3_06b.llm_adapter.blocks.0.self_attn.q_proj"):
@@ -336,9 +347,17 @@ def worker(a):
         return profiled
 
     if a.kernels:
-        for key, m in dict(qwen=components["text"].qwen3_06b.model.layers[0],
-                           adapter=components["text"].qwen3_06b.llm_adapter.blocks[0],
-                           dit=dit.blocks[0], vae=vae.decoder).items():
+        selected = dict(qwen=components["text"].qwen3_06b.model.layers[0],
+                        adapter=components["text"].qwen3_06b.llm_adapter.blocks[0],
+                        dit=dit.blocks[0], vae=vae.decoder)
+        # Quantized files can retain unquantized first/last transformer blocks.
+        for i, block in enumerate(dit.blocks):
+            w = block.self_attn.q_proj.weight
+            if hasattr(w, "_qdata") or getattr(w, "gguf_cls", None) is not None:
+                if i:
+                    selected[f"dit.blocks.{i}"] = block
+                break
+        for key, m in selected.items():
             m.forward = capture_profile(key, m.forward)
     shared.opts.data["batch_cond_uncond"] = not a.serial
     p = processing.StableDiffusionProcessingTxt2Img(
@@ -373,15 +392,26 @@ def worker(a):
     if (step != a.steps or len(grid) != a.steps + 1 or result.seed != a.seed or result.cfg_scale != 4.
             or model.forge_objects.unet.model.predictor.shift != 1. or image.size != (a.width, a.height)):
         raise RuntimeError("Unexpected generation parameters")
+    if a.serial and any(len(branches) != 1 for branches in batches):
+        raise RuntimeError("Expected serial CFG branches")
+    if a.solver == "euler-a" and any(f"increment{i}" not in extras for i in range(1, a.steps)):
+        raise RuntimeError("Missing ancestral noise draws")
     params = dict(forge=a.forge, model=report["models"][0], text_encoder=report["models"][1],
                   vae=report["models"][2], prompt=a.prompt, negative=a.negative, lora=a.lora, seed=a.seed,
                   cfg=4., shift=1., width=a.width, height=a.height, steps=a.steps, rng="cpu", sampler=a.solver,
-                  scheduler="uniform" if a.solver == "euler" else scheduler.lower(), profile=a.profile)
+                  scheduler="uniform" if a.solver == "euler" else scheduler.lower(), profile=a.profile,
+                  serial=a.serial, dispatch=a.dispatch, kernels=a.kernels)
     sources = {f: hashlib.sha256((a.forge / f).read_bytes()).hexdigest() for f in (
         "backend/nn/anima.py", "backend/nn/llm/llama.py", "backend/nn/wan_vae.py",
         "backend/text_processing/anima_engine.py", "backend/attention.py", "backend/operations.py",
         "backend/memory_management.py", "backend/sampling/sampling_function.py",
-        "modules_forge/packages/k_diffusion/sampling.py", "backend/modules/k_model.py")}
+        "modules_forge/packages/k_diffusion/sampling.py", "backend/modules/k_model.py",
+        "backend/operations_gguf.py", "backend/operations_mixed_precision.py",
+        "backend/patcher/base.py", "backend/patcher/lora.py", "modules/processing.py",
+        "modules_forge/packages/comfy/weight_adapter/lora.py")}
+    if loras:
+        source = "extensions-builtin/sd_forge_lora/networks.py"
+        sources[source] = hashlib.sha256((a.forge / source).read_bytes()).hexdigest()
     report.update(args=params, sources=sources, sigmas=grid, timesteps=times, cfg_batches=batches,
                   sampler_function=fn, infotext=result.infotexts[0], shapes=shapes, lora_merges=dict(merged),
                   rgb_sha256=hashlib.sha256(image.tobytes()).hexdigest())
