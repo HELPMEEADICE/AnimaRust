@@ -42,12 +42,13 @@ __device__ __forceinline__ void mma16(float *o,unsigned a,unsigned b,unsigned c,
 // Warp-local Flash-style SDPA. A 16 x T score tile stays in registers.
 // Each group of four lanes owns two query rows. No sequence-squared buffer.
 template<int D,int T> __device__ void mixed_attention(const float *q,const float *k,
-        const float *v,float *out,int M,int N,int heads) {
+        const float *v,float *out,int M,int N,int heads,int padding=0) {
     int warp=4*blockIdx.x+threadIdx.x/32, first=16*(warp/heads);
     if(first>=M)return;
     int x=(threadIdx.x%32)/4, y=threadIdx.x%4;
     int base=first+x, stride=heads*D, head=(warp%heads)*D;
-    q+=head;k+=head;v+=head;out+=head;
+    int qo=blockIdx.z*M*stride+head,ko=blockIdx.z*(N+padding)*stride+head;
+    q+=qo;k+=ko;v+=ko;out+=qo;
     const float neg=-__int_as_float(0x7f800000);
     float mx[2]={neg,neg}, sum[2]={};
     float acc[D/8][4]={};
@@ -68,7 +69,7 @@ template<int D,int T> __device__ void mixed_attention(const float *q,const float
         }
         #pragma unroll
         for(int r=0;r<2;r++) {
-            float m=mx[r];
+            float m=padding&&N==32?0.f:mx[r];
             #pragma unroll
             for(int j=0;j<T/8;j++){
                 #pragma unroll
@@ -119,6 +120,24 @@ template<int D,int T> __device__ void mixed_attention(const float *q,const float
     }
     #pragma unroll
     for(int r=0;r<2;r++)if(base+r*8<M) {
+        // All skipped scores are zero. The first such tile may raise
+        // the maximum even when every live key scored below zero.
+        if(padding){
+            if(mx[r]<0){
+                float scale=exp2f(mx[r]);
+                sum[r]=__fmul_rn(sum[r],scale);
+                mx[r]=0;
+                #pragma unroll
+                for(int j=0;j<D/8;j++){
+                    acc[j][2*r]*=scale;acc[j][2*r+1]*=scale;
+                }
+            }
+            float t=exp2f(-mx[r]),p=0.f;
+            #pragma unroll
+            for(int j=0;j<8;j++)p=__fadd_rn(p,t);
+            p+=p;p+=p;
+            for(int j=0;j<padding;j+=32)sum[r]+=p;
+        }
         float inv=__frcp_rn(sum[r]);
         #pragma unroll
         for(int j=0;j<D/8;j++) {
@@ -132,6 +151,26 @@ extern "C" __global__ void mixed64(const float*q,const float*k,const float*v,flo
     mixed_attention<64,64>(q,k,v,o,m,n,h);
 }
 extern "C" __global__ void mixed128(const float*q,const float*k,const float*v,float*o,int m,int n,int h){
-    mixed_attention<128,128>(q,k,v,o,m,n,h);
+    mixed_attention<128,64>(q,k,v,o,m,n,h);
+}
+extern "C" __global__ void mixed_tail(const float*k,const float*v,int*extent,int stride){
+    int i=32*stride+4*(blockIdx.x*blockDim.x+threadIdx.x);
+    if(i>=512*stride)return;
+    int index=blockIdx.z*512*stride+i;
+    float4 a=*(const float4*)(k+index),b=*(const float4*)(v+index);
+    bool nz=a.x!=0||a.y!=0||a.z!=0||a.w!=0||b.x!=0||b.y!=0||b.z!=0||b.w!=0;
+    if(__any_sync(0xffffffff,nz)&&threadIdx.x%32==0)
+        atomicMax(extent+blockIdx.z,i>=128*stride?512:128);
+}
+template<int D> __device__ void sparse_mixed(const float*q,const float*k,const float*v,float*o,int m,int h,const int*extent){
+    int n=extent[blockIdx.z];
+    if(!n)mixed_attention<D,32>(q,k,v,o,m,32,h,480);
+    else mixed_attention<D,64>(q,k,v,o,m,n,h,512-n);
+}
+extern "C" __global__ void mixed_padded64(const float*q,const float*k,const float*v,float*o,int m,int h,const int*extent){
+    sparse_mixed<64>(q,k,v,o,m,h,extent);
+}
+extern "C" __global__ void mixed_padded128(const float*q,const float*k,const float*v,float*o,int m,int h,const int*extent){
+    sparse_mixed<128>(q,k,v,o,m,h,extent);
 }
 #endif

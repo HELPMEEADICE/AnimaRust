@@ -39,6 +39,7 @@ impl Trace {
 pub(crate) struct Network<B: Backend> {
     pub gpu: B,
     pub plan: crate::Plan,
+    pub cfg_batch: usize,
     pub dit: Weights,
     pub text: Option<Weights>,
     pub vae: Option<Weights>,
@@ -65,6 +66,7 @@ impl<B: Backend> Network<B> {
         }
         .resolve(gpu.capabilities(), dit.is_quantized())?;
         let net = Self {
+            cfg_batch: 1,
             plan,
             gpu,
             dit,
@@ -204,6 +206,17 @@ impl<B: Backend> Network<B> {
     pub fn dump(&self, name: &str, x: &Mat<B>) -> Result<()> {
         if self.trace.0.is_some() {
             self.trace.save(name, &self.read(x)?)?;
+        }
+        Ok(())
+    }
+    pub fn dump_dit(&self, name: &str, x: &Mat<B>) -> Result<()> {
+        if self.trace.0.is_some() {
+            ensure!(
+                x.rows.is_multiple_of(self.cfg_batch),
+                "invalid traced batch"
+            );
+            self.trace
+                .save(name, &self.gpu.read(&x.data, x.len() / self.cfg_batch)?)?;
         }
         Ok(())
     }
@@ -470,7 +483,7 @@ impl<B: Backend> Network<B> {
         let project = |input, which, table: Option<&Mat<B>>| -> Result<Mat<B>> {
             let p = self.linear(input, &format!("{name}.{which}_proj"))?;
             if trace {
-                self.dump(&format!("{which}_proj"), &p)?;
+                self.dump_dit(&format!("{which}_proj"), &p)?;
             }
             let key = format!("{name}.{which}_norm.weight");
             if let Some(table) = table {
@@ -481,9 +494,16 @@ impl<B: Backend> Network<B> {
                     );
                     let w = self.vector(&key, dim)?;
                     return self.op(
-                        Op::RmsRope {
-                            heads: p.cols / dim,
-                            dim,
+                        if self.plan.mixed_dit {
+                            Op::HalfRmsRope {
+                                heads: p.cols / dim,
+                                dim,
+                            }
+                        } else {
+                            Op::RmsRope {
+                                heads: p.cols / dim,
+                                dim,
+                            }
                         },
                         &[&p.data, &w, &table.data],
                         p.rows,
@@ -508,18 +528,24 @@ impl<B: Backend> Network<B> {
         };
 
         if trace {
-            self.dump("rope", &q)?;
-            self.dump("key", &k)?;
-            self.dump("value", &v)?;
+            self.dump_dit("rope", &q)?;
+            self.dump_dit("key", &k)?;
+            self.dump_dit("value", &v)?;
         }
         ensure!(
             q.cols.is_multiple_of(dim) && k.cols.is_multiple_of(dim) && k.cols == v.cols,
             "invalid attention projections"
         );
         let op = if dit && self.plan.half_attention {
+            let batch = self.cfg_batch;
+            ensure!(
+                q.rows.is_multiple_of(batch) && k.rows.is_multiple_of(batch),
+                "uneven attention batch"
+            );
             Op::HalfAttention {
-                q: q.rows,
-                k: k.rows,
+                batch,
+                q: q.rows / batch,
+                k: k.rows / batch,
                 heads: q.cols / dim,
                 dim,
             }
@@ -545,12 +571,12 @@ impl<B: Backend> Network<B> {
             self.gpu.profile_label("dit.attention.output");
         }
         if trace {
-            self.dump("sdpa", &result)?;
+            self.dump_dit("sdpa", &result)?;
         }
         let proj = if dit { "output_proj" } else { "o_proj" };
         let out = self.linear(&result, &format!("{name}.{proj}"))?;
         if trace {
-            self.dump("attn", &out)?;
+            self.dump_dit("attn", &out)?;
         }
         Ok(out)
     }

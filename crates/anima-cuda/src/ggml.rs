@@ -45,7 +45,7 @@ impl Cuda {
                 .arg(&ty)
                 .launch(LaunchConfig::for_num_elems(len))?;
             drop(unpack);
-            self.gemm(x, &tmp, y, m as i32, n as i32, k as i32)?;
+            self.gemm(x, &tmp, y, op)?;
         }
         Ok(())
     }

@@ -47,6 +47,7 @@ pub struct PrecisionPolicy {
     pub text: Option<Precision>,
     pub vae: Option<Precision>,
     pub attention: Attention,
+    pub serial_cfg: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +57,7 @@ pub struct Plan {
     pub mixed_vae: bool,
     pub float_text: bool,
     pub half_attention: bool,
+    pub allow_cfg_batch: bool,
     pub packed: bool,
     pub quantized: bool,
     pub caps: Capabilities,
@@ -89,6 +91,7 @@ impl PrecisionPolicy {
             mixed_dit,
             mixed_vae,
             half_attention,
+            allow_cfg_batch: half_attention && !self.serial_cfg,
             float_text: text == Precision::Auto,
             packed: caps.packed_gemm,
             quantized,
@@ -108,7 +111,7 @@ impl Plan {
             "attention":if self.half_attention {c.mixed_attention} else {c.attention},
             "gemm":c.gemm, "packed_gelu_col":self.packed && (self.mixed_dit||self.mixed_vae),
             "residual":"fp32","normalization":"fp32 reduction","sampler":"fp32",
-            "cfg":"serial, shared modulation and first self-attention",
+            "cfg":if self.allow_cfg_batch {"adaptive, see cfg_batch"} else {"serial, shared modulation and first self-attention"},
             "quantized":self.quantized,
             "quantization":self.quantized.then_some("packed storage, FP16 products, FP32 accumulation"),
             "differences":if self.mixed_dit {
@@ -129,6 +132,16 @@ mod tests {
         };
         let mut p = PrecisionPolicy::default();
         let a = p.resolve(c, false).unwrap();
+        assert!(a.allow_cfg_batch);
+        assert!(
+            !PrecisionPolicy {
+                serial_cfg: true,
+                ..p
+            }
+            .resolve(c, false)
+            .unwrap()
+            .allow_cfg_batch
+        );
         assert!(a.float_text && a.mixed_dit && a.mixed_vae && a.half_attention);
         assert!(!p.resolve(Default::default(), false).unwrap().half_attention);
         p.mode = Precision::Precise;

@@ -2,12 +2,13 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 // Each subgroup normalizes one 128-element DiT head. Eight lanes reduce
 // each 32-element quarter, then the four quarter sums are combined.
+#include "round.glsl"
 layout(local_size_x=128) in;
 layout(binding=0,std430) writeonly buffer Output { float dst[]; };
 layout(binding=1,std430) readonly buffer X { float x[]; };
 layout(binding=2,std430) readonly buffer W { float weight[]; };
 layout(binding=3,std430) readonly buffer Rope { float table[]; };
-layout(push_constant) uniform Params { uint rows, heads; };
+layout(push_constant) uniform Params { uint rows, heads, useHalf; };
 void main() {
     uint row=(gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x)*4+gl_SubgroupID;
     if(row>=rows) return;
@@ -23,6 +24,7 @@ void main() {
     for(uint i=0;i<2;++i) {
         precise float a=(x[src+i*32]*inv)*weight[lane+i*32];
         precise float b=(x[src+i*32+64]*inv)*weight[lane+i*32+64];
+        if(useHalf!=0){a=half_round(a);b=half_round(b);}
         float c=table[t+i*32], s=table[t+i*32+64];
         dst[src+i*32]=fma(a,c,-b*s);
         dst[src+i*32+64]=fma(a,s,b*c);

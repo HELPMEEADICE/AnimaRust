@@ -27,6 +27,7 @@ pub enum Op {
     HalfGemm { m: usize, n: usize, k: usize },
     /// Equal-head noncausal tiled SDPA with low precision multiplicands.
     HalfAttention {
+        batch: usize,
         q: usize,
         k: usize,
         heads: usize,
@@ -86,6 +87,8 @@ pub enum Op {
     /// DiT self-attention, RMSNorm (eps 1e-6) followed by split-half rotation.
     /// Inputs are the projection, per-head scale, and per-token rotary table.
     RmsRope { heads: usize, dim: usize },
+    /// Round RMS-scaled channels to half before split-half rotation.
+    HalfRmsRope { heads: usize, dim: usize },
     /// Q,K,V [seq, heads, dim], GQA k/v heads=kv, scale=1/sqrt(dim)
     Attention {
         q: usize,
@@ -287,7 +290,7 @@ impl Op {
                 ensure!(width > 0 && len.is_multiple_of(width), "invalid layer norm");
                 ([len, product(&[2, width])?, 0], 2)
             }
-            RmsRope { heads, dim } => {
+            RmsRope { heads, dim } | HalfRmsRope { heads, dim } => {
                 ensure!(
                     dim == 128 && len.is_multiple_of(product(&[heads, dim])?),
                     "invalid DiT rotary shape"
@@ -301,12 +304,20 @@ impl Op {
                 );
                 ([len, len / heads, 0], 2)
             }
-            HalfAttention { q, k, heads, dim } => {
+            HalfAttention {
+                batch,
+                q,
+                k,
+                heads,
+                dim,
+            } => {
                 ensure!(
-                    matches!(dim, 64 | 128) && len == product(&[q, heads, dim])?,
+                    matches!(batch, 1 | 2)
+                        && matches!(dim, 64 | 128)
+                        && len == product(&[batch, q, heads, dim])?,
                     "invalid mixed attention shape"
                 );
-                let v = product(&[k, heads, dim])?;
+                let v = product(&[batch, k, heads, dim])?;
                 ([len, v, v], 3)
             }
             Attention {
@@ -419,6 +430,7 @@ mod tests {
         assert!(gemm.validate(&[(8, true), (12, true)], 6).is_ok());
         assert!(gemm.validate(&[(8, false), (12, true)], 6).is_err());
         let a = Op::HalfAttention {
+            batch: 1,
             q: 3,
             k: 5,
             heads: 2,
@@ -434,6 +446,7 @@ mod tests {
         );
         assert!(
             Op::HalfAttention {
+                batch: 1,
                 q: 1,
                 k: usize::MAX,
                 heads: 2,
@@ -443,6 +456,33 @@ mod tests {
             .is_err()
         );
         assert!(Op::HalfGelu.validate(&[(5, false)], 5).is_err());
+        let batched = |batch| Op::HalfAttention {
+            batch,
+            q: 3,
+            k: 5,
+            heads: 2,
+            dim: 128,
+        };
+        let inputs = [(1536, false), (2560, false), (2560, false)];
+        assert!(batched(2).validate(&inputs, 1536).is_ok());
+        assert!(batched(2).validate(&inputs, 768).is_err());
+        assert!(
+            batched(2)
+                .validate(&[(1536, false), (2560, false), (1280, false)], 1536)
+                .is_err()
+        );
+        let triple = [(2304, false), (3840, false), (3840, false)];
+        assert!(batched(3).validate(&triple, 2304).is_err());
+        assert!(batched(usize::MAX).validate(&inputs, 1536).is_err());
+        let rms = Op::HalfRmsRope { heads: 2, dim: 128 };
+        assert!(
+            rms.validate(&[(512, false), (128, false), (256, false)], 512)
+                .is_ok()
+        );
+        assert!(
+            rms.validate(&[(512, false), (128, false), (255, false)], 512)
+                .is_err()
+        );
         for (c, offset) in [(3, 0), (4, 1), (usize::MAX, 0)] {
             assert!(
                 Op::HalfIm2Col {

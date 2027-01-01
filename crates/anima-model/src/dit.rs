@@ -82,7 +82,7 @@ impl<B: Backend> Network<B> {
         );
         self.gpu.profile_label("dit.patch");
         let input = self.linear(
-            &self.tensor(&patchify(latent, h, w), 68)?,
+            &self.tensor(&patchify(latent, h, w).repeat(self.cfg_batch), 68)?,
             "x_embedder.proj.1",
         )?;
         let mut states = vec![input];
@@ -92,15 +92,28 @@ impl<B: Backend> Network<B> {
             rows: 1,
             cols: 2048,
         };
+        // cuBLAS can use different kernels for M=2 and M=1. Run both
+        // identical time rows, then broadcast one modulation to both branches.
+        let time = if self.cfg_batch == 2 {
+            crate::network::Matrix {
+                data: self
+                    .gpu
+                    .concat(&[(&time.data, time.len()), (&time.data, time.len())])?,
+                rows: 2,
+                cols: time.cols,
+            }
+        } else {
+            time
+        };
         let mixed = self.plan.mixed_dit;
         let time = self.rounded(time, mixed)?;
         let down = self.linear(&time, "t_embedder.1.linear_1")?;
         let global = self.linear(&self.unary(Op::Silu, &down)?, "t_embedder.1.linear_2")?;
         let norm = self.rounded(self.norm(&time, "t_embedding_norm.weight")?, mixed)?;
         if trace {
-            self.dump("time_norm", &norm)?;
-            self.dump("time_global", &global)?;
-            self.dump("patch", &states[0])?;
+            self.dump_dit("time_norm", &norm)?;
+            self.dump_dit("time_global", &global)?;
+            self.dump_dit("patch", &states[0])?;
         }
         let time = self.unary(Op::Silu, &norm)?;
         for i in 0..self.dit.blocks("blocks.") {
@@ -132,7 +145,7 @@ impl<B: Backend> Network<B> {
                     )?;
                     if trace && i == 0 && idx == 0 && sub == "self_attn" {
                         self.dump("modulation", &m)?;
-                        self.dump("ada", &y)?;
+                        self.dump_dit("ada", &y)?;
                     }
                     let out = match sub {
                         "self_attn" => {
@@ -164,33 +177,34 @@ impl<B: Backend> Network<B> {
                 }
             }
             if trace {
-                self.dump(&format!("block{i}"), &states[0])?;
+                self.dump_dit(&format!("block{i}"), &states[0])?;
             }
         }
         self.gpu.profile_label("dit.output");
         let m = self.modulation(&time, &global, "final_layer.adaln_modulation")?;
-        states
-            .into_iter()
-            .map(|x| {
-                let x = self.rounded(x, mixed)?;
-                let x = self.op(
-                    if mixed {
-                        Op::HalfAda {
-                            width: x.cols,
-                            final_layer: true,
-                        }
-                    } else {
-                        Op::Ada { width: x.cols }
-                    },
-                    &[&x.data, &m.data],
-                    x.rows,
-                    x.cols,
-                )?;
-                let y = self.linear(&x, "final_layer.linear")?;
-                ensure!(y.cols == 64, "unexpected patch output dimension");
-                Ok(unpatchify(&self.read(&y)?, h, w))
-            })
-            .collect()
+        let mut predictions = Vec::with_capacity(2);
+        for x in states {
+            let x = self.rounded(x, mixed)?;
+            let x = self.op(
+                if mixed {
+                    Op::HalfAda {
+                        width: x.cols,
+                        final_layer: true,
+                    }
+                } else {
+                    Op::Ada { width: x.cols }
+                },
+                &[&x.data, &m.data],
+                x.rows,
+                x.cols,
+            )?;
+            let y = self.linear(&x, "final_layer.linear")?;
+            ensure!(y.cols == 64, "unexpected patch output dimension");
+            for branch in self.read(&y)?.chunks_exact(h * w * 64) {
+                predictions.push(unpatchify(branch, h, w));
+            }
+        }
+        Ok(predictions)
     }
 }
 #[cfg(test)]

@@ -137,6 +137,56 @@ fn matrices<B: Backend>(gpu: &B) -> Result<()> {
     Ok(())
 }
 
+fn half_rotary<B: Backend>(gpu: &B) -> Result<()> {
+    let (heads, dim) = (3, 128);
+    let angles = [(1., 0.), (0.6, 0.8), (-0.8, 0.6)];
+    let mut input = vec![];
+    let mut table = vec![];
+    for &(cos, sin) in &angles {
+        table.extend([cos; 64]);
+        table.extend([sin; 64]);
+        for head in 0..heads {
+            for i in 0..dim {
+                let values = if i < 64 {
+                    [-2., -1., 1., 2.]
+                } else {
+                    [1., -2., 2., -1.]
+                };
+                input.push(values[(head + i) % 4]);
+            }
+        }
+    }
+    let scales = [0.5, 1., 1.25, 1.5].repeat(32);
+    let inputs = [
+        &gpu.upload(&input)?,
+        &gpu.upload(&scales)?,
+        &gpu.upload(&table)?,
+    ];
+    let out = gpu.run(Op::HalfRmsRope { heads, dim }, &inputs, input.len())?;
+    let result = gpu.read(&out, input.len())?;
+    // Every row has RMS^2 = 2.5. The two halves use different values and
+    // round after scaling so an accidental post-rotation cast is detectable.
+    let inv = (2.5f32 + 1e-6).sqrt().recip();
+    for (row, src) in input.chunks_exact(dim).enumerate() {
+        let (cos, sin) = angles[row / heads];
+        for i in 0..64 {
+            let a = round(src[i] * inv * scales[i]);
+            let b = round(src[i + 64] * inv * scales[i + 64]);
+            for (offset, expected) in [
+                (i, a.mul_add(cos, -b * sin)),
+                (i + 64, a.mul_add(sin, b * cos)),
+            ] {
+                let actual = result[row * dim + offset];
+                ensure!(
+                    (actual - expected).abs() < 2e-6,
+                    "mixed RoPE at row {row}, channel {offset}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn modulation<B: Backend>(gpu: &B) -> Result<()> {
     for width in [32, 2048] {
         let input = [-2., -1., 1., 2.].repeat(width * 3 / 4);
@@ -164,7 +214,13 @@ fn modulation<B: Backend>(gpu: &B) -> Result<()> {
 fn padded_attention<B: Backend>(gpu: &B) -> Result<()> {
     let (q, k, heads, dim) = (17, 512, 3, 128);
     let stride = heads * dim;
-    let op = Op::HalfAttention { q, k, heads, dim };
+    let op = Op::HalfAttention {
+        q,
+        k,
+        heads,
+        dim,
+        batch: 1,
+    };
     let mut query = wave(q * stride, 11);
     for (i, row) in query.chunks_exact_mut(dim).enumerate() {
         if i % heads == 0 {
@@ -208,6 +264,59 @@ fn padded_attention<B: Backend>(gpu: &B) -> Result<()> {
     Ok(())
 }
 
+fn batched_attention<B: Backend>(gpu: &B) -> Result<()> {
+    let heads = 3;
+    for (q, k, dim) in [(17, 65, 64), (31, 129, 128), (9, 512, 128)] {
+        let stride = heads * dim;
+        let query = wave(2 * q * stride, 36);
+        let mut keys = wave(2 * k * stride, 17);
+        let mut values = wave(2 * k * stride, 33);
+        if k == 512 {
+            // Only batch 0 is sparse. Batch 1 must use its own nonzero extent.
+            keys[19 * stride..k * stride].fill(0.);
+            values[19 * stride..k * stride].fill(0.);
+        }
+        let run = |batch, query: &[f32], keys: &[f32], values: &[f32]| -> Result<Vec<f32>> {
+            let op = Op::HalfAttention {
+                q,
+                k,
+                heads,
+                dim,
+                batch,
+            };
+            let result = gpu.run(
+                op,
+                &[
+                    &gpu.upload(query)?,
+                    &gpu.upload(keys)?,
+                    &gpu.upload(values)?,
+                ],
+                query.len(),
+            )?;
+            gpu.read(&result, query.len())
+        };
+        let both = run(2, &query, &keys, &values)?;
+        for b in 0..2 {
+            let qrows = b * q * stride..(b + 1) * q * stride;
+            let krows = b * k * stride..(b + 1) * k * stride;
+            let single = run(
+                1,
+                &query[qrows.clone()],
+                &keys[krows.clone()],
+                &values[krows],
+            )?;
+            for (i, (a, c)) in both[qrows].iter().zip(single).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    c.to_bits(),
+                    "batch {b}, q={q} k={k} dim={dim}, index {i}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn attention<B: Backend>(gpu: &B) -> Result<()> {
     let heads = 3;
     for dim in [64, 128] {
@@ -236,7 +345,13 @@ fn attention<B: Backend>(gpu: &B) -> Result<()> {
                     .zip(&x)
                     .for_each(|(z, v)| *z = *v * 128.);
             }
-            let op = Op::HalfAttention { q, k, heads, dim };
+            let op = Op::HalfAttention {
+                q,
+                k,
+                heads,
+                dim,
+                batch: 1,
+            };
             let out = gpu.run(
                 op,
                 &[&gpu.upload(&x)?, &gpu.upload(&keys)?, &gpu.upload(&values)?],
@@ -296,16 +411,19 @@ fn exercise<B: Backend>(gpu: B) -> Result<()> {
     rounding(&gpu)?;
     packed(&gpu)?;
     matrices(&gpu)?;
+    half_rotary(&gpu)?;
     modulation(&gpu)?;
     if gpu.capabilities().half_attention {
         attention(&gpu)?;
         padded_attention(&gpu)?;
+        batched_attention(&gpu)?;
     } else {
         eprintln!("device lacks mixed attention, checking dispatch rejection only");
         let x = gpu.upload(&[1.; 64])?;
         ensure!(
             gpu.run(
                 Op::HalfAttention {
+                    batch: 1,
                     q: 1,
                     k: 1,
                     heads: 1,

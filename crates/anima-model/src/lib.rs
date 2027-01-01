@@ -69,6 +69,8 @@ impl Default for Request {
 }
 #[derive(Debug)]
 pub struct Stats {
+    /// Number of conditions evaluated together by one DiT pass.
+    pub cfg_batch: usize,
     pub text: Duration,
     pub denoise: Duration,
     pub decode: Duration,
@@ -295,6 +297,7 @@ impl<B: Backend> Engine<B> {
         ensure!(progress(0, req.steps), "cancelled");
         self.net.gpu.profile_label("image.begin");
         self.net.trace.0 = req.trace.clone();
+        self.net.cfg_batch = 1;
         let start = Instant::now();
         let positive = self.condition(&req.prompt, "")?;
         let negative = if req.cfg != 1. || self.net.trace.0.is_some() {
@@ -307,6 +310,28 @@ impl<B: Backend> Engine<B> {
         if self.memory == Memory::Normal {
             self.net.clear_cache();
         }
+        // Batch only complete, equally padded context rows. Never append more
+        // zero keys to make two different lengths fit one attention dispatch.
+        let pair = if let Some(n) = &negative
+            && self.net.plan.allow_cfg_batch
+            && self.memory == Memory::High
+            && h * w <= 1024 * 1024
+            && n.rows == positive.rows
+            && n.cols == positive.cols
+            && n.rows <= 1024
+        {
+            self.net.cfg_batch = 2;
+            Some(network::Matrix {
+                data: self
+                    .net
+                    .gpu
+                    .concat(&[(&positive.data, positive.len()), (&n.data, n.len())])?,
+                rows: 2 * positive.rows,
+                cols: positive.cols,
+            })
+        } else {
+            None
+        };
         let net = &self.net;
         net.gpu.profile_label("sampler");
         let len = h * w / 4;
@@ -329,15 +354,15 @@ impl<B: Backend> Engine<B> {
         let mut first = true;
         // Keys and values are constant across all evaluations of the same
         // conditioning. Never share them between CFG branches or requests.
-        let mut branches = std::iter::once(&positive)
-            .chain(negative.as_ref())
+        let mut branches = std::iter::once(pair.as_ref().unwrap_or(&positive))
+            .chain(negative.as_ref().filter(|_| pair.is_none()))
             .map(|context| dit::Branch::<B> {
                 context,
-                kv: (self.memory == Memory::High && context.rows <= 1024)
+                kv: (self.memory == Memory::High && context.rows <= 1024 * net.cfg_batch)
                     .then(network::Kv::<B>::new),
             })
             .collect::<Vec<_>>();
-        let phases = dit::spatial_phases(h / 16, w / 16);
+        let phases = dit::spatial_phases(h / 16, w / 16).repeat(net.cfg_batch);
         let rope = network::Matrix {
             data: net.gpu.spatial_angles(&phases)?,
             rows: phases.len() / 64,
@@ -424,6 +449,7 @@ impl<B: Backend> Engine<B> {
             width: w,
             height: h,
             stats: Stats {
+                cfg_batch: net.cfg_batch,
                 text,
                 denoise,
                 decode,

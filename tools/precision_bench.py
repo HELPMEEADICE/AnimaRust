@@ -165,9 +165,28 @@ def native_command(c, backend, count, directory):
         command.extend(("--lora", f"{path}:{strength}"))
     if c["rng"] == "NV":
         command.append("--nv-rng")
+    if c["serial_cfg"]:
+        command.append("--serial-cfg")
     if c["noise"]:
         command.extend(("--noise", c["noise"]))
     return command
+
+
+def cfg_batch(c):
+    return 1 if c["serial_cfg"] or c["cfg"] == 1 else 2
+
+
+def check_cfg(c, job):
+    expected = cfg_batch(c)
+    if job["backend"] == "forge":
+        # Each guided step evaluates two branches. The serial execution has
+        # twice as many forward calls, while CFG=1 skips the negative branch.
+        calls = c["steps"] * (1 if c["cfg"] == 1 else 2) // expected
+        if job["cfg_batches"] != [expected] * calls:
+            raise ValueError(f"Unexpected Forge CFG calls for seed {job['seed']}")
+    elif job["cfg_batch"] != expected:
+        raise ValueError(f"{job['backend']} seed {job['seed']} used CFG batch "
+                         f"{job['cfg_batch']}, expected {expected}")
 
 
 def run(c, out, backend, launch, count):
@@ -211,6 +230,7 @@ def run(c, out, backend, launch, count):
         raise ValueError("GPU or driver changed during benchmarking")
     results, steps = [], []
     for i, job in enumerate(jobs):
+        check_cfg(c, job)
         if (job["backend"] != backend or job["seed"] != c["seed"] + i
                 or gpu["name"].lower() not in job["device_name"].lower()
                 or len(job["steps_s"]) != c["steps"] or not job["denoise_s"] > 0
@@ -372,6 +392,7 @@ def configure(args):
         raise ValueError("Use --lora PATH:WEIGHT for both runtimes")
     c = vars(args).copy()
     c.update(forge=str(forge), out=str(out), scheduler=SOLVERS[args.solver], batch_size=1,
+             cfg_batch=cfg_batch(c),
              forge_results=str(args.forge_results.resolve()) if args.forge_results else None,
              exe=str(args.exe.resolve()), lora=[], noise=None, files=[])
     for option, default in zip(("model", "text_encoder", "vae"), FILES):
@@ -413,7 +434,7 @@ def main():
     parser.add_argument("--attention", choices=["auto", "reference", "fp16"])
     parser.add_argument("--forge-precision", choices=["default", "fp16"], default="default")
     parser.add_argument("--memory", choices=["auto", "high", "normal", "low", "cpu-offload"], default="auto")
-    parser.add_argument("--serial-cfg", action="store_true", help="Disable batching positive/negative in Forge")
+    parser.add_argument("--serial-cfg", action="store_true", help="Run both engines with serial CFG")
     parser.add_argument("--rng", choices=["CPU", "NV"], default="CPU")
     parser.add_argument("--noise", type=Path, help="Reuse one fixed f32 initial noise on all runs")
     parser.add_argument("--solver", choices=SOLVERS, default="dpmpp-2m")
@@ -456,6 +477,7 @@ def main():
     inputs = verify_inputs(c, out) if c["inputs"] and "forge" in c["engines"] else None
     limits = [
         "Diagnostic timings only. Check effective component precision and full-layer regression separately.",
+        f"Verified CFG batch {c['cfg_batch']} for every image in the selected engines.",
         "Warm requests reuse each engine's own caches. Model files were hashed before timing. OS and driver caches may be warm.",
         "Forge wall time includes process_images and final sync. Native inference_s covers Engine.generate.",
         "Forge stages use CUDA event intervals including launch gaps. Native stages use wall time.",

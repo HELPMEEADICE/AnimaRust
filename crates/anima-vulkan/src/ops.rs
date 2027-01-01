@@ -285,7 +285,7 @@ impl Backend for Vulkan {
             inputs.push((buf.0.len, buf.0.kind == Kind::Half));
         }
         op.validate(&inputs, len)?;
-        if let RmsRope { heads, dim } = op
+        if let RmsRope { heads, dim } | HalfRmsRope { heads, dim } = op
             && !self.device.shuffle
         {
             let norm = self.run(
@@ -296,6 +296,11 @@ impl Backend for Vulkan {
                 &args[..2],
                 len,
             )?;
+            let norm = if matches!(op, HalfRmsRope { .. }) {
+                self.run(RoundF16, &[&norm], len)?
+            } else {
+                norm
+            };
             return self.run(Rope { heads, dim }, &[&norm, args[2]], len);
         }
         // Short prompts often have an incomplete M tile. Reserve physical
@@ -388,13 +393,20 @@ impl Backend for Vulkan {
                     launch!("packed_gemm", params, tiles);
                 }
             }
-            HalfAttention { q, k, heads, dim } => {
+            HalfAttention {
+                batch,
+                q,
+                k,
+                heads,
+                dim,
+            } => {
                 ensure!(
                     self.capabilities().half_attention,
                     "mixed attention requires FP16 cooperative matrices and 24 KiB shared memory"
                 );
                 let params = [q as u32, k as u32, heads as u32, 0, 0, 0, 0, 0];
-                let groups = grid(q.div_ceil(16) * heads);
+                let mut groups = grid(q.div_ceil(16) * heads);
+                groups[2] = batch as u32;
                 if dim == 128 {
                     launch!("mixed128", params, groups);
                 } else {
@@ -418,11 +430,20 @@ impl Backend for Vulkan {
                     grid((n * lanes).div_ceil(128))
                 );
             }
-            RmsRope { heads, dim } => {
+            RmsRope { heads, dim } | HalfRmsRope { heads, dim } => {
                 let rows = len / dim;
                 launch!(
                     "rms_rope",
-                    [rows as u32, heads as u32, 0, 0, 0, 0, 0, 0],
+                    [
+                        rows as u32,
+                        heads as u32,
+                        u32::from(matches!(op, HalfRmsRope { .. })),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0
+                    ],
                     grid(rows.div_ceil(4))
                 );
             }
@@ -620,6 +641,7 @@ impl Backend for Vulkan {
                     | Ggml { .. }
                     | Rms { .. }
                     | RmsRope { .. }
+                    | HalfRmsRope { .. }
                     | Ada { .. }
                     | HalfAda { .. }
                     | Attention { .. } => {

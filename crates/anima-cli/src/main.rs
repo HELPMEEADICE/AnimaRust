@@ -60,6 +60,9 @@ struct Options {
     /// DiT SDPA kernel selection (auto, fp16 or reference).
     #[arg(long, default_value = "auto")]
     attention: Attention,
+    /// Execute positive and negative conditions serially even when both fit.
+    #[arg(long)]
+    serial_cfg: bool,
     /// Use compensated Vulkan attention and reference projection reductions.
     /// Returns an error on devices without the required matrix capabilities.
     #[arg(long)]
@@ -167,6 +170,7 @@ fn run<B: Backend>(
         text: opt.text_precision,
         vae: opt.vae_precision,
         attention: opt.attention,
+        serial_cfg: opt.serial_cfg,
     };
     let open = Instant::now();
     let mut engine = Engine::open_with_precision(
@@ -317,7 +321,7 @@ fn run<B: Backend>(
         let s = &image.stats;
         println!(
             "{}",
-            json!({"precision":precision,"device_name":device_name,"memory":format!("{:?}",engine.memory_mode()),
+            json!({"precision":precision,"cfg_batch":s.cfg_batch,"device_name":device_name,"memory":format!("{:?}",engine.memory_mode()),
                 "started_unix_ns":started_unix_ns,"gpu_init_s":gpu_init_s,"model_open_s":model_open_s,
                 "steps_s":steps_s,"inference_s":inference_s,"png_s":png_s,"backend":opt.backend,"vulkan_precise":opt.vulkan_precise,"seed":req.seed,"load_s":load,"lora_s":switch,"text_s":s.text.as_secs_f64(),"denoise_s":s.denoise.as_secs_f64(),"vae_s":s.decode.as_secs_f64(),"image_s":now.elapsed().as_secs_f64(),"elapsed_s":start.elapsed().as_secs_f64(),"it_s":opt.steps as f64/s.denoise.as_secs_f64(),"live_mib":s.live as f64/1048576.,"peak_mib":s.peak as f64/1048576.})
         );

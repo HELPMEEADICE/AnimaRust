@@ -113,7 +113,7 @@ extern "C" __global__ void timestep(float t,float* table){
 // Reproduce the four 32-element reductions in the split-half RMS/RoPE
 // path using one warp. Each octet works on a separate 32-element group.
 extern "C" __global__ void image_rotate(const float* input,const float* scale,
-        const float* table,float* out,int rows,int heads){
+        const float* table,float* out,int rows,int heads,int mixed){
     int row=4*blockIdx.x+threadIdx.x/32;
     if(row>=rows)return;
     int lane=threadIdx.x%32;
@@ -129,6 +129,7 @@ extern "C" __global__ void image_rotate(const float* input,const float* scale,
     #pragma unroll
     for(int i=lane;i<64;i+=32){
         float a=(input[i]*inv)*scale[i], b=(input[i+64]*inv)*scale[i+64];
+        if(mixed){a=half_round(a);b=half_round(b);}
         float c=table[i],s=table[i+64];
         out[i]=fmaf(a,c,-b*s);
         out[i+64]=fmaf(a,s,b*c);

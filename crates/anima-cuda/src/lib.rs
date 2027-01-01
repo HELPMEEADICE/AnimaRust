@@ -182,12 +182,20 @@ impl Cuda {
         x: &CudaSlice<f32>,
         w: &CudaSlice<f16>,
         y: &mut CudaSlice<f32>,
-        m: i32,
-        n: i32,
-        k: i32,
+        op: Op,
     ) -> Result<()> {
+        let (m, n, k) = match op {
+            Op::Gemm { m, n, k }
+            | Op::Int8 { m, n, k, .. }
+            | Op::Fp8 { m, n, k, .. }
+            | Op::Ggml { m, n, k, .. } => (m, n, k),
+            _ => bail!("expected projection with float input"),
+        };
         let temp = self.pack(x, (m * k) as u32)?;
-        self.gemm_packed(&temp, w, y, m, n, k)
+        // Attribute GemmEx to the original operation. Only an explicitly
+        // prepacked activation should appear as HalfGemm in the report.
+        let _event = self.measure("cublas.gemm_ex", Some(op), 0)?;
+        self.gemm_packed(&temp, w, y, m as i32, n as i32, k as i32)
     }
     fn pack(&self, x: &CudaSlice<f32>, len: u32) -> Result<CudaSlice<f16>> {
         ensure!(
@@ -227,15 +235,6 @@ impl Cuda {
             let (b, _b) = temp.device_ptr(s);
             let (c, _c) = y.device_ptr_mut(s);
             let (alpha, beta) = (1f32, 0f32);
-            let _event = self.measure(
-                "cublas.gemm_ex",
-                Some(Op::HalfGemm {
-                    m: m as usize,
-                    n: n as usize,
-                    k: k as usize,
-                }),
-                0,
-            )?;
             cublas::result::gemm_ex(
                 *self.blas.handle(),
                 cublasOperation_t::CUBLAS_OP_T,
@@ -512,6 +511,7 @@ impl Backend for Cuda {
                         bail!("expected packed inputs")
                     };
                     let mut out = self.stream_alloc::<f32>(len)?;
+                    let _event = self.measure("cublas.gemm_ex", Some(op), 0)?;
                     self.gemm_packed(a, b, &mut out, m as i32, n as i32, k as i32)?;
                     return Ok(self.track(Data::Float(out)));
                 }
@@ -609,13 +609,51 @@ impl Backend for Cuda {
                         .arg(&(len as u32))
                         .launch(LaunchConfig::for_num_elems(len as u32))?;
                 }
-                HalfAttention { q, k, heads, dim } => {
+                HalfAttention {
+                    batch,
+                    q,
+                    k,
+                    heads,
+                    dim,
+                } => {
                     ensure!(
                         self.capabilities().half_attention,
                         "FP16 attention requires SM80+"
                     );
                     // D is 64 or 128, so every two-channel load is aligned.
                     // One warp writes up to 16 rows with both edges predicated.
+                    let mut cfg = warp_cfg(q.div_ceil(16) * heads);
+                    cfg.grid_dim.2 = batch as u32;
+                    if k == 512 && self.sparse_tail {
+                        // SAFETY: one aligned float4 per lane scans a contiguous
+                        // suffix of each validated K,V batch. Extents are separate
+                        // aligned i32 slots and live through both stream launches.
+                        let stride = heads * dim;
+                        let mut extent = s.alloc_zeros::<i32>(batch)?;
+                        let scan = self.module.load_function("mixed_tail")?;
+                        let mut grid = LaunchConfig::for_num_elems((480 * stride / 4) as u32);
+                        grid.grid_dim.2 = batch as u32;
+                        let event = self.measure("mixed_tail", Some(op), 0)?;
+                        s.launch_builder(&scan)
+                            .arg(input(1)?)
+                            .arg(input(2)?)
+                            .arg(&mut extent)
+                            .arg(&(stride as i32))
+                            .launch(grid)?;
+                        drop(event);
+                        let fun = self.module.load_function(&format!("mixed_padded{dim}"))?;
+                        let _event = self.measure("mixed_padded", Some(op), 0)?;
+                        s.launch_builder(&fun)
+                            .arg(x)
+                            .arg(input(1)?)
+                            .arg(input(2)?)
+                            .arg(&mut out)
+                            .arg(&(q as i32))
+                            .arg(&(heads as i32))
+                            .arg(&extent)
+                            .launch(cfg)?;
+                        return Ok(self.track(Data::Float(out)));
+                    }
                     let fun = self.module.load_function(&format!("mixed{dim}"))?;
                     let _event =
                         self.measure(if dim == 64 { "mixed64" } else { "mixed128" }, Some(op), 0)?;
@@ -627,7 +665,7 @@ impl Backend for Cuda {
                         .arg(&(q as i32))
                         .arg(&(k as i32))
                         .arg(&(heads as i32))
-                        .launch(warp_cfg(q.div_ceil(16) * heads))?;
+                        .launch(cfg)?;
                 }
                 Gemm { m, n, k } => {
                     let Data::Half(w) = &args[1].data else {
@@ -643,9 +681,10 @@ impl Backend for Cuda {
                         let Some(Data::Half(data)) = cache.get().map(|v| &v.data) else {
                             bail!("invalid cached projection");
                         };
+                        let _event = self.measure("cublas.gemm_ex", Some(op), 0)?;
                         self.gemm_packed(data, w, &mut out, m as i32, n as i32, k as i32)?;
                     } else {
-                        self.gemm(x, w, &mut out, m as i32, n as i32, k as i32)?;
+                        self.gemm(x, w, &mut out, op)?;
                     }
                 }
                 Ggml { .. } => {
@@ -654,7 +693,7 @@ impl Backend for Cuda {
                     };
                     self.ggml(x, w, &mut out, op)?;
                 }
-                Fp8 { m, n, k, e5m2 } => {
+                Fp8 { n, k, e5m2, .. } => {
                     let Data::Half(w) = &args[1].data else {
                         bail!("expected packed FP8")
                     };
@@ -670,7 +709,7 @@ impl Backend for Cuda {
                         .arg(&(e5m2 as u32))
                         .launch(LaunchConfig::for_num_elems((n * k) as u32))?;
                     drop(unpack);
-                    self.gemm(x, &tmp, &mut out, m as i32, n as i32, k as i32)?;
+                    self.gemm(x, &tmp, &mut out, op)?;
                 }
                 Int8 { m, n, k, group } => {
                     let Data::Half(w) = &args[1].data else {
@@ -704,7 +743,7 @@ impl Backend for Cuda {
                     } else {
                         x
                     };
-                    self.gemm(src, &tmp, &mut out, m as i32, n as i32, k as i32)?;
+                    self.gemm(src, &tmp, &mut out, op)?;
                 }
                 Attention {
                     q,
@@ -806,7 +845,7 @@ impl Backend for Cuda {
                         .arg(&(causal as i32))
                         .launch(warp_cfg(q * heads))?;
                 }
-                RmsRope { heads, dim } => {
+                RmsRope { heads, dim } | HalfRmsRope { heads, dim } => {
                     let f = self.module.load_function("image_rotate")?;
                     let _event = self.measure("image_rotate", Some(op), 0)?;
                     s.launch_builder(&f)
@@ -816,6 +855,7 @@ impl Backend for Cuda {
                         .arg(&mut out)
                         .arg(&((len / dim) as i32))
                         .arg(&(heads as i32))
+                        .arg(&i32::from(matches!(op, HalfRmsRope { .. })))
                         .launch(warp_cfg(len / dim))?;
                 }
                 Rms { width, .. } | Ada { width } | HalfAda { width, .. } => {

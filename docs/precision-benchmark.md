@@ -51,7 +51,7 @@ $common = @('-I','-B','tools/precision_bench.py','--forge',$forge,
 |---|---|
 | `--forge-precision default` | 在隔离副本保留 Forge 自身的选择，和显式 `fp16` 分开计量 |
 | `--precision`、`--text-precision`、`--dit-precision`、`--vae-precision`、`--attention`、`--memory` | 传给原生 CLI。每种策略各用新目录，检查实际路径 |
-| `--serial-cfg` | 请求 Forge 串行执行正负条件。逐次检查实际进入 DiT 的时间步和批次 |
+| `--serial-cfg` | 请求 Forge 和原生程序串行执行正负条件。默认 CFG 4 期望两路合批，CFG 1 仅用一路。逐张核对原生 `cfg_batch` 与 Forge 实际前向次数和批次。与历史 Forge 数据合并时也要匹配 |
 | `--noise FILE` | 重复注入同一份小端 FP32 初始噪声，仅用于固定输入基准。注入时两边都不消耗初始随机数，Euler A 后续增量从各自的首个随机抽样开始 |
 | `--rng CPU` 或 `--rng NV` | 默认 CPU。自由采样不传 `--noise`，按种子独立生成。可用 `--inputs` 比较整条随机数流 |
 | `--model`、`--text-encoder`、`--vae`、`--lora PATH:WEIGHT` | 指定分离的模型组件和可重复 LoRA。Forge 使用本机内置网络映射，记录切换耗时。量化布局及合并策略需单独核对 |
