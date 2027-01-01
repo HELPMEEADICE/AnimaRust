@@ -427,7 +427,8 @@ impl Decoder {
                 "sage.vae.norm"
             },
         )?;
-        // SAFETY: four complete warps per block own four distinct pixels.
+        // SAFETY: eight half-warps per CTA own eight distinct pixels. All
+        // lanes participate in shuffles with independent 16-lane groups.
         // Fixed sides are multiples of 64, each row and gamma have c words.
         // BF16 slices are naturally aligned and freed in stream order.
         unsafe {
@@ -438,7 +439,7 @@ impl Decoder {
                 .arg(&mut y)
                 .arg(&(c as i32))
                 .arg(&i32::from(silu))
-                .launch(config(rows / 4, 1, 1, 128))?;
+                .launch(config(rows / 8, 1, 1, 128))?;
         }
         Ok(y)
     }

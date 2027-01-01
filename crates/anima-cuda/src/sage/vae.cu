@@ -47,19 +47,24 @@ extern "C" __global__ void residual_b(const B *x, B *y) {
 // of the four eager operations in the BF16 trace has its own rounding.
 extern "C" __global__ void wan_norm_b(const B *x, const B *gamma, B *y,
                                      int channels, int silu) {
-    int lane = threadIdx.x % 32;
-    int row = (blockIdx.x * 4 + threadIdx.x / 32) * channels;
-    float sum = 0.f;
-    for (int i = lane; i < channels; i += 32) {
+    int lane = threadIdx.x % 16;
+    int row = (blockIdx.x * 8 + threadIdx.x / 16) * channels;
+    // Non-contiguous C reduction: four chains per y, then y=0+2 and
+    // y=1+3. Two independent half warps handle adjacent pixels.
+    float v0 = 0.f;
+    for (int i = lane; i < channels; i += 16) {
         float v = value(x[row + i]);
-        sum = fmaf(v, v, sum);
+        v0 = fmaf(v, v, v0);
     }
-    #pragma unroll
-    for (int d = 16; d; d /= 2)
-        sum += __shfl_xor_sync(0xffffffff, sum, d);
+    float sum = v0 + __shfl_down_sync(0xffffffff, v0, 4, 16);
+    sum += __shfl_down_sync(0xffffffff, v0, 8, 16);
+    sum += __shfl_down_sync(0xffffffff, v0, 12, 16);
+    sum += __shfl_xor_sync(0xffffffff, sum, 2, 16);
+    sum += __shfl_xor_sync(0xffffffff, sum, 1, 16);
+    sum = __shfl_sync(0xffffffff, sum, 0, 16);
     float denom = fmaxf(rounded(sqrtf(sum)), rounded(1.e-12f));
     float gain = sqrtf(float(channels));
-    for (int i = lane; i < channels; i += 32) {
+    for (int i = lane; i < channels; i += 16) {
         float a = rounded(value(x[row + i]) / denom);
         a = rounded(rounded(a * gain) * value(gamma[i]));
         y[row + i] = bits(silu ? a / (1.f + expf(-a)) : a);
