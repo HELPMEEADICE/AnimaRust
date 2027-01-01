@@ -13,7 +13,7 @@ impl<B: Backend> Network<B> {
             data: self.gpu.text_rope(rows, cols, theta)?,
         })
     }
-    fn qwen(&self, ids: &[u32]) -> Result<Mat<B>> {
+    fn qwen(&self, ids: &[u32], trace: bool) -> Result<Mat<B>> {
         let mut x = self.tensor(&self.te().rows("model.embed_tokens.weight", ids)?, 1024)?;
         let rope = self.text_table(ids.len(), 128, 1e6)?;
         for i in 0..self.te().blocks("model.layers.") {
@@ -24,7 +24,7 @@ impl<B: Backend> Network<B> {
                 &h,
                 &format!("{p}.self_attn"),
                 Some((&rope, &rope)),
-                false,
+                trace && i == 0,
                 None,
             )?;
             x = self.add(&x, &a)?;
@@ -45,7 +45,8 @@ impl<B: Backend> Network<B> {
             )?;
         }
         self.gpu.profile_label("qwen");
-        let ctx = self.qwen(&qwen)?;
+        let trace = prefix.is_empty() && self.projection_trace();
+        let ctx = self.qwen(&qwen, trace)?;
         self.dump(&format!("{prefix}text"), &ctx)?;
         self.gpu.profile_label("adapter");
         let mut x = self.tensor(&self.dit.rows("llm_adapter.embed.weight", &t5)?, 1024)?;
@@ -60,7 +61,7 @@ impl<B: Backend> Network<B> {
                 &h,
                 &format!("{p}.self_attn"),
                 Some((&qr, &qr)),
-                false,
+                trace && i == 0,
                 None,
             )?;
             x = self.add(&x, &a)?;
@@ -71,7 +72,7 @@ impl<B: Backend> Network<B> {
                 &ctx,
                 &format!("{p}.cross_attn"),
                 Some((&qr, &kr)),
-                false,
+                trace && i == 0,
                 None,
             )?;
             x = self.add(&x, &a)?;

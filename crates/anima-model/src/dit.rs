@@ -151,9 +151,14 @@ impl<B: Backend> Network<B> {
                         "self_attn" => {
                             self.attention(&y, &y, &p, Some((rope, rope)), trace && i == 0, None)?
                         }
-                        "cross_attn" => {
-                            self.attention(&y, branch.context, &p, None, false, branch.kv.as_mut())?
-                        }
+                        "cross_attn" => self.attention(
+                            &y,
+                            branch.context,
+                            &p,
+                            None,
+                            trace && i == 0 && idx == 0 && self.projection_trace(),
+                            branch.kv.as_mut(),
+                        )?,
                         _ => {
                             self.gpu.profile_label("dit.mlp");
                             let first = format!("{p}.layer1");

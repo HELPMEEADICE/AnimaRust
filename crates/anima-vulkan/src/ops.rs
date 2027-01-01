@@ -363,6 +363,12 @@ impl Backend for Vulkan {
             inputs.push((buf.0.len, buf.0.kind == Kind::Half));
         }
         op.validate(&inputs, len)?;
+        // The normal cooperative kernel already accumulates these
+        // projection shapes in a single FP32 matrix fragment.
+        let op = match op {
+            MixedGemm { m, n, k } => Gemm { m, n, k },
+            other => other,
+        };
         if let GemmGelu { m, n, k } = op {
             // Preserve the cooperative/SIMT dispatch and the explicit FP16
             // rounding point in the existing packed GELU shader.
@@ -853,6 +859,7 @@ impl Backend for Vulkan {
                     | TextBiasGemm { .. }
                     | HalfAttention { .. }
                     | HalfGelu
+                    | MixedGemm { .. }
                     | GemmGelu { .. }
                     | HalfGemm { .. }
                     | HalfIm2Col { .. }

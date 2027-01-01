@@ -284,12 +284,12 @@ impl Backend for Cuda {
             packed_gemm: true,
             compensated: mma,
             native_bf16: false,
-            gemm: "cuBLAS GemmEx FP16 x FP16 -> FP32",
+            gemm: "cuBLAS GemmEx FP16 x FP16 -> FP32, mixed 2048x2048 at M=384/768/1536 uses cuBLASLt without split workspace",
             dense_text: "cuBLAS SGEMM and cuBLASLt FP32 bias epilogue (1 MiB)",
             packed_mlp: if self.compact_mlp {
-                "MLP1 dense eligible M: GemmEx FP16 x FP16, strict FP32 reduction -> FP16 + in-place erf GELU, FP32 output otherwise. MLP2 cuBLASLt FP16 x FP16 -> FP32 (zero workspace on M>=1024 N=2048 K=8192), GemmEx otherwise"
+                "MLP1 dense eligible M: GemmEx FP16 x FP16, strict FP32 reduction -> FP16 + in-place erf GELU, FP32 output otherwise. MLP2 cuBLASLt FP16 x FP16 -> FP32 (zero workspace on M>=768 N=2048 K=8192), GemmEx otherwise"
             } else {
-                "cuBLASLt FP16 x FP16 -> FP32 (zero workspace on M>=1024 N=2048 K=8192), GemmEx otherwise"
+                "cuBLASLt FP16 x FP16 -> FP32 (zero workspace on M>=768 N=2048 K=8192), GemmEx otherwise"
             },
             attention: if mma {
                 "compensated TF32"
@@ -516,6 +516,33 @@ impl Backend for Cuda {
             self.check(b)?;
         }
         op.validate(&args.iter().map(|b| b.data.spec()).collect::<Vec<_>>(), len)?;
+        // Measured split-K changes Q, K, V and output projection rounding
+        // at these heights. Other dense shapes keep GemmEx and its cache.
+        let op = match op {
+            MixedGemm { m, n, k } if !matches!((m, n, k), (384 | 768 | 1536, 2048, 2048)) => {
+                Gemm { m, n, k }
+            }
+            other => other,
+        };
+        if let MixedGemm { m, n, k } = op {
+            let pack = || -> Result<_> {
+                Ok(self.track(Data::Half(self.pack(args[0].float()?, (m * k) as u32)?)))
+            };
+            let a = if let Some(cache) = &args[0].projection
+                && args[0].float()?.len() == m * k
+            {
+                if cache.get().is_none() {
+                    let _ = cache.set(pack()?);
+                }
+                cache
+                    .get()
+                    .ok_or_else(|| anyhow::anyhow!("missing projection cache"))?
+                    .clone()
+            } else {
+                pack()?
+            };
+            return self.run(HalfGemm { m, n, k }, &[&a, args[1]], len);
+        }
         if let GemmGelu { m, n, k } = op {
             if !self.compact_mlp || !mlp::supported(m, n, k) {
                 let y = self.run(Gemm { m, n, k }, args, len)?;
@@ -537,8 +564,18 @@ impl Backend for Cuda {
                         bail!("expected packed inputs")
                     };
                     let mut out = self.stream_alloc::<f32>(len)?;
-                    if m >= 1024 && n == 2048 && k == 8192 {
-                        let _event = self.measure("cublaslt.mlp", Some(op), 0)?;
+                    if n == 2048
+                        && ((k == 8192 && m >= 768) || (k == 2048 && matches!(m, 384 | 768 | 1536)))
+                    {
+                        let _event = self.measure(
+                            if k == 8192 {
+                                "cublaslt.mlp"
+                            } else {
+                                "cublaslt.projection"
+                            },
+                            Some(op),
+                            0,
+                        )?;
                         self.lt_projection(
                             &args[0].data,
                             &args[1].data,

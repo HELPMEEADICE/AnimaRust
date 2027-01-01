@@ -109,6 +109,31 @@ fn packed<B: Backend>(gpu: &B) -> Result<()> {
     Ok(())
 }
 
+fn dense_mixed<B: Backend>(gpu: &B) -> Result<()> {
+    // All integer products and sums are exact, including the last K tile.
+    for (m, n, k) in [(13, 32, 64), (768, 2048, 2048)] {
+        let input = wave(m * k, 7)
+            .into_iter()
+            .map(|x| (x * 32.).round())
+            .collect::<Vec<_>>();
+        let mut w = vec![f16::ZERO; n * k];
+        for (i, row) in w.chunks_exact_mut(k).enumerate() {
+            row[i % (k - 1)] = f16::ONE;
+            row[k - 1] = f16::NEG_ONE;
+        }
+        let y = gpu.run(
+            Op::MixedGemm { m, n, k },
+            &[&gpu.upload(&input)?, &gpu.weight(&w)?],
+            m * n,
+        )?;
+        for (i, v) in gpu.read(&y, m * n)?.into_iter().enumerate() {
+            let off = i / n * k;
+            assert_eq!(v, input[off + (i % n) % (k - 1)] - input[off + k - 1]);
+        }
+    }
+    Ok(())
+}
+
 fn gemm_gelu<B: Backend>(gpu: &B) -> Result<()> {
     // The first size forces the portable fallback. The second exercises
     // the full Anima projection with a nontrivial FP16 rounding boundary.
@@ -508,6 +533,7 @@ fn exercise<B: Backend>(gpu: B) -> Result<()> {
     rounding(&gpu)?;
     packed(&gpu)?;
     matrices(&gpu)?;
+    dense_mixed(&gpu)?;
     gemm_gelu(&gpu)?;
     text_rotary(&gpu)?;
     half_rotary(&gpu)?;

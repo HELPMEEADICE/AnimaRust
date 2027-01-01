@@ -53,6 +53,9 @@ pub enum Op {
     TextGemm { m: usize, n: usize, k: usize },
     /// FP32 X @ W.T with an FP32 bias of length n in the epilogue.
     TextBiasGemm { m: usize, n: usize, k: usize },
+    /// Dense mixed DiT projection. Same storage and bounds as Gemm, but
+    /// permits the mixed model's measured K partition instead of Precise.
+    MixedGemm { m: usize, n: usize, k: usize },
     /// X[m,k] @ W[n,k].T
     Gemm { m: usize, n: usize, k: usize },
     /// X, GGML blocks as raw pairs of bytes (Q8_0 or K-quants).
@@ -249,6 +252,7 @@ impl Op {
             }
             TextGemm { m, n, k }
             | HalfGemm { m, n, k }
+            | MixedGemm { m, n, k }
             | GemmGelu { m, n, k }
             | Gemm { m, n, k } => {
                 ensure!(len == product(&[m, n])?, "matrix output shape mismatch");
@@ -423,6 +427,7 @@ impl Op {
                             || matches!(
                                 self,
                                 Gemm { .. }
+                                    | MixedGemm { .. }
                                     | GemmGelu { .. }
                                     | Int8 { .. }
                                     | Fp8 { .. }
@@ -460,6 +465,28 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn mixed_projection_bounds() {
+        let op = Op::MixedGemm { m: 2, n: 3, k: 4 };
+        assert!(op.validate(&[(8, false), (12, true)], 6).is_ok());
+        for bad in [
+            [(8, false), (11, true)],
+            [(8, true), (12, true)],
+            [(7, false), (12, true)],
+        ] {
+            assert!(op.validate(&bad, 6).is_err());
+        }
+        assert!(
+            Op::MixedGemm {
+                m: 2,
+                n: 3,
+                k: usize::MAX
+            }
+            .validate(&[], 6)
+            .is_err()
+        );
+    }
+
     #[test]
     fn gemm_gelu_bounds() {
         let op = Op::GemmGelu { m: 2, n: 3, k: 4 };

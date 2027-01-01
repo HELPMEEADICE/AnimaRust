@@ -31,6 +31,9 @@ impl Trace {
     pub fn save(&self, key: &str, vals: &[f32]) -> Result<()> {
         if let Some(path) = &self.0 {
             std::fs::create_dir_all(path)?;
+            if key.starts_with("diag/") {
+                std::fs::create_dir_all(path.join("diag"))?;
+            }
             std::fs::write(path.join(format!("{key}.bin")), bytemuck::cast_slice(vals))?;
         }
         Ok(())
@@ -215,6 +218,10 @@ impl<B: Backend> Network<B> {
     pub fn read(&self, x: &Mat<B>) -> Result<Vec<f32>> {
         self.gpu.read(&x.data, x.len())
     }
+    pub fn projection_trace(&self) -> bool {
+        self.trace.0.is_some()
+            && std::env::var_os("ANIMA_TRACE_PROJECTIONS").is_some_and(|v| v == "1")
+    }
     pub fn dump(&self, name: &str, x: &Mat<B>) -> Result<()> {
         if self.trace.0.is_some() {
             self.trace.save(name, &self.read(x)?)?;
@@ -368,6 +375,13 @@ impl<B: Backend> Network<B> {
             }
             self.op(Op::TextGemm { m: x.rows, n, k }, &[&x.data, w], x.rows, n)
         };
+        let dense = |w: &B::Buf| {
+            if self.plan.mixed_dit && !text {
+                self.op(Op::MixedGemm { m: x.rows, n, k }, &[&x.data, w], x.rows, n)
+            } else {
+                self.gemm(x, w, n)
+            }
+        };
         // Bias and online LoRA deltas must be applied before the only
         // round to FP16. Merged dense weights have already absorbed deltas.
         let compact = activate
@@ -388,7 +402,7 @@ impl<B: Backend> Network<B> {
             } else if self.packed_mlp(prefix) {
                 self.op(Op::HalfGemm { m: x.rows, n, k }, &[&x.data, w], x.rows, n)?
             } else {
-                self.gemm(x, w, n)?
+                dense(w)?
             }
         } else if let Some(ty) = src.ggml(&name) {
             let w = self.packed_weight(&name, src.raw(&name)?)?;
@@ -469,7 +483,7 @@ impl<B: Backend> Network<B> {
             if self.packed_mlp(prefix) {
                 self.op(Op::HalfGemm { m: x.rows, n, k }, &[&x.data, &w], x.rows, n)?
             } else {
-                self.gemm(x, &w, n)?
+                dense(&w)?
             }
         };
         let mut y = if biased {
@@ -551,10 +565,19 @@ impl<B: Backend> Network<B> {
         } else {
             128
         };
+        let save = |key: &str, y: &Mat<B>| -> Result<()> {
+            if dit && rot.is_some() {
+                self.dump_dit(key, y)
+            } else if dit {
+                self.dump_dit(&format!("diag/{name}.{key}"), y)
+            } else {
+                self.dump(&format!("diag/{name}.{key}"), y)
+            }
+        };
         let project = |input, which, table: Option<&Mat<B>>| -> Result<Mat<B>> {
             let p = self.linear(input, &format!("{name}.{which}_proj"))?;
             if trace {
-                self.dump_dit(&format!("{which}_proj"), &p)?;
+                save(&format!("{which}_proj"), &p)?;
             }
             let key = format!("{name}.{which}_norm.weight");
             if let Some(table) = table {
@@ -599,9 +622,9 @@ impl<B: Backend> Network<B> {
         };
 
         if trace {
-            self.dump_dit("rope", &q)?;
-            self.dump_dit("key", &k)?;
-            self.dump_dit("value", &v)?;
+            save("rope", &q)?;
+            save("key", &k)?;
+            save("value", &v)?;
         }
         ensure!(
             q.cols.is_multiple_of(dim) && k.cols.is_multiple_of(dim) && k.cols == v.cols,
@@ -642,12 +665,12 @@ impl<B: Backend> Network<B> {
             self.gpu.profile_label("dit.attention.output");
         }
         if trace {
-            self.dump_dit("sdpa", &result)?;
+            save("sdpa", &result)?;
         }
         let proj = if dit { "output_proj" } else { "o_proj" };
         let out = self.linear(&result, &format!("{name}.{proj}"))?;
         if trace {
-            self.dump_dit("attn", &out)?;
+            save("attn", &out)?;
         }
         Ok(out)
     }
