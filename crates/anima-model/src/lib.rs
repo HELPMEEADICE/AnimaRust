@@ -144,11 +144,12 @@ impl<B: Backend> Engine<B> {
         let memory = if memory == Memory::Auto {
             let gib = 1u64 << 30;
             let depth = net.dit.blocks("blocks.");
-            let target = match depth {
-                28 => 7,
-                40 => 9,
-                _ => 11,
-            };
+            let target = u64::from(net.plan.float_text)
+                + match depth {
+                    28 => 7,
+                    40 => 9,
+                    _ => 11,
+                };
             match net.gpu.available_bytes() {
                 Some(free) if free < (target - 2) * gib => Memory::CpuOffload,
                 Some(free) if free < target * gib => Memory::Normal,

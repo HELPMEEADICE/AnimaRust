@@ -113,6 +113,10 @@ impl Plan {
             "residual":"fp32","normalization":"fp32 reduction","sampler":"fp32",
             "cfg":if self.allow_cfg_batch {"adaptive, see cfg_batch"} else {"serial, shared modulation and first self-attention"},
             "quantized":self.quantized,
+            "accelerated_bf16":c.native_bf16,
+            "vae_attention":"fp32",
+            "text_projection":if self.float_text {"fp32 dense; packed or merged weights and adapter deltas use FP16 products"} else {"fp16 products"},
+            "fallback":(self.mixed_dit && !self.half_attention).then_some(if c.half_attention {"requested reference attention"} else {"device lacks enabled FP16 SDPA"}),
             "quantization":self.quantized.then_some("packed storage, FP16 products, FP32 accumulation"),
             "differences":if self.mixed_dit {
                 "Forge FP16 / PyTorch comparison profile. No SageAttention INT8/FP8. FP32 VAE attention and inter-op storage. Numerical differences possible."
