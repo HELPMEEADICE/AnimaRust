@@ -162,8 +162,19 @@ impl<B: Backend> Network<B> {
                 "use runtime adapters to keep {name} quantized"
             );
             let base = source.f16(&name)?;
-            let combined = crate::merge::merge(&base, &layers)?;
-            merged.insert(name, self.gpu.weight(&combined)?);
+            let text = name.starts_with("model.") || name.starts_with("llm_adapter.");
+            let mixed = if text {
+                self.plan.float_text
+            } else {
+                self.plan.mixed_dit
+            };
+            let combined = crate::merge::merge(&base, &layers, mixed)?;
+            let weight = if text && self.plan.float_text {
+                self.gpu.upload(&combined.to_f32_vec())?
+            } else {
+                self.gpu.weight(&combined)?
+            };
+            merged.insert(name, weight);
         }
         self.merged = merged;
         self.adapters = adapters;
@@ -337,8 +348,28 @@ impl<B: Backend> Network<B> {
         ensure!(x.cols == k, "{name}: expected {k} features, got {}", x.cols);
         let text = name.starts_with("model.") || name.starts_with("llm_adapter.");
         let mut biased = false;
+        let project_text = |w: &B::Buf, biased: &mut bool| -> Result<Mat<B>> {
+            let bias = format!("{prefix}.bias");
+            if src.shape(&bias).is_some() {
+                let b = self.vector(&bias, n)?;
+                *biased = true;
+                return self.op(
+                    Op::TextBiasGemm { m: x.rows, n, k },
+                    &[&x.data, w, &b],
+                    x.rows,
+                    n,
+                );
+            }
+            self.op(Op::TextGemm { m: x.rows, n, k }, &[&x.data, w], x.rows, n)
+        };
         let result = if let Some(w) = self.merged.get(&name) {
-            self.gemm(x, w, n)?
+            if text && self.plan.float_text {
+                project_text(w, &mut biased)?
+            } else if self.packed_mlp(prefix) {
+                self.op(Op::HalfGemm { m: x.rows, n, k }, &[&x.data, w], x.rows, n)?
+            } else {
+                self.gemm(x, w, n)?
+            }
         } else if let Some(ty) = src.ggml(&name) {
             let w = self.packed_weight(&name, src.raw(&name)?)?;
             self.op(
@@ -389,19 +420,7 @@ impl<B: Backend> Network<B> {
                 let floats = stored.to_f32_vec();
                 self.gpu.upload(&floats)
             })?;
-            let bias = format!("{prefix}.bias");
-            if src.shape(&bias).is_some() {
-                let b = self.vector(&bias, n)?;
-                biased = true;
-                self.op(
-                    Op::TextBiasGemm { m: x.rows, n, k },
-                    &[&x.data, &w, &b],
-                    x.rows,
-                    n,
-                )?
-            } else {
-                self.op(Op::TextGemm { m: x.rows, n, k }, &[&x.data, &w], x.rows, n)?
-            }
+            project_text(&w, &mut biased)?
         } else {
             let w = self.cached(&name, || {
                 if self.cpu_offload {
@@ -459,8 +478,8 @@ impl<B: Backend> Network<B> {
             && self.plan.packed
             && !self.plan.quantized
             && prefix.ends_with(".mlp.layer2")
-            && self.adapters.is_empty()
-            && self.merged.is_empty()
+            && (self.adapters.is_empty()
+                || !self.adapters.contains_key(&format!("{prefix}.weight")))
     }
     pub fn rotate(&self, x: &Mat<B>, freqs: &Mat<B>) -> Result<Mat<B>> {
         ensure!(

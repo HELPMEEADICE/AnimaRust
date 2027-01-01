@@ -115,7 +115,7 @@ impl Plan {
             "quantized":self.quantized,
             "accelerated_bf16":c.native_bf16,
             "vae_attention":"fp32",
-            "text_projection":if self.float_text {"fp32 dense; packed or merged weights and adapter deltas use FP16 products"} else {"fp16 products"},
+            "text_projection":if self.float_text {"fp32 dense; quantized matrices and online adapter deltas use FP16 products"} else {"fp16 products"},
             "fallback":(self.mixed_dit && !self.half_attention).then_some(if c.half_attention {"requested reference attention"} else {"device lacks enabled FP16 SDPA"}),
             "quantization":self.quantized.then_some("packed storage, FP16 products, FP32 accumulation"),
             "differences":if self.mixed_dit {

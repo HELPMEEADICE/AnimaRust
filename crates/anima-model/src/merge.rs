@@ -10,9 +10,12 @@ struct Factors {
     rank: usize,
     down: Vec<f32>,
     up: Vec<f32>,
+    scale: f32,
 }
 
-pub(crate) fn merge(base: &[f16], layers: &[Layer]) -> Result<Vec<f16>> {
+/// Precise preserves its original per-rank accumulation into the base.
+/// Mixed follows Forge's offline merge with one FP16 delta per adapter.
+pub(crate) fn merge(base: &[f16], layers: &[Layer], mixed: bool) -> Result<Vec<f16>> {
     let Some(first) = layers.first() else {
         return Ok(base.to_vec());
     };
@@ -38,11 +41,14 @@ pub(crate) fn merge(base: &[f16], layers: &[Layer]) -> Result<Vec<f16>> {
             continue;
         }
         let mut up = l.up.to_f32_vec();
-        for x in &mut up {
-            *x *= l.scale;
+        if !mixed {
+            for x in &mut up {
+                *x *= l.scale;
+            }
         }
         factors.push(Factors {
             rank: l.rank,
+            scale: l.scale,
             down: l.down.to_f32_vec(),
             up,
         });
@@ -59,8 +65,15 @@ pub(crate) fn merge(base: &[f16], layers: &[Layer]) -> Result<Vec<f16>> {
         .enumerate()
         .try_for_each(|(idx, dst)| -> Result<()> {
             let start = idx * tile;
-            let mut acc = base[start..start + dst.len()].to_f32_vec();
+            let original = &base[start..start + dst.len()];
+            let mut acc = original.to_f32_vec();
+            if mixed {
+                dst.copy_from_slice(original);
+            }
             for f in &factors {
+                if mixed {
+                    acc.fill(0.);
+                }
                 for (i, row) in acc.chunks_exact_mut(k).enumerate() {
                     let origin = (start / k + i) * f.rank;
                     for (&a, b) in f.up[origin..origin + f.rank]
@@ -72,8 +85,19 @@ pub(crate) fn merge(base: &[f16], layers: &[Layer]) -> Result<Vec<f16>> {
                         }
                     }
                 }
+                if mixed {
+                    // Binary16 products fit exactly in FP32. Forge scales
+                    // the finished dot product, rounds it to FP16, then
+                    // updates the temporary FP16 weight before the next pair.
+                    for (v, delta) in dst.iter_mut().zip(&acc) {
+                        let change = f16::from_f32(f.scale * delta);
+                        *v = f16::from_f32(v.to_f32() + change.to_f32());
+                    }
+                }
             }
-            dst.convert_from_f32_slice(&acc);
+            if !mixed {
+                dst.convert_from_f32_slice(&acc);
+            }
             ensure!(
                 dst.iter().all(|v| v.is_finite()),
                 "FP16 overflow merging {}",
@@ -100,11 +124,31 @@ mod tests {
         }
     }
 
+    fn precise(base: &[f16], layers: &[Layer]) -> Result<Vec<f16>> {
+        merge(base, layers, false)
+    }
+
+    #[test]
+    fn mixed_rounds_each_delta_and_each_weight_update() -> Result<()> {
+        let base = [f16::ONE; 6];
+        // Round the first change to 2^-11, a tie when added to 1.
+        let layers = [0.0004884; 2].map(|scale| {
+            let mut layer = pair(scale);
+            layer.up[1] = f16::ZERO;
+            layer
+        });
+        assert_eq!(merge(&base, &layers, true)?[0], f16::ONE);
+        assert_ne!(precise(&base, &layers)?[0], f16::ONE);
+        assert_eq!(base, [f16::ONE; 6]);
+        assert!(merge(&base, &[pair(65504.)], true).is_err());
+        Ok(())
+    }
+
     #[test]
     fn merged_matches_low_rank_and_preserves_base() -> Result<()> {
         let original = [1., 2., 3., 4., 5., 6.].map(f16::from_f32);
         let layers = [pair(1.5), pair(-0.75)];
-        let w = merge(&original, &layers)?;
+        let w = precise(&original, &layers)?;
         let x = [2., 3., -0.5];
         let mv = |weight: &[f16], input: &[f32]| {
             weight
@@ -125,10 +169,10 @@ mod tests {
             }
         }
         assert_eq!(mv(&w, &x), expected);
-        assert_eq!(merge(&original, &[pair(0.)])?, original);
-        assert_eq!(merge(&original, &layers)?, w);
-        assert_eq!(merge(&original, &[pair(1.), pair(-1.)])?, original);
-        assert_eq!(merge(&original, &[])?, original);
+        assert_eq!(precise(&original, &[pair(0.)])?, original);
+        assert_eq!(precise(&original, &layers)?, w);
+        assert_eq!(precise(&original, &[pair(1.), pair(-1.)])?, original);
+        assert_eq!(precise(&original, &[])?, original);
         Ok(())
     }
 
@@ -137,10 +181,10 @@ mod tests {
         let base = [f16::ZERO; 6];
         let mut l = pair(1.);
         l.up.pop();
-        assert!(merge(&base, &[l]).is_err());
-        assert!(merge(&base, &[pair(f32::NAN)]).is_err());
-        assert!(merge(&base, &[pair(65504.)]).is_err());
-        assert!(merge(&base[..5], &[pair(1.)]).is_err());
+        assert!(precise(&base, &[l]).is_err());
+        assert!(precise(&base, &[pair(f32::NAN)]).is_err());
+        assert!(precise(&base, &[pair(65504.)]).is_err());
+        assert!(precise(&base[..5], &[pair(1.)]).is_err());
     }
 
     #[test]
@@ -158,7 +202,7 @@ mod tests {
             .find(|l| l.name == "blocks.0.self_attn.q_proj.weight")
             .ok_or_else(|| anyhow::anyhow!("adapter has no self-attention Q projection"))?;
         let base = w.f16(&l.name)?;
-        let cached = merge(&base, std::slice::from_ref(l))?;
+        let cached = precise(&base, std::slice::from_ref(l))?;
         let mv = |weight: &[f16], input: &[f64]| {
             weight
                 .chunks_exact(input.len())
