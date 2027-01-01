@@ -134,3 +134,10 @@ foreach ($id in $extra.Keys) {
 ## CPU 正态随机数的零符号
 
 本机 ATen AVX2 路径在 Box–Muller 乘积后还执行标准差 1、均值正零的乘加。省略这一步会产生数值相等但符号位不同的零。种子 1235、从 0 开始的第 6095004 个值复现该问题。修正后用五种尺寸、种子 1234 至 1247、每种 28 次连续抽样独立检查 384548864 个 FP32 值，全部与 Torch CPU 逐字节相同。单测 `torch_avx2_zero_radius` 另用种子 102011 核对两个正零和完整 2048 个值的位哈希。
+## SM89 默认 Forge 的独立 CLI 回归
+
+`73cede7` 的双端嵌入 PTX 版本 `artifacts/mp/v35.exe` 在 CUDA 下用 `generate --precision auto --attention sage --memory high` 实际出图。参考来自 `artifacts/mp/large/bf16-{block,euler,euler-a}-01`，相应输出位于 `artifacts/mp/large/sage-a35/`。每次仅交给引擎模型、提示、种子与参数。未注入参考噪声、时间步或中间值。相同限值检查 165 项全过，159 项逐字节一致。DPM++ 2M、Euler、Euler A 各自的 12 步 latent 全等。只有 VAE 与 RGB 有差异。指标与[独立探针的 4 至 6 号样本](sage-validation.md)相同。
+
+另一次 `sage-bench-01` 全图采集的 16 对 PNG 均通过，含 1234 至 1247 共 14 个种子。最低 PSNR 50.628 dB，最低 SSIM 0.998247。详见 [RGB 对比表](benchmark/sage-images-a35.csv)。这是多种子 RGB 测试，不能替代逐层检查。原始对照记录保存在 `artifacts/mp/large/sage-images-01`。
+
+构造的全零 V 在 `zero-a35.log` 复现 BF16 NaN（0x7fff）。`8b011ea` 在输出缩放为零时将量化乘数清零，`zero-a36.log` 对 512、687、1024 行均通过。`sage-check-06` 复核 62 个形状、558 个结果，继续逐字节一致。

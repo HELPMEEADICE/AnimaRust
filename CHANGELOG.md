@@ -4,6 +4,8 @@
 
 ### 混合精度开发版
 
+- 新增 `--attention sage` 实验性 SM89 BF16 整网，保留已有 Auto、Precise 和 Fast。源文本权重直接转 FP32，合并自注意力 QKV，使用原生 INT8 QK、FP8 PV 和 BF16 Wan 解码。修正 1024 行 K 均值归约和全零 V 通道的非有限值。新增默认 Forge BF16 基准校验和双分支逐块诊断。
+
 - A33 解压包完成 4 次 Precise 出图和 20 组 Auto 双端回归。扩展 SM89 Sage 探针至单分支及非整齐长度，修复 1008 行的 K 均值舍入。
 
 - 在 SM89 上用稳定 Rust 生成 PTX，首块探针对齐 SageAttention2 的 INT8 QK、E4M3 PV、在线 softmax 和 BF16 输出。独立计量量化与融合阶段。新增默认关闭的 cuBLASLt 计划复用实验。

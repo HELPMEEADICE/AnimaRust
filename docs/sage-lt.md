@@ -4,11 +4,13 @@
 
 ## 参考和测量方法
 
-核对提交 `cd582d9` 的[输入构造](../crates/anima-cuda/examples/check_sage/projection.rs)、[CUDA 计时](../crates/anima-cuda/examples/check_sage/lt.rs)和[统计工具](../tools/compare_sage_lt.py)。BF16 用本机 Forge 缺省配置的 [Sage 采集](forge-precision.md) `artifacts/mp-forge/sage-sm89-01`，FP16 用显式 FP16 和 PyTorch 注意力的 `artifacts/mp/large/lt-fp16-01`。两者均为标准版，512×512，CPU 种子 1234，DPM++ 2M / Normal，12 步，合批 CFG 4，shift 1，无 LoRA。每种精度分别对照自己的 Forge 输出。
+实验对应历史提交 `cd582d9`。当前[输入构造](../crates/anima-cuda/src/sage/projection.rs)和[CUDA 计时](../crates/anima-cuda/src/sage/lt.rs)已迁到 `anima-cuda` 库，由 [check_sage](../crates/anima-cuda/examples/check_sage/main.rs) 的 `--tune-bf16`、`--tune-fp16` 入口调用。[统计工具](../tools/compare_sage_lt.py)读取独立探针日志。
+
+BF16 用本机 Forge 缺省配置的 [Sage 采集](forge-precision.md) `artifacts/mp-forge/sage-sm89-01`，FP16 用显式 FP16 和 PyTorch 注意力的 `artifacts/mp/large/lt-fp16-01`。两者均为标准版，512×512，CPU 种子 1234，DPM++ 2M / Normal，12 步，合批 CFG 4，shift 1，无 LoRA。每种精度分别对照自己的 Forge 输出。
 
 每个投影从第 0 块读出 1024 行正条件输入，重复两次组成 M=2048，参考输出同样复制。BF16 首次自注意力两分支的 Q、K、V 和注意力输出都已逐字节核对相同。交叉注意力和 MLP 只测正条件复制后的形状，不覆盖真实负条件。MLP 保留参考的 `[1,1,32,32,C]` 元数据，按连续行解释为 `[1024,C]`。探针先检查 FP32 转储能否无损还原为目标类型。读取原始权重时，BF16 直接取位，FP16 经加载器转换。
 
-投影无偏置，连续 `[M,K]` 输入与 `[N,K]` 权重按列优先 TN 提交。输入、权重和输出均为同一 16 位类型，计算类型为 `CUBLAS_COMPUTE_32F`，FP32 缩放，允许候选有不同的 split-K 和归约方式。每个会话复用 32 MiB 工作区，申请最多 16 个启发式候选，实际返回 7 或 8 个。`index=0` 是当前探针的首选候选。正式 Auto 路径部分投影仍输出 FP32，不能直接套用本表。
+投影无偏置，连续 `[M,K]` 输入与 `[N,K]` 权重按列优先 TN 提交。输入、权重和输出均为同一 16 位类型，计算类型为 `CUBLAS_COMPUTE_32F`，FP32 缩放，允许候选有不同的 split-K 和归约方式。每个会话复用 32 MiB 工作区，探针申请最多 16 个启发式候选，实际返回 7 或 8 个。`index=0` 表示该次查询返回的首项。常规 Auto 的 FP16 路径部分投影仍输出 FP32，不能直接套用本表。
 
 每个候选预热 10 次，再取 50 次 CUDA Event 时间。输入、权重和输出已在设备上，计时范围为单次 cuBLASLt 调用。最后一次输出复制回主机，与对应的 16 位参考逐元素比位。日志只提供不同元素数，无法从计数推出误差幅度、每次重放的一致性或生成质量。每组从零差异候选中选中位数最小者，同值取较小的 index。无效默认候选只列原始时间，不计算相对提速。
 
@@ -73,7 +75,13 @@ BF16 的两个合格候选均拆 K 为三段。FP16 的三个合格候选均不�
 | 4 | BF16 | 314.368 | 262.144 | 52.224 | 1.1992 |
 | 4 | FP16 | 315.392 | 263.168 | 52.224 | 1.1984 |
 
-三轮倍率的中位数为 BF16 1.1992、FP16 1.1984。第 2、3 轮先运行的精度均出现较慢的 Q 和 K，未采集足以归因的频率或功耗数据。分开一列没有直接计量三个投影连续执行的总时间。合并测量不含准备合并权重、拆分输出、重排、计算归一化与 RoPE 或 LoRA 切换的成本。迁入正式引擎前仍需验证这些开销、显存、其他步和层、不同尺寸及自由采样结果。
+三轮倍率的中位数为 BF16 1.1992、FP16 1.1984。第 2、3 轮先运行的精度均出现较慢的 Q 和 K，未采集足以归因的频率或功耗数据。分开一列没有直接计量三个投影连续执行的总时间。合并测量不含准备合并权重、拆分输出、重排、计算归一化与 RoPE 或 LoRA 切换的成本。
+
+## 与当前引擎的关系
+
+显式 `--precision auto --attention sage` 选择 [SM89 BF16 管线](architecture.md)。[自注意力投影](../crates/anima-cuda/src/sage/block.rs)按块缓存拼接后的 BF16 权重，直接计算 `[2048,6144,2048]` 的 M、N、K 形状，两个分支使用各自的实际输入。交叉注意力仍分别投影 Q、K、V。常规运行每次只申请一个 cuBLASLt 启发式候选，使用该会话的 32 MiB 上限。没有把历史候选序号或上表最快配置固化为选型规则。更换 CUDA 库、设备或形状后应重新核验归约顺序。
+
+后续 `ebf553a` 的[自由采样探针](sage-validation.md)在标准版 512×512、12 步 DPM++ 2M / Normal 下核对了全部 336 份双分支块输出。三组采样回归均通过原阈值，VAE 和 RGB 仍有差异。该记录与本页的固定输入投影计时分开，均不提供当前 CLI 的端到端加速比。
 
 ## 可复核数据
 

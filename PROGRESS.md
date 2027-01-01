@@ -2,6 +2,12 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-01 A35 至 A36，显式 SM89 Sage
+
+从 `checkpoint/pre-sage-runtime` 进入 CLI 集成。关键提交为 `ebf553a`（K 均值归约修复）、`73cede7`（原生整网）、`8b011ea`（零 V 修复）、`2756884`（基准计划校验）。原始失败与独立参考见 [Sage 自由采样](docs/sage-validation.md)。A35 三组 CLI 及 16 对 PNG 均通过，A36 继续通过 62 组固定输入，见[数值报告](docs/numerical-validation.md)。旧版 CLI 记录的显存描述有误，实际已包含两份 Lt 工作区，漏算瞬时分配，`442a0f3` 已修正文字。现有 A33 包不含该选项。无参 Auto 仍对应显式 FP16，待扩展 SM89 覆盖。
+
+后续应分别复验 A36 后的计时、双端 Precise 与 FP16 矩阵，优先分析 Sage DiT、交叉投影、Lt 计划及 VAE。大型实验使用 `artifacts/mp/large`，该目录在本机指向 E 盘。K 盘空间有限，增量 Cargo 测试使用 `X:/AnimaRust-build/20270101`。未移动历史记录。
+
 ## 2027-01-01 A33 独立包与 Sage 长度复验
 
 [A33 的四份归档](docs/release-a33.md)对应 867b558。四组受限 PATH 的 Precise 和双端包 20 组 Auto 复验全过，240 个 Auto 步均逐字节一致。29 个实卡测试全过，日志 artifacts/mp/hw-a33.log。Euler 和 Euler A 的额外冷热数据见[基准](docs/precision-benchmark.md)，未作严格同精度声明。固定输入探针 19034cc，检查点 checkpoint/pre-sage-shapes。保留 K=1008 两组均值错误与修复结果。artifacts/mp/sage-check-01 复跑 62 组、558 项零差异。工作区格式、clippy、CPU 测试、示例 2 项测试和开发工具 74 项通过。K 盘空间有限，新建的大型实验置于 artifacts/mp/large，联接至 E 盘。下一步用原始 BF16 权重验证首块投影、归一化及实际注意力链路。

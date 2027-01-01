@@ -14,3 +14,4 @@
 - 每个独立功能或修复使用 Conventional Commits。保持 README、CHANGELOG、ROADMAP、PROGRESS、docs 同步。禁止提交生成图片、模型、LoRA、中间 Tensor、密钥或缓存。CI 不上传模型或构建产物。
 - 提交前运行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。GPU 单测需显式运行 ignore 测试。修改模型语义或算子后在同种精度与同一噪声下复验。报告中分开记录算子测试、端到端测试和未验证路径。
 - 缺省 BF16 / SageAttention2、显式 FP16 / PyTorch 与 Precise 分开验收。SM89 定长算子复验使用 tools/sage_shapes.py 和 check_sage，保留全部九项位差。禁止据首块结果启用整网路径。
+- 明确区分默认 Forge BF16/Sage 与显式 Forge FP16 的参考。SM89 试验用 `--precision auto --attention sage --memory high`。Sage 的 1024 行 K 平滑须匹配四向量、四 warp、16 个 CTA 部分和的归约次序。V 的零缩放通道必须输出有限零。更改算法后复测 `tools/check_sage_shapes.py`、全零 V 实卡测试及三种求解器自由采样。每次使用独立空的 trace 目录。

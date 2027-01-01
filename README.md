@@ -8,7 +8,7 @@ Anima 系列的 Rust 原生文生图引擎。当前为 **0.1.0-dev**，提供命
 
 Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的加权提示。CUDA 与 Vulkan 精确模式通过 20 组对照。Vulkan 快速模式在一组长提示 DPM++ 2M 测试中未达到原阈值。需要复现时使用支持精确模式的显卡并指定 `--vulkan-precise`。
 
-[A33 Windows 开发包实测](docs/release-a33.md)覆盖 CUDA、Vulkan 和双端构建。双端包另跑 20 组 Auto 自由采样。SM89 上的[原生 SageAttention 探针](docs/forge-precision.md)已通过 62 组固定输入验证，整网仍在开发。
+[A33 Windows 开发包实测](docs/release-a33.md)覆盖 CUDA、Vulkan 和双端构建。双端包另跑 20 组 Auto 自由采样。A33 之后加入了[原生 SageAttention2 整网](docs/sage-validation.md)，需要重新构建。
 
 ## 选择精度
 
@@ -16,7 +16,7 @@ Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的
 
 另在 512×384、Shift 3、串行 CFG 4 的两组加权长提示测试中，CUDA 与 Vulkan 的 48 个去噪 latent 与独立 Forge FP16 参考逐字节一致。详见 [Auto 长文本回归](docs/mixed-matrix.md)。
 
-稳定 Rust 的 [SM89 SageAttention2 算子探针](docs/performance-optimization.md)已对齐两组真实 BF16 输入的量化和输出。它仅用于固定输入研发，当前 CLI 不调用该探针。
+**实验性 BF16** 可在 CUDA 上追加 `--precision auto --attention sage --memory high`。仅限 SM89、标准版 28 层 BF16、BF16 VAE、512×512、双分支 CFG 和不超过 512 个 T5 词元的条件。暂不支持 LoRA、量化、串行 CFG 或组件精度覆盖。条件不符会报错。稳定 Rust 生成 Sage PTX，由 CUDA Driver 直接执行。CLI 在三种采样器共 36 步的 latent 与 Forge 默认参考逐字节相同，解码结果存在误差。
 
 | 选项 | 行为 |
 |---|---|
@@ -24,7 +24,7 @@ Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的
 | `--precision precise` | 保留历史精确路径。Vulkan 缺少所需协作矩阵时报错 |
 | `--precision fast` | 也将文本矩阵乘数转到 FP16，输出可能变化。未启用原生 FP8 |
 | `--dit-precision`、`--text-precision`、`--vae-precision` | 各自可选 auto、precise、fast。整体 Precise 拒绝混合组件 |
-| `--attention` | DiT 支持 `auto`、`fp16`、`reference` 三种取值，显式 fp16 需要设备支持 |
+| `--attention` | 支持 `auto`、`fp16`、`reference`、`sage`。sage 同时选择 BF16 DiT 和 VAE，显式 fp16 需要设备支持 |
 | `--serial-cfg` | 强制依次执行正负条件。批量受精度、显存、尺寸和条件长度限制 |
 
 旧选项 `--vulkan-precise` 与 `--vulkan-fast` 保留历史行为，后者和新 Fast 的计算策略不同。每图 JSON 提供 `precision` 和 `cfg_batch`，后者与生成图片数无关。库使用 `Engine::open_with_precision` 传入 `PrecisionPolicy`，精确 Vulkan 设备用 `Vulkan::with_precision(index, true)` 创建。

@@ -62,3 +62,6 @@ Turbo 使用内置文本编码器及 VAE，512×512，8 步，CFG 1，seed 1234�
 | Silvermoon Mix Anima Evolved v23 2.9B BF16 | `fp16-community` | 63.74 | 63.72 |
 | 标准 + jinchi 0.6 + BlueArchiveStyleB1 0.35 | `fp16-multi` | 63.50 | 63.55 |
 A31 标准版长提示实测覆盖 687 个 Qwen 词元和 781 个 T5 词元，Shift 3，显式 FP16，双端各两组自由采样通过。详见[长文本回归](mixed-matrix.md)。BF16/SageAttention2、其他头尺寸和其他设备尚需独立验证。
+## 实验性 CUDA Sage
+
+仅在 SM89 上验证标准 28 层 BF16 模型、Qwen3 0.6B、BF16 Wan VAE 和 512×512 单图。文本使用原权重升至 FP32，DiT 使用 cuBLASLt 与 SageAttention2，VAE 使用 BF16 卷积和单独的 SDPA。Sage 的 E4M3 MMA 只负责 PV，模型 FP8 权重原生 GEMM 仍待完成。显式 Sage 拒绝超出支持范围的配置。其他设备和 Vulkan 继续使用既有策略。详见 [CLI 结果](numerical-validation.md)。

@@ -9,7 +9,8 @@
 - [x] 显式 FP16 的 2.9B、Silvermoon 社区版和标准版双 LoRA 离线合并分别通过双端 512²、12 步 DPM++ 2M 自由采样。
 - [x] 显式 FP16 加权长提示，Shift 3，串行 CFG，双端 Euler A / Simple 与 DPM++ 2M / Normal 共 220 节点通过。
 - [x] SM89 SageAttention2 的 BF16 平滑、INT8 分组缩放和 FP8 值矩阵，62 组固定输入逐位验证及首块独立计时。
-- [ ] 在整网使用原始 BF16 权重与 SageAttention，完成自由采样和独立性能复测。验证 cuBLASLt 计划缓存及形状特化。
+- [x] 在 SM89 以显式 Sage 接通标准 28 层 BF16 模型、双条件自由采样及 BF16 单帧解码。三种求解器的 CLI 轨迹共通过 165 项。
+- [ ] 扩展同条件性能矩阵，验证 cuBLASLt 计划复用及形状特化、跨步 KV 缓存、VAE 归约差异和冷启动。
 - [ ] 扩展 [Auto 矩阵](docs/mixed-matrix.md)，完成 BF16、量化 SageAttention 和与设备能力一致的精度选择。继续验证 LoRA、长提示和全部求解器，保留 Precise 原始阈值与逐步结果。
 - [ ] 完成多分辨率、12/20/28 步、模型、低显存和连续生成的同精度矩阵，实测整图 CUDA Graph、VAE 隐式卷积、跨厂商协作矩阵和相应显存成本。性能目标仍待验收。
 
