@@ -92,7 +92,7 @@ impl Block {
         self.compare("t_embedder.1.in", &time)?;
         let down = self.linear(&time, "t_embedder.1.linear_1", 2048, 2048)?;
         self.compare("t_embedder.1.linear_1", &down)?;
-        let a = self.unary(&down, false)?;
+        let a = self.unary(down, false)?;
         self.compare("t_embedder.1.activation", &a)?;
         let global = self.linear(&a, "t_embedder.1.linear_2", 2048, 6144)?;
         self.compare("t_embedder.1.linear_2", &global)?;
@@ -103,18 +103,19 @@ impl Block {
     fn final_layer(&mut self, x: &Buf, time: &Buf, global: &Buf) -> Result<Vec<u16>> {
         self.capture.stage("sage.final");
         let down = self.linear(time, "final_layer.adaln_modulation.1", 2048, 256)?;
-        let local = self.linear(&down, "final_layer.adaln_modulation.2", 256, 4096)?;
+        let mut m = self.linear(&down, "final_layer.adaln_modulation.2", 256, 4096)?;
         ensure!(
-            x.len() == IMAGE && local.len() == 8192 && global.len() == 12288,
+            x.len() == IMAGE && m.len() == 8192 && global.len() == 12288,
             "invalid final layer"
         );
-        let mut m = self.stream.alloc_zeros::<u16>(8192)?;
-        let mut ln = self.stream.alloc_zeros::<u16>(IMAGE)?;
-        let mut y = self.stream.alloc_zeros::<u16>(IMAGE)?;
+        // SAFETY: ada_b overwrites every aligned element of the exact
+        // 2048x2048 output before use. On error the stream drops it unread.
+        let mut y = unsafe { self.stream.alloc::<u16>(IMAGE)? };
         let add = self.ops.load_function("add_b")?;
         let ada = self.ops.load_function("ada_b")?;
         // SAFETY: the exact first grid accesses 4096 columns per batch
-        // with a 6144-element stride for global. The normalization launch
+        // with a 6144-element stride for global. Only m[i] changes in place.
+        // The null u64 norm pointer disables its store. The normalization launch
         // owns 2048 rows, reads two full 2048-channel vectors per batch
         // and synchronizes its shared memory. Buffers are private, aligned
         // and kept alive by stream ordering until the final projection.
@@ -122,9 +123,8 @@ impl Block {
             let event = self.capture.begin(&self.stream, "sage.modulation_add")?;
             self.stream
                 .launch_builder(&add)
-                .arg(&local)
-                .arg(global)
                 .arg(&mut m)
+                .arg(global)
                 .arg(&4096i32)
                 .launch(config(32, 1, 1, 256))?;
             drop(event);
@@ -133,7 +133,7 @@ impl Block {
                 .launch_builder(&ada)
                 .arg(x)
                 .arg(&m)
-                .arg(&mut ln)
+                .arg(&0u64) // no diagnostic norm output
                 .arg(&mut y)
                 .arg(&4096i32)
                 .launch(config(2048, 1, 1, 128))?;
@@ -224,13 +224,13 @@ impl Block {
         }
         Ok(())
     }
-    fn unary(&self, x: &Buf, gelu: bool) -> Result<Buf> {
+    fn unary(&self, mut x: Buf, gelu: bool) -> Result<Buf> {
         ensure!(
             x.len() == if gelu { IMAGE * 4 } else { 4096 },
             "invalid activation"
         );
         let f = self.ops.load_function("unary_b")?;
-        let mut y = self.stream.alloc_zeros(x.len())?;
+        let grid = config(x.len() / 256, 1, 1, 256);
         let _event = self
             .capture
             .begin(&self.stream, if gelu { "sage.gelu" } else { "sage.silu" })?;
@@ -240,40 +240,37 @@ impl Block {
         unsafe {
             self.stream
                 .launch_builder(&f)
-                .arg(x)
-                .arg(&mut y)
+                .arg(&mut x)
                 .arg(&i32::from(gelu))
-                .launch(config(x.len() / 256, 1, 1, 256))?;
+                .launch(grid)?;
         }
-        Ok(y)
+        Ok(x)
     }
     fn modulation(&mut self, time: &Buf, global: &Buf, part: &str) -> Result<Buf> {
         let key = format!("adaln_modulation_{part}");
         let down = self.linear(time, &format!("{key}.1"), 2048, 256)?;
-        let local = self.linear(&down, &format!("{key}.2"), 256, 6144)?;
+        let mut local = self.linear(&down, &format!("{key}.2"), 256, 6144)?;
         self.compare(&format!("{part}.modulation.0"), time)?;
         self.compare(&format!("{part}.modulation.1"), &down)?;
         self.compare(&format!("{part}.modulation.2"), &local)?;
-        let mut y = self.stream.alloc_zeros(2 * 6144)?;
         ensure!(
             local.len() == 12288 && global.len() == 12288,
             "invalid modulation"
         );
         let f = self.ops.load_function("add_b")?;
-        // SAFETY: equal lengths, exact grid, disjoint BF16 allocations.
-        // Stream guards keep aligned inputs and output live until completion.
+        // SAFETY: equal lengths, exact grid. Each lane updates one local BF16 value.
+        // Stream guards keep the disjoint aligned allocations live through launch.
         unsafe {
             let _event = self.capture.begin(&self.stream, "sage.modulation_add")?;
             self.stream
                 .launch_builder(&f)
-                .arg(&local)
+                .arg(&mut local)
                 .arg(global)
-                .arg(&mut y)
                 .arg(&6144i32)
                 .launch(config(48, 1, 1, 256))?;
         }
-        self.compare(&format!("{part}.modulation"), &y)?;
-        Ok(y)
+        self.compare(&format!("{part}.modulation"), &local)?;
+        Ok(local)
     }
     fn ada(&mut self, x: &Buf, m: &Buf, part: &str) -> Result<Buf> {
         ensure!(
@@ -281,35 +278,49 @@ impl Block {
             "invalid modulation operands"
         );
         let f = self.ops.load_function("ada_b")?;
-        let mut n = self.stream.alloc_zeros(IMAGE)?;
-        let mut y = self.stream.alloc_zeros(IMAGE)?;
+        let record = (self.validate && self.index == 0)
+            || (self.step_dir.is_some() && self.inspect == Some(self.index));
+        // SAFETY: ada_b initializes every element of both requested matrices
+        // on the same stream. Only the diagnostic store is nullable. No
+        // earlier reads are possible and errors release unused allocations.
+        let (mut n, mut y) = unsafe {
+            let norm = if record {
+                Some(self.stream.alloc::<u16>(IMAGE)?)
+            } else {
+                None
+            };
+            (norm, self.stream.alloc::<u16>(IMAGE)?)
+        };
         // SAFETY: one block per 2048-column row, four warps and 1024 rows
         // per conditioning vector. Aligned nonaliasing buffers live through
         // ordered launches. The CUDA barriers protect shared partial sums.
         unsafe {
             let _event = self.capture.begin(&self.stream, "sage.adaln")?;
-            self.stream
-                .launch_builder(&f)
-                .arg(x)
-                .arg(m)
-                .arg(&mut n)
-                .arg(&mut y)
+            let mut args = self.stream.launch_builder(&f);
+            args.arg(x).arg(m);
+            if let Some(norm) = &mut n {
+                args.arg(norm);
+            } else {
+                args.arg(&0u64);
+            }
+            args.arg(&mut y)
                 .arg(&6144i32)
                 .launch(config(2048, 1, 1, 128))?;
         }
-        self.compare(&format!("{part}.norm"), &n)?;
+        if let Some(norm) = &n {
+            self.compare(&format!("{part}.norm"), norm)?;
+        }
         self.compare(&format!("{part}.ada"), &y)?;
         Ok(y)
     }
-    fn gate(&self, x: &Buf, z: &Buf, m: &Buf) -> Result<Buf> {
+    fn gate(&self, x: &mut Buf, z: &Buf, m: &Buf) -> Result<()> {
         ensure!(
             x.len() == IMAGE && z.len() == IMAGE && m.len() == 12288,
             "invalid gate operands"
         );
         let f = self.ops.load_function("gate_b")?;
-        let mut y = self.stream.alloc_zeros(IMAGE)?;
         let _event = self.capture.begin(&self.stream, "sage.gate_residual")?;
-        // SAFETY: each thread writes one aligned BF16 value. Gate indices
+        // SAFETY: each thread reads then replaces its own BF16 x[i]. Gate indices
         // are in the last 2048 columns of each modulation. Disjoint buffers
         // belong to one stream, which orders accesses before reclamation.
         unsafe {
@@ -318,10 +329,9 @@ impl Block {
                 .arg(x)
                 .arg(z)
                 .arg(m)
-                .arg(&mut y)
                 .launch(config(IMAGE / 256, 1, 1, 256))?;
         }
-        Ok(y)
+        Ok(())
     }
     fn cross_project(&mut self, input: &Buf, key: &str) -> Result<Buf> {
         let (k, length) = if key == "q" {
@@ -519,7 +529,7 @@ impl Block {
     fn mlp(&mut self, x: &Buf) -> Result<Buf> {
         let up = self.linear(x, "mlp.layer1", 2048, 8192)?;
         self.compare("mlp.layer1", &up)?;
-        let y = self.unary(&up, true)?;
+        let y = self.unary(up, true)?;
         self.compare("mlp.activation", &y)?;
         self.linear(&y, "mlp.layer2", 8192, 2048)
     }
@@ -545,7 +555,7 @@ impl Block {
                 self.save_positive("attn", &z)?;
             }
             self.capture.stage("sage.gate");
-            x = self.gate(&x, &z, &m)?;
+            self.gate(&mut x, &z, &m)?;
             self.compare(&format!("{part}.after_gate"), &x)?;
         }
         let key = format!("block{}", self.index);
@@ -600,7 +610,7 @@ pub fn validate(
             read("global", 12288)?,
         )
     };
-    let time = b.unary(&t, false)?;
+    let time = b.unary(t, false)?;
     for i in 0..count {
         b.index = i;
         x = b.run(x, &time, &global, &context)?;
@@ -787,7 +797,7 @@ impl anima_tensor::SagePipeline for Pipeline {
             }
         }
         let (mut state, tn, global) = b.embeds(&batch, t)?;
-        let time = b.unary(&tn, false)?;
+        let time = b.unary(tn, false)?;
         for i in 0..28 {
             b.index = i;
             state = b.run(state, &time, &global, context)?;

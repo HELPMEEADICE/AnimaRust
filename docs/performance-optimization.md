@@ -157,3 +157,10 @@ A37 (`92b769a`) 深入原生 Sage 分支，`ANIMA_PROFILE` 支持按步拆分自
 [第二张的 GPU 事件](benchmark/sage-a40-events.csv)里交叉 K 和 V 各投影 28 次，K 均值、量化 K/V 也分别降至 28 次。Q 和注意力各 336 次。与 A37 的比较还包含[去除冗余清零](sage-lt.md)，因此另外使用同一 `v40.exe` 隔离缓存效果。[四轮独立墙钟数据](benchmark/sage-kv-a40.csv)中各自首图后预热三张，十张热图的中位数按关闭、开启、开启、关闭依次为 828.344、785.578、788.527、844.624 ms。开启后引擎所计的常驻显存增加 112.55 MiB。实测范围仍限于 SM89 标准版 512²、12 步 DPM++ 2M Normal 双分支场景。A40 的三组自由采样全部 165 个节点与 A35 逐字节一致。A41 硬件测试覆盖 A/B/A 提示切换、取消后恢复、第二引擎独立对照以及拒绝不兼容请求。
 
 [Wan 解码验证](sage-vae.md)记录固定 latent 和独立采样的逐层改进。A46 的 [16 对多种子 PNG](benchmark/sage-images-a46.csv) 使用 `sage-bench-03` 的 Rust 全图运行与只读 `sage-bench-01` 的 Forge 原始结果，所有 RGB 像素完全相同。此轮不用于计时。
+## A49 原位 BF16 激活与残差
+
+在 A48 的 SM89 Sage 路径上，将 GELU、SiLU、时间调制相加和门控残差改为原位更新。Rust 把失去后续读者的缓冲区交给写入者，每个 CUDA 线程只替换自己读出的一个值。AdaLN 仍在 BF16 舍入后调制，仅在跟踪归一化节点时额外写出调制前的值。一次 2048×8192 GELU 少申请 32 MiB 的结果缓冲。常驻字节统计不覆盖这些临时缓冲，不能用它推算驱动峰值。
+
+[四轮整图对照](benchmark/sage-inplace-a49.csv)沿用标准版 512²、12 步、DPM++ 2M Normal、CFG 4、显式 Sage、高显存，依次运行 A48、A49、A49、A48。每个独立进程先生成首张，再预热三张，计时十张。中位耗时依次为 776.557、751.123、755.618、786.279 ms。每一对互换顺序后都有收益，四份首图 PNG 的 SHA256 相同。原始数据在 `artifacts/mp/large/bench-sage-{a48b,a49b,a49c,a48c}`。不与 Forge 的独立进程测试混算。
+
+完整首步固定输入检查的 97 个比位结果、62 组 Sage 算子形状和三种采样器的 165 个自由采样节点全部逐字节一致。分别见 `artifacts/mp/block-a49.log`、`artifacts/mp/sage-check-07`、`artifacts/mp/large/sage-matrix-a49`。单独采集的 `profile-sage-a49.json` 第二张 GPU 区间合计 734.51 ms，前三位为 MLP 283.84、自注意力投影 111.06、自注意力 59.26 ms。

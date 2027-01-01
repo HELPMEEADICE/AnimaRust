@@ -1,4 +1,4 @@
-// Fixed-shape diagnostic kernels for the original 512x512 SM89 capture.
+// SM89 inference kernels for two 512x512 CFG branches.
 // BF16 tensors use their native bit layout. Arithmetic rounds at the same
 // boundaries as the BF16 Forge model. The reduction helper comes from
 // kernels/cuda/normalization.cu in the same translation unit.
@@ -12,22 +12,22 @@ __device__ __forceinline__ B round_b(float v) {
     return h;
 }
 
-extern "C" __global__ void unary_b(const B *x, B *y, int gelu) {
+extern "C" __global__ void unary_b(B *x, int gelu) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     float a=expand_b(x[i]);
-    y[i]=round_b(gelu ? .5f*a*(1.f+erff(a*.7071067811865475f)) : a/(1.f+expf(-a)));
+    x[i]=round_b(gelu ? .5f*a*(1.f+erff(a*.7071067811865475f)) : a/(1.f+expf(-a)));
 }
 
-extern "C" __global__ void add_b(const B *x, const B *global, B *y, int width) {
+extern "C" __global__ void add_b(B *x, const B *global, int width) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
-    y[i]=round_b(expand_b(x[i])+expand_b(global[i/width*6144+i%width]));
+    x[i]=round_b(expand_b(x[i])+expand_b(global[i/width*6144+i%width]));
 }
 
-extern "C" __global__ void gate_b(const B *x, const B *branch, const B *mod, B *out) {
+extern "C" __global__ void gate_b(B *x, const B *branch, const B *mod) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     int b=i/(1024*2048);
     float gate=expand_b(mod[b*6144+4096+i%2048]);
-    out[i]=round_b(fmaf(gate,expand_b(branch[i]),expand_b(x[i])));
+    x[i]=round_b(fmaf(gate,expand_b(branch[i]),expand_b(x[i])));
 }
 
 extern "C" __global__ void ada_b(const B *x, const B *mod, B *norm, B *out, int width) {
@@ -35,7 +35,6 @@ extern "C" __global__ void ada_b(const B *x, const B *mod, B *norm, B *out, int 
     int tid=threadIdx.x;
     x+=row*2048;
     mod+=row/1024*width;
-    norm+=row*2048;
     out+=row*2048;
     float2 r=make_float2(0.f,0.f);
     int total=0;
@@ -70,7 +69,7 @@ extern "C" __global__ void ada_b(const B *x, const B *mod, B *norm, B *out, int 
     float inv=rsqrtf(r.y/2048.f+1.e-6f);
     for(int i=tid;i<2048;i+=128){
         B y=round_b((expand_b(x[i])-r.x)*inv);
-        norm[i]=y;
+        if(norm) norm[row*2048+i]=y;
         float scale=expand_b(round_b(1.f+expand_b(mod[i+2048])));
         out[i]=round_b(fmaf(expand_b(y),scale,expand_b(mod[i])));
     }

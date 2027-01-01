@@ -4,6 +4,8 @@
 
 ### 混合精度开发版
 
+- SM89 Sage 复用激活、调制与残差缓冲，按需写出归一化跟踪值。[四轮实测](docs/performance-optimization.md)显示 512² 的两对热运行中位数各缩短 25.43 和 30.66 ms。
+
 - Auto 对符合条件的 SM89 标准版请求自动选用 BF16/Sage，跨步保留量化 K/V，支持下一次请求重新决策。保留 `--attention fp16` 与独立 Precise 路径。9 组独立采样的 567 个节点逐字节一致。
 - Wan 新增隐式首卷积、分组重排、逐块 SDPA、RGB 输出卷积和四组通道归约。修正 BF16 split-K 与中间舍入，固定 latent 的 117 项解码检查全部一致。详见 [VAE 报告](docs/sage-vae.md)。
 
