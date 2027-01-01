@@ -34,7 +34,19 @@ layout(push_constant) uniform Params { uint rows, keys, heads; };
 shared uvec2 ahi[32],alo[32],bhi[16*G],blo[16*G];
 shared uvec2 bhi2[16*G],blo2[16*G];
 shared float tile[128], prob[16*D], outputTile[16*D], inv[16];
-#if D==128
+#if TEXT_GQA_VARIANT
+// The last visible key can have probability one next to earlier keys
+// below 1e-10. Store a separate power of two for each four-key product.
+shared float rowScale[16],rowScale2[16];
+C boostedMulAdd(A a,B b,C acc,C factor) {
+    // Return to the common FP32 scale after each masked MMA. Never form
+    // a ratio between fragment scales. Each boost is at most 2^56.
+    for(uint i=0;i<acc.length();++i) acc[i]*=factor[i];
+    acc=coopMatMulAdd(a,b,acc);
+    for(uint i=0;i<acc.length();++i) acc[i]/=factor[i];
+    return acc;
+}
+#elif D==128
 shared float rowScale[16];
 #endif
 uvec2 pack(vec4 v) {return uvec2(packHalf2x16(v.xy),packHalf2x16(v.zw));}
@@ -121,14 +133,19 @@ void main() {
                     float boost=1.0;
 #if D==128
                     // A row can contain probabilities much smaller than
-                    // FP16 subnormals. Rescale each eight-term fragment
-                    // by a common power of two before splitting it.
+                    // FP16 subnormals. Scale by a power of two before
+                    // splitting. Only Qwen keeps both four-key scales.
                     if(phase==1) {
                         float mx=max(max(a.x,a.y),max(a.z,a.w));
+#if !TEXT_GQA_VARIANT
                         mx=max(mx,subgroupShuffleXor(mx,1));
+#endif
                         uint shift=min(56u,127u-(floatBitsToUint(mx)>>23));
                         boost=uintBitsToFloat((127u+shift)<<23);
                         if(s==0) rowScale[r]=boost;
+#if TEXT_GQA_VARIANT
+                        else rowScale2[r]=boost;
+#endif
                     }
 #endif
                     split4(a,boost*lhsScale,ahi[lane],alo[lane]);
@@ -160,10 +177,16 @@ void main() {
                     coopMatLoad(al,alo,0,2,gl_CooperativeMatrixLayoutRowMajor);
 #if D==128
                     C factors;
+#if TEXT_GQA_VARIANT
+                    C factors2;
+#endif
                     if(phase==1) {
                         // Column stride zero broadcasts all 16 row
                         // multipliers without assuming a lane layout.
                         coopMatLoad(factors,rowScale,0,0,gl_CooperativeMatrixLayoutColumnMajor);
+#if TEXT_GQA_VARIANT
+                        coopMatLoad(factors2,rowScale2,0,0,gl_CooperativeMatrixLayoutColumnMajor);
+#endif
                     }
 #endif
                     for(uint t=0;t<G;++t) {
@@ -171,7 +194,20 @@ void main() {
                         coopMatLoad(bl,blo,t*16,2,gl_CooperativeMatrixLayoutColumnMajor);
                         coopMatLoad(bh2,bhi2,t*16,2,gl_CooperativeMatrixLayoutColumnMajor);
                         coopMatLoad(bl2,blo2,t*16,2,gl_CooperativeMatrixLayoutColumnMajor);
-#if D==128
+#if TEXT_GQA_VARIANT
+                        if(phase==1) {
+                            // bh/bl contain only the first four keys, bh2/bl2
+                            // only the second four. Preserve TF32 product order.
+                            part[t]=part[t]*1024.0;
+                            part[t]=boostedMulAdd(al,bh,part[t],factors);
+                            part[t]=boostedMulAdd(al,bh2,part[t],factors2);
+                            part[t]=boostedMulAdd(ah,bl,part[t],factors);
+                            part[t]=boostedMulAdd(ah,bl2,part[t],factors2);
+                            part[t]=part[t]*(1.0/1024.0);
+                            part[t]=boostedMulAdd(ah,bh,part[t],factors);
+                            part[t]=boostedMulAdd(ah,bh2,part[t],factors2);
+                        } else {
+#elif D==128
                         if(phase==1) {
                             for(uint i=0;i<part[t].length();++i) part[t][i]*=factors[i];
                         }
@@ -186,7 +222,9 @@ void main() {
                         part[t]=part[t]*(1.0/1024.0);
                         part[t]=coopMatMulAdd(ah,bh,part[t]);
                         part[t]=coopMatMulAdd(ah,bh2,part[t]);
-#if D==128
+#if TEXT_GQA_VARIANT
+                        }
+#elif D==128
                         if(phase==1) {
                             for(uint i=0;i<part[t].length();++i) part[t][i]/=factors[i];
                         }

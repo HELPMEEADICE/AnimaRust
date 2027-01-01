@@ -257,8 +257,8 @@ impl Device {
             stream_attention: shuffle
                 && props.vendor_id == 0x10de
                 && std::env::var_os("ANIMA_VULKAN_STREAM").is_none_or(|v| v != "0"),
-            // Qwen uses the same 16x8x8 compensated products and 19,584
-            // shared bytes as sdpa128, independently of DiT precision.
+            // Qwen uses 16x8x8 compensated products and 19,648 shared
+            // bytes, including two independent PV scales per row.
             text_sdpa: available
                 && std::env::var_os("ANIMA_VULKAN_TEXT_SDPA").is_none_or(|v| v != "0"),
             sdpa64: matrix_8
