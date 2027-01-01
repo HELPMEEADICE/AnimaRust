@@ -126,6 +126,7 @@ pub(crate) struct Device {
     pub wide_subgroup32: bool,
     pub cooperative: bool,
     pub shuffle: bool,
+    pub stream_attention: bool,
     pub sdpa64: bool,
     pub aligned: bool,
     pub name: String,
@@ -241,6 +242,11 @@ impl Device {
             // with the unrolled arithmetic shader. Use workgroup sums there.
             wide_subgroup32: subgroup32 && props.vendor_id != 0x8086,
             cooperative,
+            // The zero-stride cooperative broadcast is validated on NVIDIA.
+            // Other vendors retain the shared-memory implementation.
+            stream_attention: shuffle
+                && props.vendor_id == 0x10de
+                && std::env::var_os("ANIMA_VULKAN_STREAM").is_none_or(|v| v != "0"),
             sdpa64: matrix_8
                 && (precise || std::env::var_os("ANIMA_VULKAN_SDPA").is_none_or(|v| v != "0")),
             aligned: precise,

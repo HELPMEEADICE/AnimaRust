@@ -266,7 +266,14 @@ fn padded_attention<B: Backend>(gpu: &B) -> Result<()> {
 
 fn batched_attention<B: Backend>(gpu: &B) -> Result<()> {
     let heads = 3;
-    for (q, k, dim) in [(17, 65, 64), (31, 129, 128), (9, 512, 128)] {
+    for (q, k, dim) in [
+        (17, 65, 64),
+        (31, 129, 128),
+        (9, 512, 128),
+        (128, 128, 128),
+        (31, 512, 128),
+        (16, 256, 64),
+    ] {
         let stride = heads * dim;
         let query = wave(2 * q * stride, 36);
         let mut keys = wave(2 * k * stride, 17);
@@ -323,6 +330,8 @@ fn attention<B: Backend>(gpu: &B) -> Result<()> {
         let stride = heads * dim;
         for (q, k) in [
             (1, 1),
+            (64, 64),
+            (128, 128),
             (17, dim - 1),
             (31, dim),
             (18, dim + 1),

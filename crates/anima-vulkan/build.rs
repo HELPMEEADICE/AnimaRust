@@ -32,6 +32,9 @@ fn main() {
         "packed_gemm",
         "packed_cooperative",
         "packed_vae96",
+        "kv_pack",
+        "stream128",
+        "stream64",
         "mixed128",
         "mixed64",
         "text_rope",
@@ -57,10 +60,13 @@ fn main() {
     ] {
         let dim = name
             .strip_prefix("attn")
+            .or_else(|| name.strip_prefix("stream"))
             .or_else(|| name.strip_prefix("mixed"))
             .or_else(|| name.strip_prefix("sdpa"));
         let path = source_dir.join(if name.starts_with("mixed") {
             "mixed.comp".to_owned()
+        } else if name.starts_with("stream") {
+            "stream.comp".to_owned()
         } else if name == "packed_vae96" {
             "cooperative.comp".to_owned()
         } else if let Some(original) = name.strip_prefix("packed_") {

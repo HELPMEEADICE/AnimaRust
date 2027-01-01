@@ -83,7 +83,11 @@ impl Backend for Vulkan {
             } else {
                 "FP32 online"
             },
-            mixed_attention: "FP16 cooperative 16x16x16, online FP32 softmax",
+            mixed_attention: if self.device.stream_attention {
+                "FP16 cooperative with tiled KV where aligned, online FP32 softmax"
+            } else {
+                "FP16 cooperative 16x16x16, online FP32 softmax"
+            },
         }
     }
     fn device_name(&self) -> String {
@@ -420,6 +424,62 @@ impl Backend for Vulkan {
                     "mixed attention requires FP16 cooperative matrices and 24 KiB shared memory"
                 );
                 let mut params = [q as u32, k as u32, heads as u32, 0, 0, 0, 0, 0];
+                let mut groups = grid(q.div_ceil(16) * heads);
+                groups[2] = batch as u32;
+                if self.device.stream_attention && k.is_multiple_of(64) && q >= 16 {
+                    // Inputs have been validated as FP32 [batch,k,heads,dim].
+                    // Two packed copies together use one input's byte count.
+                    // The optional flags reserve one uvec2 per 32-key group.
+                    let elements = batch * k * heads * dim;
+                    let flags = if k == 512 { elements / 4 } else { 0 };
+                    let capacity = if flags != 0 {
+                        elements
+                            .checked_add(batch * heads * 64)
+                            .context("packed attention flags overflow")?
+                    } else {
+                        elements
+                    };
+                    let kp = self
+                        .pool
+                        .get_padded(&self.device, elements, Kind::Half, capacity)?;
+                    let vp = self.pool.get(&self.device, elements, Kind::Half)?;
+
+                    params[3] = dim as u32;
+                    params[4] = flags as u32;
+                    let mut pack_grid = grid(k / 32 * heads);
+                    pack_grid[2] = batch as u32;
+                    self.queue.borrow_mut().dispatch(
+                        "kv_pack",
+                        include_bytes!(concat!(env!("OUT_DIR"), "/kv_pack.spv")),
+                        &[&kp.0.data, &vp.0.data, &args[1].0.data, &args[2].0.data],
+                        &params,
+                        pack_grid,
+                        Some(op),
+                    )?;
+                    // Both outputs are retained by the command queue. Its
+                    // inter-dispatch barrier makes packed writes visible.
+                    let packed = [&out.0.data, &args[0].0.data, &kp.0.data, &vp.0.data];
+                    let (name, code): (_, &'static [u8]) = if dim == 128 {
+                        (
+                            "stream128",
+                            include_bytes!(concat!(env!("OUT_DIR"), "/stream128.spv")),
+                        )
+                    } else {
+                        (
+                            "stream64",
+                            include_bytes!(concat!(env!("OUT_DIR"), "/stream64.spv")),
+                        )
+                    };
+                    self.queue.borrow_mut().dispatch(
+                        name,
+                        code,
+                        &packed,
+                        &params,
+                        groups,
+                        Some(op),
+                    )?;
+                    return Ok(out);
+                }
                 if matrix_capacity.is_some() {
                     // The existing inter-dispatch barrier orders writes to
                     // the 15 flags per batch/head before the attention read.
@@ -434,8 +494,6 @@ impl Backend for Vulkan {
                     }
                     params[4] = 0;
                 }
-                let mut groups = grid(q.div_ceil(16) * heads);
-                groups[2] = batch as u32;
                 if dim == 128 {
                     launch!("mixed128", params, groups);
                 } else {

@@ -1,0 +1,45 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Four subgroups convert 32 rows of a single head once. The physical
+// layout [batch, head, D / 16, key, 16] gives both K^T and V contiguous
+// 16x16 tiles. K's optional 512-key tail flags follow its logical data.
+layout(local_size_x=128) in;
+layout(binding=0,std430) writeonly buffer PackedK { uvec2 kp[]; };
+layout(binding=1,std430) writeonly buffer PackedV { uvec2 vp[]; };
+layout(binding=2,std430) readonly buffer K { vec4 k[]; };
+layout(binding=3,std430) readonly buffer V { vec4 v[]; };
+layout(push_constant) uniform Params { uint rows, keys, heads, dim, flags; };
+shared uint found[4];
+
+uvec2 pack4(vec4 a){return uvec2(packHalf2x16(a.xy),packHalf2x16(a.zw));}
+
+void main(){
+    uint g=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    if(g>=heads*(keys/32))return;
+    uint bh=gl_WorkGroupID.z*heads+g%heads;
+    uint first=g/heads*32;
+    uint width=dim/4;
+    uvec4 bits=uvec4(0);
+    for(uint i=gl_LocalInvocationID.x;i<32*width;i+=128){
+        uint row=first+i/width, col=i%width;
+        uint src=((gl_WorkGroupID.z*keys+row)*heads+g%heads)*width+col;
+        uint dst=((bh*(dim/16)+col/4)*keys+row)*4+col%4;
+        vec4 x=k[src], y=v[src];
+        kp[dst]=pack4(x);
+        vp[dst]=pack4(y);
+        if(flags!=0)bits|=floatBitsToUint(x)|floatBitsToUint(y);
+    }
+    if(flags!=0){
+        uint anyBits=(bits.x|bits.y|bits.z|bits.w)&0x7fffffffu;
+        uint nonzero=subgroupMax(anyBits);
+        if(gl_SubgroupInvocationID==0)found[gl_SubgroupID]=nonzero;
+        barrier();
+        if(gl_LocalInvocationID.x==0){
+            bool populated=(found[0]|found[1]|found[2]|found[3])!=0;
+            uint limit=!populated||first==0?32:first<128?128:512;
+            kp[flags+bh*16+first/32]=uvec2(limit,0);
+        }
+    }
+}
