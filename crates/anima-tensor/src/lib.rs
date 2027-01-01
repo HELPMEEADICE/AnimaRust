@@ -164,10 +164,12 @@ pub trait Backend {
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
     }
+    /// Use the exact immutable catalogs opened and checked by the engine.
+    /// Clones retain both mappings when switching between precision plans.
     fn sage_pipeline(
         &self,
-        _model: &std::path::Path,
-        _vae: &std::path::Path,
+        _model: &anima_loader::Weights,
+        _vae: &anima_loader::Weights,
     ) -> Result<Box<dyn SagePipeline>> {
         anyhow::bail!("this backend does not support the BF16 SageAttention pipeline")
     }

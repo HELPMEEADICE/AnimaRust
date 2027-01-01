@@ -12,6 +12,8 @@ Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的
 
 ## 选择精度
 
+Rust 分步调用时，先用 `prepare_precision(&request)` 选择精度。相同提示对或相同尺寸的组件调用会复用这一选择。若需单独处理同尺寸的无关 latent，可先调用 `clear_prepared_precision()`。详见[请求与组件绑定](docs/architecture.md)。
+
 **Auto 默认按设备、模型和请求选择。** 本机的 RTX 4080 SUPER（SM89）在高显存模式、标准 28 层 BF16 权重、512×512、双分支 CFG 和两支 T5 条件均不超过 512 词元时，优先使用本机 Forge 默认的 BF16 与 SageAttention2。文本权重直接升至 FP32，Sage 使用 INT8 Q/K、FP8 V，Wan 解码使用独立 BF16 SDPA，采样器保留 FP32。单图可用 `--dump` 指定新的空目录。
 
 标准版的 DPM++ 2M、Euler、Euler A 各跑 12、20、28 步，**567 个节点均与独立 Forge 参考逐字节一致**，包含 180 步 latent、VAE 和 RGB。详见[逐层验证](docs/numerical-validation.md)、[解码器](docs/sage-vae.md)、[内核映射](docs/forge-precision.md)与[性能实测](docs/benchmark.md)。仅验证这些实际输入和硬件。

@@ -5,7 +5,7 @@ mod gguf;
 mod lora;
 mod quant;
 
-use std::{collections::BTreeMap, fs::File, ops::Range, path::Path};
+use std::{collections::BTreeMap, fs::File, ops::Range, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 use half::{bf16, f16, slice::HalfFloatSliceExt};
@@ -25,10 +25,12 @@ struct Tensor {
     bytes: Range<usize>,
 }
 
-/// The underlying file must remain immutable and must not be truncated while mapped.
+/// Clones share the same immutable mapping and parsed catalog. The underlying
+/// file must remain immutable and must not be truncated until all clones drop.
+#[derive(Clone)]
 pub struct Weights {
-    data: Mmap,
-    tensors: BTreeMap<String, Tensor>,
+    data: Arc<Mmap>,
+    tensors: Arc<BTreeMap<String, Tensor>>,
 }
 
 fn canonical(name: &str) -> String {
@@ -61,11 +63,14 @@ impl Weights {
         // SAFETY: mapping is read-only, its owner lives as long as all returned slices,
         // and callers must keep the on-disk model immutable during use. No pointer
         // casts to aligned floats are made, including for packed/unaligned tensors.
-        let data = unsafe { Mmap::map(&file)? };
+        let data = Arc::new(unsafe { Mmap::map(&file)? });
         if data.starts_with(b"GGUF") {
             let tensors = gguf::parse(&data)
                 .with_context(|| format!("invalid GGUF file {}", path.display()))?;
-            return Ok(Self { data, tensors });
+            return Ok(Self {
+                data,
+                tensors: Arc::new(tensors),
+            });
         }
         let (header, meta) = SafeTensors::read_metadata(&data)
             .with_context(|| format!("invalid SafeTensors file {}", path.display()))?;
@@ -85,7 +90,10 @@ impl Weights {
             );
         }
         ensure!(!tensors.is_empty(), "checkpoint contains no tensors");
-        Ok(Self { data, tensors })
+        Ok(Self {
+            data,
+            tensors: Arc::new(tensors),
+        })
     }
 
     /// Detect packed matrix storage from the catalog, never from the filename.
@@ -286,7 +294,7 @@ impl Weights {
         let mut dtypes = BTreeMap::<String, usize>::new();
         let mut quantization = BTreeMap::<String, usize>::new();
         let mut params = 0usize;
-        for (name, t) in &self.tensors {
+        for (name, t) in self.tensors.iter() {
             let name_dtype = match t.block {
                 None => t.dtype.to_string(),
                 Some(b) => b.name().to_owned(),

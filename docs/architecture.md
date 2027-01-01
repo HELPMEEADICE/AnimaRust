@@ -88,4 +88,10 @@ DiT 与 VAE 各复用一份 32 MiB cuBLASLt 工作区。稠密投影只在 beta=
 ## 上游核对
 
 [Anima 官方说明](https://huggingface.co/circlestone-labs/Anima)用于核对模型生态和组件。[Forge Classic](https://github.com/Haoming02/sd-webui-forge-classic) 的本机版本及真实文件头决定这里的计算细节。[ComfyUI Predict2](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy/ldm/cosmos/predict2.py) 与 [Diffusers Cosmos](https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_cosmos.py) 用于核对主干结构。[stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)、[GGML Vulkan](https://github.com/ggml-org/llama.cpp/tree/master/ggml/src/ggml-vulkan)、[Candle](https://github.com/huggingface/candle) 和 [FlashAttention](https://github.com/Dao-AILab/flash-attention) 用于比较独立后端、量化存储与注意力实现路线。
+## Auto 请求与独立组件的绑定
 
+`Engine::prepare_precision(&request)` 在引擎和原始模型目录已知后，检查实际请求的尺寸、CFG、采样器和两支提示。生成也会重新执行这一选择。自适应引擎只记录最近准备的一对提示与尺寸，独立 `encode_prompts` 对两条字符串进行精确匹配，`decode_latent` 对宽高进行匹配。匹配时沿用该请求包含 CFG 与采样器限制在内的计划。无关输入使这次绑定失效。不同请求若恰好有相同提示或尺寸，应重新准备请求，或先调用 `clear_prepared_precision()` 再单独编码或解码。该操作只解除绑定，`precision()` 仍返回最近一次生效的计划。
+
+成功替换或清除适配器会解除绑定，失败则保留旧请求。BF16 来源直接展开和经 FP16 舍入的文本缓存不共用。引擎把已校验的 `Weights` 传给 `Backend::sage_pipeline`，克隆只增加只读映射和张量目录的引用计数。切换时无须重新查找路径，禁止在任何引用存活时修改或截断映射文件。自定义后端若实现过这一方法，参数需要从两个路径改为两个 `&anima_loader::Weights`。
+
+`sage_auto` 的 SM89 实卡测试对照独立的显式精度引擎。512×384 准备后的正负条件、CFG 1 的 512² 独立解码与解除绑定后的同一 latent 解码全部逐浮点位一致。测试还覆盖无效 LoRA 路径、成功卸载、交换提示次序和长短条件往返。固定 latent 仅用于解码对照。

@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 pub(super) fn open(
     stream: &Arc<CudaStream>,
-    model: &Path,
-    vae: &Path,
+    model: &anima_loader::Weights,
+    vae: &anima_loader::Weights,
     capture: Option<std::rc::Rc<crate::profile::Profile>>,
 ) -> Result<Box<dyn anima_tensor::SagePipeline>> {
     block::open(stream, model, vae, profile::Capture(capture))

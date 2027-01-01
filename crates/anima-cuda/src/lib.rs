@@ -308,8 +308,8 @@ impl Backend for Cuda {
     }
     fn sage_pipeline(
         &self,
-        model: &std::path::Path,
-        vae: &std::path::Path,
+        model: &anima_loader::Weights,
+        vae: &anima_loader::Weights,
     ) -> Result<Box<dyn anima_tensor::SagePipeline>> {
         sage::open(&self.stream, model, vae, self.profile.clone())
     }

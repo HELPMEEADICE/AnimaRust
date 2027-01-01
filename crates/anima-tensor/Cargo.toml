@@ -4,6 +4,7 @@ name="anima-tensor"
 version="0.1.0-dev"
 edition="2024"
 [dependencies]
+anima-loader={path="../anima-loader"}
 anyhow="1"
 half="2"
 serde_json="1"

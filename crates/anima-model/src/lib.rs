@@ -114,8 +114,46 @@ pub struct AdapterReport {
 struct AdaptiveSage {
     base: Plan,
     mixed: Plan,
-    model: PathBuf,
-    vae: PathBuf,
+    prepared: Option<PreparedRequest>,
+}
+
+impl AdaptiveSage {
+    fn reuse(&mut self, input: ComponentInput<'_>) -> bool {
+        // An unrelated component call starts fresh. Do not let a later
+        // operation accidentally resume an earlier request's selection.
+        self.prepared.take_if(|req| !req.matches(input));
+        self.prepared.is_some()
+    }
+}
+
+// Keeps only keys needed by standalone calls. Precision was already resolved
+// against the complete request, including its CFG, sampler and adapters.
+struct PreparedRequest {
+    prompt: String,
+    negative: String,
+    size: (usize, usize),
+}
+
+enum ComponentInput<'a> {
+    Prompts(&'a str, &'a str),
+    Latent(usize, usize),
+}
+
+impl PreparedRequest {
+    fn new(req: &Request) -> Self {
+        Self {
+            prompt: req.prompt.clone(),
+            negative: req.negative.clone(),
+            size: (req.width, req.height),
+        }
+    }
+
+    fn matches(&self, input: ComponentInput<'_>) -> bool {
+        match input {
+            ComponentInput::Prompts(p, n) => self.prompt == p && self.negative == n,
+            ComponentInput::Latent(w, h) => self.size == (w, h),
+        }
+    }
 }
 
 pub struct Engine<B: Backend> {
@@ -209,8 +247,7 @@ impl<B: Backend> Engine<B> {
                         ..policy
                     }
                     .resolve(net.plan.caps, false)?,
-                    model: model.canonicalize()?,
-                    vae: vae.unwrap_or(model).canonicalize()?,
+                    prepared: None,
                 })
             }
         } else {
@@ -234,7 +271,7 @@ impl<B: Backend> Engine<B> {
             if let Some(key) = net.dit.names().find(|s| unsupported_sage_bias(s)) {
                 anyhow::bail!("SageAttention does not implement DiT bias {key}");
             }
-            Some(net.gpu.sage_pipeline(model, vae.unwrap_or(model))?)
+            Some(net.gpu.sage_pipeline(&net.dit, net.decoder())?)
         } else {
             None
         };
@@ -249,6 +286,8 @@ impl<B: Backend> Engine<B> {
     }
     /// Resolve the actual per-request plan before benchmarking or logging.
     /// Generation also does this automatically, including after adapter changes.
+    /// Matching standalone prompt and latent operations reuse this selection.
+    /// Call again for a new request, even if dimensions and prompts are unchanged.
     pub fn prepare_precision(&mut self, req: &Request) -> Result<Plan> {
         if self.adaptive.is_some() {
             let reason = if self.net.has_lora() {
@@ -265,8 +304,25 @@ impl<B: Backend> Engine<B> {
                 None
             };
             self.select_sage(reason);
+            if let Some(choice) = &mut self.adaptive {
+                choice.prepared = Some(PreparedRequest::new(req));
+            }
         }
         Ok(self.net.plan)
+    }
+    /// Detach standalone operations from the last prepared or generated request.
+    /// Use this for unrelated inputs with identical prompts or dimensions.
+    /// The last resolved plan remains visible until the next operation.
+    pub fn clear_prepared_precision(&mut self) {
+        if let Some(choice) = &mut self.adaptive {
+            choice.prepared = None;
+        }
+    }
+    fn standalone(&mut self, input: ComponentInput<'_>) -> bool {
+        self.adaptive
+            .as_mut()
+            .is_some_and(|choice| !choice.reuse(input))
+            && !self.net.has_lora()
     }
     fn short_condition(&self, prompt: &str) -> Result<bool> {
         if let Some((_, cond)) = self.conditions.iter().find(|(p, _)| p == prompt) {
@@ -289,7 +345,11 @@ impl<B: Backend> Engine<B> {
             self.net.plan = choice.base;
             self.net.plan.auto_fallback = Some(reason);
         } else {
-            match self.net.gpu.sage_pipeline(&choice.model, &choice.vae) {
+            match self
+                .net
+                .gpu
+                .sage_pipeline(&self.net.dit, self.net.decoder())
+            {
                 Ok(pipeline) => {
                     self.sage = Some(pipeline);
                     self.net.plan = choice.mixed;
@@ -375,6 +435,7 @@ impl<B: Backend> Engine<B> {
         let result = self.net.set_loras(loaded, merge);
         self.net.plan = previous;
         result?;
+        self.clear_prepared_precision();
         if self.net.has_lora() {
             self.select_sage(Some("Sage does not support adapters"));
         }
@@ -410,13 +471,15 @@ impl<B: Backend> Engine<B> {
     /// Encode positive and negative prompts into separate row-major FP32
     /// conditioning tensors with 1024 channels and at least 512 rows. The
     /// optional trace uses the same token and layer names as generation.
+    /// Auto reuses a prepared plan for an exact prompt pair. A different pair
+    /// starts a standalone operation and clears the previous request.
     pub fn encode_prompts(
         &mut self,
         prompt: &str,
         negative: &str,
         trace: Option<&Path>,
     ) -> Result<[Vec<f32>; 2]> {
-        if self.adaptive.is_some() && !self.net.has_lora() {
+        if self.standalone(ComponentInput::Prompts(prompt, negative)) {
             let short = self.short_condition(prompt)? && self.short_condition(negative)?;
             self.select_sage((!short).then_some("Sage requires at most 512 T5 tokens per branch"));
         }
@@ -466,6 +529,8 @@ impl<B: Backend> Engine<B> {
     /// Decode a single NCHW flow latent into the unclamped HWC RGB tensor.
     /// Dimensions refer to output pixels. This uses the same decoder and
     /// precision policy as generation, without running the denoiser.
+    /// Auto reuses a prepared plan for matching dimensions. For an unrelated
+    /// latent of the same size call clear_prepared_precision first.
     pub fn decode_latent(&mut self, z: &[f32], width: usize, height: usize) -> Result<Vec<f32>> {
         ensure!(
             [width, height]
@@ -475,7 +540,7 @@ impl<B: Backend> Engine<B> {
                 && z.iter().all(|v| v.is_finite()),
             "invalid VAE input"
         );
-        if self.adaptive.is_some() && !self.net.has_lora() {
+        if self.standalone(ComponentInput::Latent(width, height)) {
             self.select_sage(
                 ((width, height) != (512, 512)).then_some("Sage requires a 512x512 request"),
             );
@@ -749,6 +814,55 @@ fn check_sage_trace(trace: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod sage_trace_tests {
     use super::*;
+    #[test]
+    fn standalone_inputs_match_only_the_prepared_pair_or_geometry() {
+        use ComponentInput::{Latent, Prompts};
+        let req = Request {
+            prompt: "forest".into(),
+            negative: "blurry".into(),
+            height: 384,
+            ..Default::default()
+        };
+        let prepared = PreparedRequest::new(&req);
+        assert!(prepared.matches(Prompts("forest", "blurry")));
+        assert!(!prepared.matches(Prompts("blurry", "forest")));
+        assert!(!prepared.matches(Prompts("forest", "")));
+        assert!(!prepared.matches(Prompts("lake", "blurry")));
+        assert!(prepared.matches(Latent(512, 384)));
+        assert!(!prepared.matches(Latent(384, 512)));
+        assert!(!prepared.matches(Latent(512, 512)));
+    }
+
+    #[test]
+    fn unrelated_component_drops_the_whole_prepared_request() -> Result<()> {
+        use ComponentInput::{Latent, Prompts};
+        let policy = PrecisionPolicy::default();
+        let caps = anima_tensor::Capabilities {
+            native_bf16: true,
+            ..Default::default()
+        };
+        let req = Request::default();
+        let mut choice = AdaptiveSage {
+            base: policy.resolve(caps, false)?,
+            mixed: PrecisionPolicy {
+                attention: Attention::Sage,
+                ..policy
+            }
+            .resolve(caps, false)?,
+            prepared: None,
+        };
+        assert!(!choice.reuse(Latent(512, 512)));
+        for input in [Latent(512, 384), Prompts("", "other")] {
+            choice.prepared = Some(PreparedRequest::new(&req));
+            assert!(choice.reuse(Prompts("", "")));
+            assert!(choice.reuse(Latent(512, 512)));
+            assert!(!choice.reuse(input));
+            assert!(!choice.reuse(Prompts("", "")));
+            assert!(!choice.reuse(Latent(512, 512)));
+        }
+        Ok(())
+    }
+
     #[test]
     fn reject_populated_sage_trace_before_text_writes() -> Result<()> {
         let folder = std::env::temp_dir().join(format!(

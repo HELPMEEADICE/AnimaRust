@@ -54,6 +54,19 @@ fn compare(
     Ok(())
 }
 
+fn exact_f32(label: &str, actual: &[f32], expected: &[f32]) -> Result<()> {
+    ensure!(
+        actual.len() == expected.len()
+            && !actual.is_empty()
+            && actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+        "{label}: component output differs from its explicit plan"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires CUDA SM89, standard BF16 Anima, Qwen, VAE and a matching LoRA"]
 fn sage_auto() -> Result<()> {
@@ -101,9 +114,28 @@ fn sage_auto() -> Result<()> {
     // of prompt embeddings computed from differently rounded weights.
     let mut auto = Engine::open(gpu, &model, Some(&text), Some(&vae), Memory::High)?;
     let first = draw(&mut auto, &a, Attention::Sage).context("initial Auto")?;
+    // The same prompt pair is Sage-eligible on its own, but the prepared
+    // non-square request must retain FP16-mediated text weights.
+    ensure!(!auto.prepare_precision(&landscape)?.sage);
+    let prepared_text = auto.encode_prompts(&a.prompt, &a.negative, None)?;
+    ensure!(!auto.precision().source_text_weights && !auto.precision().sage);
     let wide = draw(&mut auto, &landscape, Attention::Fp16).context("512x384")?;
     compare(&mut auto, &a, Attention::Sage, &first, "after shape change")?;
     let unguided = draw(&mut auto, &single, Attention::Fp16).context("CFG=1")?;
+    // A fixed 512-square latent cannot identify the CFG setting by itself.
+    let z: Vec<_> = (0..65536).map(|i| (i % 127 - 63) as f32 / 64.).collect();
+    let prepared_vae = auto.decode_latent(&z, 512, 512)?;
+    ensure!(!auto.precision().sage);
+    // Failed adapter requests preserve the last successfully prepared plan.
+    ensure!(auto.set_loras(&[(PathBuf::new(), 1.)]).is_err());
+    auto.encode_prompts(&a.prompt, &a.negative, None)?;
+    ensure!(!auto.precision().sage);
+    auto.clear_prepared_precision();
+    let standalone_vae = auto.decode_latent(&z, 512, 512)?;
+    ensure!(auto.precision().sage);
+    ensure!(!auto.prepare_precision(&single)?.sage);
+    auto.encode_prompts(&a.negative, &a.prompt, None)?;
+    ensure!(auto.precision().sage, "unrelated prompt retained CFG=1");
     let pos = draw(&mut auto, &positive, Attention::Fp16).context("long positive")?;
     let neg = draw(&mut auto, &negative, Attention::Fp16).context("long negative")?;
     compare(&mut auto, &a, Attention::Sage, &first, "after long prompts")?;
@@ -111,6 +143,8 @@ fn sage_auto() -> Result<()> {
     ensure!(reports.len() == 1 && reports[0].matched > 0);
     let adapted = draw(&mut auto, &a, Attention::Fp16).context("LoRA loaded")?;
     auto.set_loras(&[])?;
+    auto.encode_prompts(&a.prompt, &a.negative, None)?;
+    ensure!(auto.precision().sage, "unloaded adapter retained its plan");
     compare(&mut auto, &a, Attention::Sage, &first, "after LoRA unload")?;
     drop(auto);
 
@@ -130,10 +164,23 @@ fn sage_auto() -> Result<()> {
         )
     };
     let mut sage = explicit(Attention::Sage)?;
+    exact_f32(
+        "standalone VAE",
+        &standalone_vae,
+        &sage.decode_latent(&z, 512, 512)?,
+    )?;
     compare(&mut sage, &a, Attention::Sage, &first, "explicit Sage")?;
     drop(sage);
 
     let mut fp16 = explicit(Attention::Fp16)?;
+    let locked_text = fp16.encode_prompts(&a.prompt, &a.negative, None)?;
+    exact_f32("positive condition", &prepared_text[0], &locked_text[0])?;
+    exact_f32("negative condition", &prepared_text[1], &locked_text[1])?;
+    exact_f32(
+        "prepared CFG=1 VAE",
+        &prepared_vae,
+        &fp16.decode_latent(&z, 512, 512)?,
+    )?;
     let locked = draw(&mut fp16, &a, Attention::Fp16)?;
     ensure!(
         locked != first,

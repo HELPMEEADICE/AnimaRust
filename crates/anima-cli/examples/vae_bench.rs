@@ -74,7 +74,6 @@ fn run<B: Backend>(gpu: B, opt: &Options, z: &[f32]) -> Result<()> {
             ..Default::default()
         },
     )?;
-    let plan = engine.precision().report();
     let mut first = Vec::<f32>::new();
     let mut first_stats = None;
     let mut samples = Vec::new();
@@ -115,6 +114,8 @@ fn run<B: Backend>(gpu: B, opt: &Options, z: &[f32]) -> Result<()> {
             });
         }
     }
+    // Standalone Auto resolves its precision on the first actual decode.
+    let plan = engine.precision().report();
     let rgb = engine.quantize_rgb(&first);
     save(&opt.out.join("latent.bin"), z.iter().copied())?;
     save(&opt.out.join("vae.bin"), first.into_iter())?;

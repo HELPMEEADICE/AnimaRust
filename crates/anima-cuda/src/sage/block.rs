@@ -697,16 +697,14 @@ struct Pipeline {
 
 pub(super) fn open(
     stream: &Arc<CudaStream>,
-    model: &Path,
-    vae: &Path,
+    weights: &Weights,
+    decoder: &Weights,
     capture: Capture,
 ) -> Result<Box<dyn anima_tensor::SagePipeline>> {
     ensure!(
         stream.context().compute_capability()? == (8, 9),
         "Sage requires SM89"
     );
-    let weights = Weights::open(model)?;
-    let decoder = Weights::open(vae)?;
     ensure!(
         weights.blocks("blocks.") == 28 && !weights.is_quantized(),
         "Sage requires the standard unquantized Anima model"
@@ -718,12 +716,12 @@ pub(super) fn open(
         stream,
         &sage,
         Path::new(""),
-        weights,
+        weights.clone(),
         false,
         capture.clone(),
     )?;
     let ops = stream.context().load_module(super::aux_ptx(true)?)?;
-    let decoder = super::vae::Decoder::new(stream, decoder, ops, capture)?;
+    let decoder = super::vae::Decoder::new(stream, decoder.clone(), ops, capture)?;
     let diagnostic = std::env::var_os("ANIMA_SAGE_TRACE").is_some_and(|v| v == "1");
     let inspect = std::env::var("ANIMA_SAGE_INSPECT")
         .ok()

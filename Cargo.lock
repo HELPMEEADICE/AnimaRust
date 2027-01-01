@@ -113,6 +113,7 @@ dependencies = [
 name = "anima-tensor"
 version = "0.1.0-dev"
 dependencies = [
+ "anima-loader",
  "anyhow",
  "half",
  "serde_json",

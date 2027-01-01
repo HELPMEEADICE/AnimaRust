@@ -4,6 +4,8 @@
 
 ### 混合精度开发版
 
+- 绑定同一请求的分步文本编码和解码精度，新增 `Engine::clear_prepared_precision()`。Sage 共享已校验的模型和 VAE 映射，独立 VAE 基准在解码后读取实际策略。
+
 - RTX 4080 SUPER 的 Vulkan 混合路径融合稠密 MLP 投影与 GELU，保留两次半精度舍入。五种矩阵尺寸通过原始 FP16 比位，对照见 [Vulkan](docs/vulkan.md)。
 
 - SM89 Sage 复用激活、调制与残差缓冲，按需写出归一化跟踪值。[四轮实测](docs/performance-optimization.md)显示 512² 的两对热运行中位数各缩短 25.43 和 30.66 ms。

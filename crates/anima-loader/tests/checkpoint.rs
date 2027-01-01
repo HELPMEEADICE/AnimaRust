@@ -150,6 +150,23 @@ fn fp8_file(dtype: &str, descriptor: &str, scale: Option<f32>) -> Result<NamedTe
 }
 
 #[test]
+fn weight_clone_pins_mapping_and_catalog() -> Result<()> {
+    let file = fp8_file("F8_E4M3", "", None)?;
+    let weights = Weights::open(file.path())?;
+    let shared = weights.clone();
+    let key = "a.weight";
+    assert!(std::ptr::eq(weights.raw(key)?, shared.raw(key)?));
+    assert!(std::ptr::eq(
+        weights.shape(key).unwrap(),
+        shared.shape(key).unwrap()
+    ));
+    drop(weights);
+    assert_eq!(shared.shape(key), Some(&[2, 2][..]));
+    assert_eq!(shared.raw(key)?, [0x3c, 0xbc, 0x40, 0x38]);
+    Ok(())
+}
+
+#[test]
 fn packed_fp8_scalar_and_unit_scales() -> Result<()> {
     for (ty, fmt, e5m2) in [
         ("F8_E4M3", "float8_e4m3fn", false),
