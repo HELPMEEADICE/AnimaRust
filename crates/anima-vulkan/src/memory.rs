@@ -125,6 +125,7 @@ pub(crate) struct Device {
     pub subgroup32: bool,
     pub wide_subgroup32: bool,
     pub cooperative: bool,
+    pub gemm128: bool,
     pub shuffle: bool,
     pub stream_attention: bool,
     pub sdpa64: bool,
@@ -242,6 +243,14 @@ impl Device {
             // with the unrolled arithmetic shader. Use workgroup sums there.
             wide_subgroup32: subgroup32 && props.vendor_id != 0x8086,
             cooperative,
+            // 256 threads are checked on entry. Cooperative implies a
+            // 32-lane subgroup and 16x16x16 FP16/FP32 support. Each
+            // operand reserves 128 rows of five padded uvec4 elements.
+            gemm128: cooperative
+                && !precise
+                && props.limits.max_compute_shared_memory_size >= 2 * 128 * 5 * 16
+                && props.vendor_id == 0x10de
+                && std::env::var_os("ANIMA_VULKAN_GEMM128").is_none_or(|v| v != "0"),
             // The zero-stride cooperative broadcast is validated on NVIDIA.
             // Other vendors retain the shared-memory implementation.
             stream_attention: shuffle

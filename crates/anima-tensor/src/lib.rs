@@ -12,6 +12,8 @@ pub struct Capabilities {
     pub compensated: bool,
     pub native_bf16: bool,
     pub gemm: &'static str,
+    pub dense_text: &'static str,
+    pub packed_mlp: &'static str,
     pub attention: &'static str,
     pub mixed_attention: &'static str,
 }

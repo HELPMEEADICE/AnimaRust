@@ -278,6 +278,8 @@ impl Backend for Cuda {
             compensated: mma,
             native_bf16: false,
             gemm: "cuBLAS GemmEx FP16 x FP16 -> FP32",
+            dense_text: "cuBLAS SGEMM and cuBLASLt FP32 bias epilogue (1 MiB)",
+            packed_mlp: "cuBLASLt FP16 x FP16 -> FP32 (zero workspace on M>=1024 N=2048 K=8192), GemmEx otherwise",
             attention: if mma {
                 "compensated TF32"
             } else if self.sliced {

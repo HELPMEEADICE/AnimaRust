@@ -8,6 +8,66 @@ fn grid(count: usize) -> [u32; 3] {
     [width as u32, count.div_ceil(width) as u32, 1]
 }
 
+// No edge predicates, output padding or split-K workspace in this shader.
+fn gemm128_shape(m: usize, n: usize, k: usize) -> bool {
+    m >= 512
+        && n >= 512
+        && k > 0
+        && m.is_multiple_of(128)
+        && n.is_multiple_of(128)
+        && k.is_multiple_of(32)
+}
+
+#[test]
+fn gemm128_requires_complete_large_tiles() {
+    assert!(gemm128_shape(512, 640, 96));
+    assert!(gemm128_shape(2048, 8192, 2048));
+    assert!(gemm128_shape(2048, 2048, 8192));
+    for (m, n, k) in [
+        (384, 512, 32),
+        (512, 384, 32),
+        (512, 576, 32),
+        (513, 512, 32),
+        (512, 512, 68),
+        (512, 512, 0),
+    ] {
+        assert!(!gemm128_shape(m, n, k));
+    }
+}
+
+#[test]
+#[ignore = "requires Vulkan, large tiles on compatible NVIDIA GPUs"]
+fn full_tiles_match_cpu_for_float_and_packed_inputs() -> Result<()> {
+    let gpu = Vulkan::with_precision(0, false)?;
+    eprintln!("128x128 enabled: {}", gpu.device.gemm128);
+    let (m, n, k) = (512, 640, 96);
+    // Three nonzero terms span all K blocks. Integers and powers of
+    // two keep every product and sum exactly representable in FP32.
+    let x = (0..m * k)
+        .map(|i| ((i * 43 + i / k * 17) % 2017) as f32 - 1008.)
+        .collect::<Vec<_>>();
+    let mut weights = vec![f16::ZERO; n * k];
+    for (col, row) in weights.chunks_exact_mut(k).enumerate() {
+        row[0] = f16::ONE;
+        row[1 + col % (k - 2)] = f16::from_f32(-0.5);
+        row[k - 1] = f16::from_f32(2.);
+    }
+    let w = gpu.weight(&weights)?;
+    let packed = x.iter().copied().map(f16::from_f32).collect::<Vec<_>>();
+    for (op, input) in [
+        (Op::Gemm { m, n, k }, gpu.upload(&x)?),
+        (Op::HalfGemm { m, n, k }, gpu.weight(&packed)?),
+    ] {
+        let y = gpu.run(op, &[&input, &w], m * n)?;
+        for (i, actual) in gpu.read(&y, m * n)?.into_iter().enumerate() {
+            let start = i / n * k;
+            let expected = x[start] - 0.5 * x[start + 1 + i % n % (k - 2)] + 2. * x[start + k - 1];
+            assert_eq!(expected, actual, "{op:?} output {i}");
+        }
+    }
+    Ok(())
+}
+
 // K intervals measured by tools/check_text_splits.py. The precision
 // path reproduces the reference reduction order for text projections.
 // Each chunk must cover complete 32-wide cooperative matrix tiles.
@@ -71,7 +131,21 @@ impl Backend for Vulkan {
             packed_gemm: true,
             compensated,
             native_bf16: false,
-            gemm: if coop {
+            dense_text: if self.device.shuffle {
+                "FP32 GEMV / segmented FP32 GEMM"
+            } else {
+                "FP32 GEMM"
+            },
+            packed_mlp: if self.device.gemm128 {
+                "packed cooperative 128x128 where aligned"
+            } else if coop {
+                "packed cooperative 64x64 where aligned"
+            } else {
+                "packed FP16, FP32 accumulation"
+            },
+            gemm: if self.device.gemm128 {
+                "FP16 cooperative 128x128 on aligned dense GEMM / FP32 accumulation"
+            } else if coop {
                 "FP16 cooperative 16x16x16 / generic FP32 accumulation"
             } else {
                 "portable packed FP16 / FP32 accumulation"
@@ -437,7 +511,13 @@ impl Backend for Vulkan {
             HalfGemm { m, n, k } => {
                 let params = [m as u32, n as u32, k as u32, 0, k as u32, 0, 0, 0];
                 let tiles = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, 1];
-                if matrix_capacity.is_some() && n == 96 {
+                if self.device.gemm128 && matrix_capacity.is_some() && gemm128_shape(m, n, k) {
+                    launch!(
+                        "packed_cooperative128",
+                        params,
+                        [(n / 128) as u32, (m / 128) as u32, 1]
+                    );
+                } else if matrix_capacity.is_some() && n == 96 {
                     launch!("packed_vae96", params, [1, tiles[1], 1]);
                 } else if matrix_capacity.is_some() {
                     launch!("packed_cooperative", params, tiles);
@@ -643,6 +723,17 @@ impl Backend for Vulkan {
                     )?;
                 } else if matrix_capacity.is_some() && k == 68 {
                     launch!("patch68", params, tiles);
+                } else if self.device.gemm128
+                    && matrix_capacity.is_some()
+                    && slice == k
+                    && matches!(op, Gemm { .. })
+                    && gemm128_shape(m, n, k)
+                {
+                    launch!(
+                        "cooperative128",
+                        params,
+                        [(n / 128) as u32, (m / 128) as u32, 1]
+                    );
                 } else if matrix_capacity.is_some() {
                     launch!("cooperative", params, tiles);
                 } else {

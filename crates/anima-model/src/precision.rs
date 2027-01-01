@@ -109,6 +109,8 @@ impl Plan {
             "text":if self.float_text {"fp32-dense"} else {"fp16-products-fp32-activations"},
             "vae":if self.mixed_vae {"fp16-conv-fp32-acc"} else {"fp16-products-fp32-activations"},
             "attention":if self.half_attention {c.mixed_attention} else {c.attention},
+            "dense_text_kernel":self.float_text.then_some(c.dense_text),
+            "packed_mlp_kernel":(self.packed && self.mixed_dit && !self.quantized).then_some(c.packed_mlp),
             "gemm":c.gemm, "packed_gelu_col":self.packed && (self.mixed_dit||self.mixed_vae),
             "residual":"fp32","normalization":"fp32 reduction","sampler":"fp32",
             "cfg":if self.allow_cfg_batch {"adaptive, see cfg_batch"} else {"serial, shared modulation and first self-attention"},

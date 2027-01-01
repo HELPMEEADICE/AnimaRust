@@ -1,0 +1,80 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#pragma use_vulkan_memory_model
+
+// Dense and unsplit only. The host validates exact 128x128 output tiles,
+// K divisible by 32, 32-lane subgroups and 20 KiB of workgroup storage.
+layout(local_size_x=256) in;
+layout(binding=0,std430) writeonly buffer Output { float dst[]; };
+#if PACKED_VARIANT
+layout(binding=1,std430) readonly buffer X { uvec4 packedX[]; };
+#else
+layout(binding=1,std430) readonly buffer X { vec4 x[]; };
+#endif
+layout(binding=2,std430) readonly buffer W { uvec4 weights[]; };
+layout(push_constant) uniform Params { uint m, n, k; };
+
+// Four vectors of eight FP16 elements, then one pad vector per row.
+// The stride of five is in uvec4 elements, as are coopMatLoad offsets.
+shared uvec4 lhs[128*5], rhs[128*5];
+#define A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define B coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define C coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+
+void main(){
+    uint r0=gl_WorkGroupID.y*128, c0=gl_WorkGroupID.x*128;
+    // A 2x4 grid of subgroups. Each owns a 64x32 rectangle and eight
+    // accumulators. A rows are reused four times and B rows twice.
+    uint subr=(gl_SubgroupID/4)*64, subc=(gl_SubgroupID%4)*32;
+    C c00=C(0.0), c01=C(0.0), c10=C(0.0), c11=C(0.0);
+    C c20=C(0.0), c21=C(0.0), c30=C(0.0), c31=C(0.0);
+    for(uint t=0;t<k;t+=32){
+        for(uint i=gl_LocalInvocationIndex;i<128*4;i+=256){
+            uint row=i/4, chunk=i%4, index=row*5+chunk;
+            uint col=t+chunk*8;
+            rhs[index]=weights[((c0+row)*k+col)/8];
+#if PACKED_VARIANT
+            lhs[index]=packedX[((r0+row)*k+col)/8];
+#else
+            uint a=((r0+row)*k+col)/4;
+            vec4 lo=x[a], hi=x[a+1];
+            lhs[index]=uvec4(packHalf2x16(lo.xy),packHalf2x16(lo.zw),
+                             packHalf2x16(hi.xy),packHalf2x16(hi.zw));
+#endif
+        }
+        barrier();
+        // Preserve the 64x64 kernel's order along K. Each subgroup
+        // reuses both B fragments across all four pairs of output tiles.
+        for(uint block=0;block<4;block+=2){
+            B b0,b1;
+            coopMatLoad(b0,rhs,subc*5+block,5,gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1,rhs,(subc+16)*5+block,5,gl_CooperativeMatrixLayoutColumnMajor);
+            A a0,a1,a2,a3;
+            coopMatLoad(a0,lhs,subr*5+block,5,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1,lhs,(subr+16)*5+block,5,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a2,lhs,(subr+32)*5+block,5,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a3,lhs,(subr+48)*5+block,5,gl_CooperativeMatrixLayoutRowMajor);
+            c00=coopMatMulAdd(a0,b0,c00);
+            c01=coopMatMulAdd(a0,b1,c01);
+            c10=coopMatMulAdd(a1,b0,c10);
+            c11=coopMatMulAdd(a1,b1,c11);
+            c20=coopMatMulAdd(a2,b0,c20);
+            c21=coopMatMulAdd(a2,b1,c21);
+            c30=coopMatMulAdd(a3,b0,c30);
+            c31=coopMatMulAdd(a3,b1,c31);
+        }
+        barrier();
+    }
+    uint r=r0+subr, c=c0+subc;
+    coopMatStore(c00,dst,r*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c01,dst,r*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c10,dst,(r+16)*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c11,dst,(r+16)*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c20,dst,(r+32)*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c21,dst,(r+32)*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c30,dst,(r+48)*n+c,n,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c31,dst,(r+48)*n+c+16,n,gl_CooperativeMatrixLayoutRowMajor);
+}
