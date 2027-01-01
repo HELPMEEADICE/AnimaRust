@@ -244,9 +244,14 @@ impl Device {
             && std::env::var_os("ANIMA_VULKAN_GEMM128").is_none_or(|v| v != "0");
         // Use the existing NVIDIA mixed path gate. One 32-lane subgroup
         // needs 8,640 shared bytes and the same FP16 x FP16 -> FP32 MMA.
-        let request_mod2 = std::env::var_os("ANIMA_VK_MOD2").is_some_and(|v| v == "1");
-        let mod2 = gemm128 && request_mod2;
-        if request_mod2 {
+        // SM89 RTX 4080 SUPER is the only measured default. A request
+        // cannot bypass cooperative capability checks or Precise mode.
+        let request_mod2 = std::env::var_os("ANIMA_VK_MOD2");
+        let mod2 = gemm128
+            && request_mod2
+                .as_ref()
+                .map_or(props.device_id == 0x2702, |v| v == "1");
+        if request_mod2.is_some_and(|v| v == "1") {
             eprintln!("Vulkan ANIMA_VK_MOD2=1: enabled={mod2}, gemm128={gemm128}");
         }
         // GELU converts the final FP32 fragment into a 16x16 FP16
