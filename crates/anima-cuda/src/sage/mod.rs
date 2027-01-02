@@ -524,7 +524,7 @@ fn execute(
                 ("combined", 0, 5),
             ] {
                 let mut samples = Vec::new();
-                for events in times.chunks_exact(6).skip(5) {
+                for events in times.as_chunks::<6>().0.iter().skip(5) {
                     samples.push(events[begin].elapsed_ms(&events[end])?);
                 }
                 println!("{phase} event_ms={samples:?}");

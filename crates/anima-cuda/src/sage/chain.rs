@@ -66,7 +66,9 @@ impl<'a> Chain<'a> {
         let mut errors = 0;
         for (i, key) in ["q", "k", "v"].iter().enumerate() {
             let rows = packed
-                .chunks_exact(6144)
+                .as_chunks::<6144>()
+                .0
+                .iter()
                 .flat_map(|row| row[i * 2048..(i + 1) * 2048].iter().copied());
             errors += self.diff(&format!("self_attn.{key}_proj"), rows)?;
         }
@@ -271,7 +273,7 @@ fn sage_padded_output_layout() -> Result<()> {
     )?;
     let words = stream.clone_dtoh(&nhd)?;
     assert_eq!(words.len(), grid.words());
-    for (i, chunk) in words.chunks_exact(128).enumerate() {
+    for (i, chunk) in words.as_chunks::<128>().0.iter().enumerate() {
         let head = i / (16 * m) * 16 + i % 16;
         let row = i / 16 % m;
         let first = (head * pitch + row) * 128;
