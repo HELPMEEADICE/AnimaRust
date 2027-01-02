@@ -15,7 +15,8 @@ pub fn source() -> String {
 {
     .reg .u32 %thread,%row,%k,%base,%i,%j,%t,%u,%r,%buf;
     .reg .u64 %x,%q,%sc,%addr;
-    .reg .f32 %a,%b,%c,%d,%sum,%v,%max,%scale,%factor;
+    .reg .f32 %a,%b,%c,%d,%sum,%v,%max,%scale,%denom;
+    .reg .b16 %bf;
     .reg .pred %loop,%first,%valid;
     .shared .align 16 .f32 sm[8192];
     .shared .align 4 .u32 peak;
@@ -48,6 +49,8 @@ load:
     );
     // Four radix-four passes. Each lane updates a disjoint quartet and
     // the next pass only starts once all quartets have been committed.
+    // Signed terms accumulate left to right. Computing an unsigned sum
+    // then subtracting twice the negative term changes FP32 row peaks.
     for stride in [1u32, 4, 16, 64] {
         let (b, c, d) = (stride * 4, stride * 8, stride * 12);
         let mask = stride - 1;
@@ -69,15 +72,19 @@ pass{stride}:
     ld.shared.f32 %c,[%j+{c}];
     ld.shared.f32 %d,[%j+{d}];
     add.rn.f32 %sum,%a,%b;
-    add.rn.f32 %sum,%sum,%c;
-    add.rn.f32 %sum,%sum,%d;
-    fma.rn.f32 %v,%d,0fc0000000,%sum;
+    add.rn.f32 %v,%sum,%c;
+    sub.rn.f32 %v,%v,%d;
     st.shared.f32 [%j],%v;
-    fma.rn.f32 %v,%c,0fc0000000,%sum;
+    sub.rn.f32 %v,%sum,%c;
+    add.rn.f32 %v,%v,%d;
     st.shared.f32 [%j+{b}],%v;
-    fma.rn.f32 %v,%b,0fc0000000,%sum;
+    sub.rn.f32 %v,%a,%b;
+    add.rn.f32 %v,%v,%c;
+    add.rn.f32 %v,%v,%d;
     st.shared.f32 [%j+{c}],%v;
-    fma.rn.f32 %v,%a,0fc0000000,%sum;
+    sub.rn.f32 %v,%b,%a;
+    add.rn.f32 %v,%v,%c;
+    add.rn.f32 %v,%v,%d;
     st.shared.f32 [%j+{d}],%v;
     add.u32 %i,%i,256;
     setp.lt.u32 %loop,%i,%u;
@@ -107,18 +114,26 @@ amax:
     bar.sync 0;
     ld.shared.f32 %max,[peak];
     mul.rn.f32 %max,%max,0f3d800000;
-    div.rn.f32 %scale,%max,0f42fe0000;
+    // Store the FP32 scale before casting it to the BF16 divisor.
+    // The clamp also covers padding rows in the 512-token condition.
+    mul.rn.f32 %scale,%max,0f3c010204;
+    max.f32 %scale,%scale,0f0da24260;
     @%first st.global.f32 [%sc],%scale;
-    setp.eq.f32 %valid,%max,0f00000000;
-    div.rn.f32 %factor,0f42fe0000,%max;
-    @%valid mov.f32 %factor,0f00000000;
+    cvt.rn.bf16.f32 %bf,%scale;
+    cvt.f32.bf16 %denom,%bf;
     mov.u32 %i,%thread;
 pack:
     mad.lo.u32 %j,%i,4,%buf;
     ld.shared.f32 %v,[%j];
     mul.rn.f32 %v,%v,0f3d800000;
-    mul.rn.f32 %v,%v,%factor;
+    cvt.rn.bf16.f32 %bf,%v;
+    cvt.f32.bf16 %v,%bf;
+    div.rn.f32 %v,%v,%denom;
+    cvt.rn.bf16.f32 %bf,%v;
+    cvt.f32.bf16 %v,%bf;
     cvt.rni.s32.f32 %r,%v;
+    min.s32 %r,%r,127;
+    max.s32 %r,%r,-128;
     mad.wide.u32 %addr,%i,1,%q;
     st.global.u8 [%addr],%r;
     add.u32 %i,%i,256;
