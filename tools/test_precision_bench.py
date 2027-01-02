@@ -200,6 +200,29 @@ class SageTests(unittest.TestCase):
                           precision={k: {"torch.bfloat16": 20} for k in self.components},
                           packed_parameters={k: {} for k in self.components})
 
+    def test_convrot_reference_and_routes_are_distinct(self):
+        c = dict(files=["model", "qwen", "vae"])
+        c["sha256"] = dict(zip(c["files"], bench.CONVROT_FILES, strict=True))
+        self.assertEqual(bench.convrot_reference(c), bench.CONVROT_RGB)
+        c["sha256"]["model"] = "0" * 64
+        with self.assertRaises(ValueError):
+            bench.convrot_reference(c)
+        report = dict(self.forge, precision=dict(self.forge["precision"], dit={"torch.bfloat16": 2786883584}),
+                      packed_parameters=dict(self.forge["packed_parameters"], dit={"TensorWiseINT8Layout": 640}))
+        bench.check_sage_forge(report, convrot=True)
+        with self.assertRaises(ValueError):
+            bench.check_sage_forge(report)
+        report["packed_parameters"]["dit"]["TensorWiseINT8Layout"] -= 1
+        with self.assertRaises(ValueError):
+            bench.check_sage_forge(report, convrot=True)
+        plan = dict(self.plan, quantized=True, quantization="ConvRot256 W8A8", dit_blocks=40,
+                    gemm="40 blocks INT32 BF16", gemm_plan="dp4a cuBLASLt INT8 TN FP32")
+        bench.check_sage_native(plan, [{"memory": "High"}], convrot=True)
+        with self.assertRaises(ValueError):
+            bench.check_sage_native(plan, [])
+        with self.assertRaises(ValueError):
+            bench.check_sage_native(self.plan, [], convrot=True)
+
     def test_reject_unsupported_settings_before_launch(self):
         c = dict(engines=["forge", "cuda"], forge_precision="default", precision="auto",
                  dit_precision=None, text_precision="auto", vae_precision=None, memory="high",

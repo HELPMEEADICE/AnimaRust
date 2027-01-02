@@ -30,6 +30,8 @@ pub enum Attention {
     Reference,
     /// Require the SM89 BF16 pipeline even when Auto would otherwise fall back.
     Sage,
+    /// Experimental 40-block ConvRot256 projections with SM89 Sage attention.
+    SageInt8,
 }
 impl FromStr for Attention {
     type Err = String;
@@ -39,7 +41,8 @@ impl FromStr for Attention {
             "fp16" => Ok(Self::Fp16),
             "reference" => Ok(Self::Reference),
             "sage" => Ok(Self::Sage),
-            _ => Err("expected auto, fp16, reference or sage".into()),
+            "sage-int8" => Ok(Self::SageInt8),
+            _ => Err("expected auto, fp16, reference, sage or sage-int8".into()),
         }
     }
 }
@@ -82,7 +85,7 @@ impl PrecisionPolicy {
         let dit = self.dit.unwrap_or(self.mode);
         let text = self.text.unwrap_or(self.mode);
         let vae = self.vae.unwrap_or(self.mode);
-        let sage = self.attention == Attention::Sage;
+        let sage = matches!(self.attention, Attention::Sage | Attention::SageInt8);
         if sage {
             ensure!(
                 [self.mode, dit, text, vae]
@@ -95,8 +98,8 @@ impl PrecisionPolicy {
                 "SageAttention requires the CUDA SM89 BF16 pipeline"
             );
             ensure!(
-                !quantized,
-                "SageAttention does not support quantized weights"
+                quantized == (self.attention == Attention::SageInt8),
+                "sage requires dense weights and sage-int8 requires ConvRot256"
             );
             ensure!(!self.serial_cfg, "SageAttention requires batched CFG");
         }
@@ -120,7 +123,7 @@ impl PrecisionPolicy {
                 );
                 true
             }
-            Attention::Reference | Attention::Sage => false,
+            Attention::Reference | Attention::Sage | Attention::SageInt8 => false,
         };
         Ok(Plan {
             dit_blocks: None,
@@ -145,7 +148,7 @@ impl Plan {
     pub fn report(&self) -> serde_json::Value {
         let c = self.caps;
         if self.sage {
-            return serde_json::json!({
+            let mut report = serde_json::json!({
                 "mode": "auto", "sage": true, "experimental": true,
                 "dit": "bf16", "dit_blocks": self.dit_blocks, "accelerated_bf16": true,
                 "text": "fp32-dense", "source_text_weights": true,
@@ -164,6 +167,14 @@ impl Plan {
                 "memory_accounting": "Backend tracked live and peak plus current Sage resident bytes. Includes one 32 MiB Lt workspace shared by DiT and VAE. Excludes transient Sage activations and kernel allocation peaks.",
                 "differences": "SM89 BF16. Convolution and SDPA equivalence verified only for the tested driver, weights, shapes and requests."
             });
+            if self.quantized {
+                report["quantized"] = true.into();
+                report["quantization"] =
+                    "ConvRot256 W8A8, rowwise INT8 activations and channelwise INT8 weights".into();
+                report["gemm"] = "40 blocks with INT32 accumulation and BF16 outputs, BF16 for embedding and final projections".into();
+                report["gemm_plan"] = "dp4a for two rows, cuBLASLt INT8 TN zero workspace for larger matrices, FP32 row then column scaling".into();
+            }
+            return report;
         }
         serde_json::json!({
             "mode":format!("{:?}",self.mode).to_ascii_lowercase(),
@@ -366,6 +377,16 @@ mod tests {
         assert!(report["fallback"].is_null());
         assert!(p.resolve(Default::default(), false).is_err());
         assert!(p.resolve(caps, true).is_err());
+        let w8 = PrecisionPolicy {
+            attention: "sage-int8".parse().unwrap(),
+            ..p
+        };
+        assert!(w8.resolve(caps, false).is_err());
+        assert!(w8.resolve(Default::default(), true).is_err());
+        let packed = w8.resolve(caps, true).unwrap();
+        assert!(packed.sage && packed.quantized && packed.source_text_weights);
+        assert_eq!(packed.report()["quantized"], true);
+        assert!(!PrecisionPolicy::default().resolve(caps, true).unwrap().sage);
         assert!(
             PrecisionPolicy {
                 serial_cfg: true,

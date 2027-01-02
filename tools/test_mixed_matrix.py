@@ -36,6 +36,20 @@ class MixedMatrix(unittest.TestCase):
     def launch(self):
         return matrix.launch(self.exe, "cuda", self.out, self.meta)
 
+    def test_convrot_rejects_unmatched_route_or_capture(self):
+        m = self.meta
+        m.update(profile="default", sm=[8, 9], packed_parameters={"dit": {"TensorWiseINT8Layout": 640}},
+                 attention={"dit": "attention_sage"}, shapes={f"block{i}": [1] for i in range(40)})
+        m["args"].update(profile="default", width=512, height=512)
+        cmd, batch = self.launch()
+        self.assertEqual(matrix.convrot_command(cmd, m, batch), cmd + ["--attention", "sage-int8"])
+        for bad, count in ((cmd, 1), (cmd + ["--attention", "fp16"], 2)):
+            with self.assertRaises(ValueError):
+                matrix.convrot_command(bad, m, count)
+        m["shapes"].pop("block38")
+        with self.assertRaises(ValueError):
+            matrix.convrot_command(cmd, m, batch)
+
     def test_case_groups(self):
         self.assertEqual(matrix.expand(["core", "fp16", "quant"]), matrix.expand(["all"]))
         self.assertEqual(matrix.expand(["fp16-serial", "custom"]), ["fp16-serial", "custom"])

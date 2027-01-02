@@ -60,7 +60,8 @@ struct Options {
     source_text_weights: bool,
     #[arg(long)]
     vae_precision: Option<Precision>,
-    /// DiT attention (auto, fp16, reference, or sage).
+    /// DiT attention (auto, fp16, reference, sage, or experimental sage-int8).
+    /// sage-int8 requires SM89, High memory, 40 ConvRot256 blocks and 512x512 without LoRA.
     /// Auto prefers Sage on supported SM89 BF16 models with 512x512 batched CFG and high memory.
     /// Also for 28-block DPM++ 2M Normal without LoRA at 768x768, 1024x1024,
     /// 832x1216 or 1216x832 with at least 12 GiB initially free.

@@ -1,5 +1,7 @@
 # AnimaRust 开发约定
 
+- 显式 `--precision auto --attention sage-int8 --memory high` 只覆盖 SM89 的 40 层 ConvRot256、512²、合批 CFG、无 LoRA。保持默认 W8A16 回退。固定双分支用 `check_convrot`，整网用 `mixed_matrix.py --devices cuda --sage-int8`，生成期间禁止回填诊断输入。单独复验 `convrot_cache` 和 `precision_bench.py --paired-requests --attention sage-int8 --memory high`。
+
 - 本机开发文件、临时目录、编译与实验缓存均放 K 盘，外盘已有 Forge、权重和参考只读。旧 X 盘工作树缺失时保留 Git 登记。发行矩阵各组内拒绝链接、重解析点及额外张量。大图 Vulkan 反向复验用 `tools/vk_epilogue_pair.py --candidate-first`，仅有 A55 时显式提供 `--a55`，仍校验 A70 与 A70b 的全部对应摘要。
 
 - 精度策略归 `anima-model::PrecisionPolicy`。默认 Auto 对通过筛选的 SM89 稠密 28/40 层请求走 BF16 + SageAttention，其余按模型、设备及请求回退并记录。稠密 28/40 层分别验证，按实际权重目录校验每块，不能把 52 层视为兼容。Sage 只支持完整匹配的十类 DiT 投影离线 LoRA，先按请求顺序在 FP16 权重上更新，最后转 BF16。保留合并、切换、失败回滚及卸载检查。显式 FP16 对照固定 --attention fp16。不得混用参考数据。Precise 复验须显式传 `--precision precise` 或兼容的 `--vulkan-precise`。

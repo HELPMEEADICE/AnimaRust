@@ -1,5 +1,14 @@
 # AnimaRust 开发接续记录
 
+## 2027-01-02 A88 集成检查点
+
+根目录从主线 `10033ac` 建立 `integration/a88-convrot`，待合入 `experiment/a86-w8a8` 的 `2f13ab7`。主线在 `.local/a84-main`，Vulkan 网格在 `.local/vk-a82` 的 `2d07751`。仅使用 K 盘写入，缺失的十个登记工作树保持原样。根目录 target 为 `target/a86-isolated`。原参考与 Forge 只读。
+
+- [A86](docs/convrot-block.md) 的原生探针复现全部 16 个投影，CUDA 全网核对 225 个节点、60 份 latent 和 30 次独立抽取。连续生成和拒绝后的缓存恢复通过。16 对 Forge 同条件计时和 RGB 核对无误，热中位比 0.85290，连续进程整卡多 946 MiB。仅显式 W8A8，无默认更改。
+- A87 的独立参考首轮 FP16 采集命令多传了固定的 CFG 参数。失败输出保留为 `mp-matrix-a87-zip-failed-cfg`。改为核对历史 CFG 等于 4，按原值重新独立生成全部十份参考。原始九组复核在 `lock87.json`。新结果核对 `lock87b.json`。A82 首次配对同样因 Git 自动换行破坏阈值文件哈希而在计时前退出。主线 `870c080` 将原始字节直接入库，八项清单单测通过。阈值未变。
+- `tools/cross_linux.py` 在 `artifacts/a81/linux-qa87` 生成并复核六份 ELF，Linux 未运行。以 `--out "$r/linux-qa87" --verify-only` 重查。
+- 17:09 时 `$r="$PWD/artifacts/a81"`，PowerShell 30836 按序执行 `retry87.py` 及固定 latent VAE，21008 等待它退出后启动 A82 的 `pair82b`。先查 `Get-Process -Id 30836,21008 -ErrorAction SilentlyContinue` 和 `Get-Content "$r/retry87.log","$r/vae87.log","$r/next82.log" -Tail 5`，不得重复执行。下一步用独立目录重建并检查含显式 INT8 的开发包，不得将 A87 结果作为该包的验收。
+
 ## 2027-01-02 A81 CUDA 完成与 A84 开发包准备
 
 主线在 K 盘临时工作树 `.local/a84-main` 合入 `a4e058b`，随后 `e86ec86` 隔离独立包的驱动缓存。固定 612 项和 [23 条自由轨迹](docs/benchmark/sage-a81-regression.csv)的 1481 项全等，396 步 latent 全等，134 次随机数生成经独立检查。闭环见 [A81 报告](docs/sage-stores.md)。正式配对脚本为 `tools/sage_lt_pair.py --same-plan`，反向另加 `--candidate-first`。两轮报告 SHA256 为 `ebda51ff352402733f4a48b8ed2b53841e751075971bca935288fabd9535eacf`、`b9df22dd7592e533205a40df34a212067b65f09b6285697d7e25d4559241fd4e`。

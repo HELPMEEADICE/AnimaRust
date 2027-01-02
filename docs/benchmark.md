@@ -2,6 +2,8 @@
 
 [同机 Forge Neo 与 A81](sage-stores.md)的 1024² 热请求中位耗时比为 0.96187，冷请求比值较高，整卡峰值增加 2268 MiB。
 
+[A86 INT8 配对](convrot-block.md) 在 512²、12 步 DPM++ 2M 下热请求中位数为 Forge 1.420 秒、CUDA 1.211 秒。连续进程整卡峰值增加 946 MiB。
+
 [A81 原生双向测试](sage-stores.md)使用相同的 cuBLASLt 计划，32 对 RGB 全等。正向冷启动首图变慢，两个方向均未观察到整卡峰值下降。
 
 ## 混合精度实测

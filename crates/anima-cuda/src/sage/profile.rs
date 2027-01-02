@@ -44,12 +44,12 @@ impl Capture {
             .transpose()
     }
 
-    pub(super) fn upload(
+    pub(super) fn upload<T: cudarc::driver::DeviceRepr>(
         &self,
         stream: &Arc<CudaStream>,
         name: &'static str,
-        values: &[u16],
-    ) -> Result<CudaSlice<u16>> {
+        values: &[T],
+    ) -> Result<CudaSlice<T>> {
         let _event = self.copy(stream, name, size_of_val(values))?;
         Ok(stream.clone_htod(values)?)
     }

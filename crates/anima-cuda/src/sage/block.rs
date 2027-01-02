@@ -101,6 +101,7 @@ struct Block {
     weights: Weights,
     merged: anima_tensor::MergedDit,
     cache: RefCell<HashMap<String, Rc<Buf>>>,
+    int8: Option<super::convrot::Projections>,
     cross_kv: Box<[Option<super::PackedKv>]>,
     validate: bool,
     first: bool,
@@ -267,6 +268,14 @@ impl Block {
         Ok(buf)
     }
     fn linear(&mut self, x: &Buf, name: &str, k: usize, n: usize) -> Result<Buf> {
+        if let Some(packed) = &mut self.int8
+            && ["adaln_modulation_", "self_attn.", "cross_attn.", "mlp."]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        {
+            let key = format!("blocks.{}.{name}.weight", self.index);
+            return packed.project(&self.weights, &self.capture, &key, x, n, k);
+        }
         let w = self.weights(name, &[n, k])?;
         let _event = if self.capture.0.is_some() {
             let projection = match name {
@@ -463,7 +472,7 @@ impl Block {
         }
         Ok(y)
     }
-    fn spatial(&mut self, x: &Buf) -> Result<chain::Inputs> {
+    fn dense_spatial(&mut self, x: &Buf) -> Result<Buf> {
         let key = format!("blocks.{}.self_attn.qkv", self.index);
         let cached = self.cache.borrow().get(&key).cloned();
         let w = if let Some(w) = cached {
@@ -482,7 +491,7 @@ impl Block {
             self.cache.borrow_mut().insert(key, w.clone());
             w
         };
-        let packed = {
+        {
             let _event = self.capture.begin(&self.stream, "cublaslt.sage.qkv")?;
             self.lt.project(
                 x,
@@ -490,7 +499,15 @@ impl Block {
                 [2 * self.grid.tokens(), 6144, 2048],
                 Dtype::BF16,
                 None,
-            )?
+            )
+        }
+    }
+    fn spatial(&mut self, x: &Buf) -> Result<chain::Inputs> {
+        let packed = if let Some(packed) = &mut self.int8 {
+            let key = format!("blocks.{}.self_attn.qkv", self.index);
+            packed.project(&self.weights, &self.capture, &key, x, 6144, 2048)?
+        } else {
+            self.dense_spatial(x)?
         };
         if (self.validate && self.index == 0) || self.inspect == Some(self.index) {
             let data = self.capture.download(&self.stream, "sage.trace", &packed)?;
@@ -737,9 +754,20 @@ fn create(
     capture: Capture,
 ) -> Result<Block> {
     let ops = stream.context().load_module(super::aux_ptx(false)?)?;
-    let depth = weights
-        .dense_bf16_dit_blocks()
-        .context("Sage requires 28 or 40 complete dense BF16 Anima blocks")?;
+    let (depth, int8) = if weights.is_quantized() {
+        ensure!(
+            !validate && weights.convrot256_dit(),
+            "expected complete ConvRot256 DiT"
+        );
+        (40, Some(super::convrot::Projections::new(stream)?))
+    } else {
+        (
+            weights
+                .dense_bf16_dit_blocks()
+                .context("Sage requires 28 or 40 complete dense BF16 Anima blocks")?,
+            None,
+        )
+    };
     let grid = Grid::REFERENCE;
     let angles = norm::angles(stream)?;
     let table = norm::table(stream, &angles, grid)?;
@@ -754,6 +782,7 @@ fn create(
         weights,
         merged: Default::default(),
         cache: RefCell::default(),
+        int8,
         cross_kv: std::iter::repeat_with(|| None).take(depth).collect(),
         validate,
         first: true,
@@ -811,7 +840,6 @@ pub(super) fn open(
         stream.context().compute_capability()? == (8, 9),
         "Sage requires SM89"
     );
-    ensure!(!weights.is_quantized(), "Sage requires unquantized Anima");
     let sage = stream
         .context()
         .load_module(cudarc::nvrtc::Ptx::from_src(super::generated_ptx()))?;
@@ -871,6 +899,10 @@ impl anima_tensor::SagePipeline for Pipeline {
         self.condition = None;
         self.step = 0;
         let grid = Grid::checked(width, height)?;
+        ensure!(
+            self.block.int8.is_none() || grid == Grid::REFERENCE,
+            "ConvRot256 requires 512x512"
+        );
         ensure!(
             positive.len() == 512 * 1024
                 && negative.len() == 512 * 1024
@@ -945,6 +977,7 @@ impl anima_tensor::SagePipeline for Pipeline {
     fn resident_bytes(&self) -> u64 {
         let b = &self.block;
         let weights: usize = b.cache.borrow().values().map(|w| w.len() * 2).sum();
+        let weights = weights + b.int8.as_ref().map_or(0, |p| p.bytes());
         let context = self.condition.as_ref().map_or(0, |x| x.len() * 2);
         let kv: usize = b
             .cross_kv

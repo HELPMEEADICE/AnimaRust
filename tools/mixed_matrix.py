@@ -160,8 +160,23 @@ def execute(command, folder, meta, device, cfg_batch, *, vk_large_epilogues=Fals
     return stats, errors
 
 
+def convrot_command(command, meta, cfg_batch):
+    a = meta["args"]
+    if (meta["profile"] != "default" or meta["sm"] != [8, 9]
+            or meta["packed_parameters"]["dit"] != {"TensorWiseINT8Layout": 640}
+            or meta["attention"]["dit"] != "attention_sage"
+            or (a["width"], a["height"], cfg_batch) != (512, 512, 2)
+            or a["lora"] or "--attention" in command
+            or sorted(k for k in meta["shapes"] if k.startswith("block")) != sorted(f"block{i}" for i in range(40))):
+        raise ValueError("Expected a default SM89 40-block INT8 Forge capture with batched 512 CFG")
+    return command + ["--attention", "sage-int8"]
+
+
 def run(args, cases):
     experiment = getattr(args, "vk_large_epilogues", False)
+    int8 = getattr(args, "sage_int8", False)
+    if int8 and args.devices != ["cuda"]:
+        raise ValueError("--sage-int8 requires --devices cuda")
     if experiment and args.devices != ["vulkan"]:
         raise ValueError("--vk-large-epilogues requires --devices vulkan")
     extra = {VK_LARGE: "1"} if experiment else {}
@@ -178,7 +193,7 @@ def run(args, cases):
     write(args.out / "config.json", dict(exe=str(args.exe), exe_sha256=sha256(args.exe),
           inputs_sha256=sha256(args.inputs), limits=limits, limits_sha256=sha256(LIMITS),
           references=str(args.references), cases=cases, devices=args.devices, precision="auto", env=extra,
-          attention_by_profile={"fp16": "fp16", "default": "auto"}))
+          attention_by_profile={"fp16": "fp16", "default": "sage-int8" if int8 else "auto"}))
     failures = 0
     with ((args.out / "summary.jsonl").open("x", encoding="utf-8") as jobs,
           (args.out / "metrics.jsonl").open("x", encoding="utf-8") as records,
@@ -209,17 +224,31 @@ def run(args, cases):
                         job.update(profile=meta["profile"], checks=checks,
                                    forge_precision=meta["precision"], forge_attention=meta["attention"])
                         command, cfg_batch = launch(args.exe, device, folder, meta)
+                        if int8:
+                            command = convrot_command(command, meta, cfg_batch)
                         write(folder / "launch.json", dict(argv=command, checks=checks, args=meta["args"], env=extra))
                         options = {"vk_large_epilogues": True} if experiment else {}
                         stats, mismatches = execute(command, folder, meta, device, cfg_batch, **options)
                         errors.extend(mismatches)
                         job["stats"] = stats
+                        if int8:
+                            plan = stats["precision"]
+                            if (plan["sage"] is not True or plan["quantized"] is not True or plan["dit_blocks"] != 40
+                                    or not plan["quantization"].startswith("ConvRot256 W8A8") or plan["fallback"] is not None):
+                                errors.append("Missing explicit ConvRot256 W8A8 route")
+                            from PIL import Image
+                            with Image.open(folder / "result.png") as png:
+                                if (png.mode != "RGB" or png.size != (512, 512)
+                                        or hashlib.sha256(png.tobytes()).hexdigest() != checks["rgb"]):
+                                    errors.append("Generated PNG pixels differ from Forge")
                     except Exception as error:
                         errors.append(str(error))
                     if (folder / "trace").is_dir():
                         rows.extend(stages(ref, folder, meta["shapes"], limits))
                     if len(rows) != checks["nodes"]:
                         errors.append(f"Missing trace: expected {checks['nodes']} nodes, found {len(rows)}")
+                    if int8 and not all(row["exact"] for row in rows):
+                        errors.append("ConvRot256 trace is not byte exact")
                 failed = [row["stage"] for row in rows if row["errors"]]
                 passed = not (errors or failed)
                 failures += not passed
@@ -247,6 +276,7 @@ def main():
     p.add_argument("--inputs", type=Path, default=Path("target/release/examples/benchmark_inputs" + SUFFIX))
     p.add_argument("--cases", nargs="+", default=["all"], help="core, quant, all or capture folder names")
     p.add_argument("--devices", nargs="+", choices=["cuda", "vulkan"], default=["cuda", "vulkan"])
+    p.add_argument("--sage-int8", action="store_true", help="Check explicit 40-block SM89 ConvRot256 and exact PNG pixels")
     p.add_argument("--vk-large-epilogues", action="store_true",
                    help="Test both Vulkan FP16 large epilogues and verify their activation in the worker.")
     p.add_argument("--out", type=Path, required=True)

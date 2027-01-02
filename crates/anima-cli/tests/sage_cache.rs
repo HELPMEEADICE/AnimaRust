@@ -110,6 +110,73 @@ fn rejected_inputs(engine: &mut Engine<Cuda>, req: &Request) -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires SM89 and the 40-block ConvRot256 checkpoint"]
+fn convrot_cache() -> Result<()> {
+    let gpu = Cuda::new(0)?;
+    if !gpu.capabilities().native_bf16 {
+        writeln!(io::stderr(), "SKIP convrot_cache on a non-SM89 device")?;
+        return Ok(());
+    }
+    let model = PathBuf::from(env::var("ANIMA_MODELS")?)
+        .join("Stable-diffusion/Anima-2.9B-preview-v1_int8_convrot.safetensors");
+    let text = PathBuf::from(env::var("ANIMA_TEXT")?);
+    let vae = PathBuf::from(env::var("ANIMA_VAE")?);
+    let mut engine = Engine::open_with_precision(
+        gpu,
+        &model,
+        Some(&text),
+        Some(&vae),
+        Memory::High,
+        PrecisionPolicy {
+            attention: Attention::SageInt8,
+            ..Default::default()
+        },
+    )?;
+    let plan = engine.precision();
+    ensure!(plan.quantized && plan.sage && plan.dit_blocks == Some(40));
+    let a = Request {
+        prompt: "a red cabin in a snowy forest".into(),
+        negative: "low quality, blurry".into(),
+        seed: 1234,
+        steps: 3,
+        sampler: Sampler::Dpm2m,
+        scheduler: Scheduler::Normal,
+        ..Default::default()
+    };
+    let b = Request {
+        prompt: "a blue ship at sea".into(),
+        negative: "forest".into(),
+        ..a.clone()
+    };
+    let first = draw(&mut engine, &a)?;
+    ensure!(draw(&mut engine, &a)? == first);
+    let other = draw(&mut engine, &b)?;
+    ensure!(other.0 != first.0 && other.1 == first.1);
+    rejected(engine.generate(&b, |done, _| done == 0), "cancelled")?;
+    rejected(
+        engine.generate(
+            &Request {
+                width: 768,
+                height: 768,
+                ..a.clone()
+            },
+            |_, _| true,
+        ),
+        "sage-int8 requires 512x512",
+    )?;
+    ensure!(
+        engine
+            .set_loras(&[(PathBuf::from(env::var("ANIMA_LORA")?), 0.6)])
+            .is_err()
+    );
+    ensure!(
+        draw(&mut engine, &a)? == first,
+        "cached INT8 result changed after rejection"
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires CUDA SM89 and standard BF16 Anima, Qwen, VAE and LoRA paths"]
 fn sage_cache() -> Result<()> {
     let gpu = Cuda::new(0)?;
