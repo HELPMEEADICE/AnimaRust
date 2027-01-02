@@ -247,18 +247,24 @@ impl PackedKv {
             "cross attention cache geometry or stream mismatch"
         );
         let mp = m.next_multiple_of(128);
-        let mut qi = stream.alloc_zeros::<u8>(mp * C)?;
-        let mut qs = stream.alloc_zeros::<f32>(HEADS * mp / 4)?;
-        let mut y = stream.alloc_zeros::<u16>(mp * C)?;
+        // SAFETY: m is bounded above by 4096. Driver-aligned slices stay
+        // on this stream until their ordered drop. quant_q writes all four
+        // rows and one scale per CTA, including padding. Every attention
+        // CTA writes 64 complete rows before y can be returned.
+        let (mut qi, mut qs, mut y) = unsafe {
+            (
+                stream.alloc::<u8>(mp * C)?,
+                stream.alloc::<f32>(HEADS * mp / 4)?,
+                stream.alloc::<u16>(mp * C)?,
+            )
+        };
         let q8 = module.load_function("quant_q")?;
         let attn = module.load_function("sage_attention")?;
         // SAFETY: quant_q masks reads beyond m and writes to the padded mp
         // pitch. Attention consumes that pitch, including the output of
         // synthetic queries, against exactly 512 unpadded keys. The next
         // layout transform discards these extra queries. All addresses are
-        // driver aligned. Only quant_k dereferences
-        // the mean and centered arguments; quant_q uses no K data and its
-        // two unused ABI slots carry the read-only Q address. The five input
+        // driver aligned. quant_q ignores both K-only ABI slots. The five input
         // arrays are immutable. Disjoint outputs are stream ordered, and
         // cudarc guards keep all allocations live through their last use.
         unsafe {
@@ -268,8 +274,8 @@ impl PackedKv {
                 .arg(q)
                 .arg(&mut qi)
                 .arg(&mut qs)
-                .arg(q)
-                .arg(q)
+                .arg(&0u64)
+                .arg(&0u64)
                 .arg(&(m as u32))
                 .arg(&(mp as u32))
                 .launch(config(mp / 4, HEADS, 1, 128))?;
@@ -329,14 +335,26 @@ fn execute(
     );
     let mp = m.next_multiple_of(128);
     let np = n.next_multiple_of(64);
-    let mut km = stream.alloc_zeros::<u16>(channels)?;
-    let mut centered = stream.alloc_zeros::<u16>(n * channels)?;
-    let mut qi = stream.alloc_zeros::<u8>(mp * channels)?;
-    let mut ki = stream.alloc_zeros::<u8>(np * channels)?;
-    let mut vf = stream.alloc_zeros::<u8>(np * channels)?;
-    let mut qs = stream.alloc_zeros::<f32>(headed * mp / 4)?;
-    let mut ks = stream.alloc_zeros::<f32>(headed * np / 16)?;
-    let mut vs = stream.alloc_zeros::<f32>(channels)?;
+    // SAFETY: Shape::checked bounds each pitch to 32768 and headed to 32.
+    // CUDA provides aligned, disjoint storage. The first phase always runs
+    // all kernels: mean writes 32 channels per CTA, Q/K write every padded
+    // group of 4/16 rows and one scale per group, V writes all np bytes
+    // per channel (including tail packets) and its scale. Attention writes
+    // mp/64 complete 64-row tiles per head. No read precedes those stores.
+    // All launches, cache use, copies and releases are on the owning stream.
+    // On any error the slices drop without publication or host reads.
+    let (mut km, mut qi, mut ki, mut vf, mut qs, mut ks, mut vs, mut output) = unsafe {
+        (
+            stream.alloc::<u16>(channels)?,
+            stream.alloc::<u8>(mp * channels)?,
+            stream.alloc::<u8>(np * channels)?,
+            stream.alloc::<u8>(np * channels)?,
+            stream.alloc::<f32>(headed * mp / 4)?,
+            stream.alloc::<f32>(headed * np / 16)?,
+            stream.alloc::<f32>(channels)?,
+            stream.alloc::<u16>(mp * channels)?,
+        )
+    };
     let mean = module.load_function(match (batch, n) {
         (_, 1024) => "mean_k_1024",
         (2, 2304 | 3952 | 4096) => "mean_k_30",
@@ -351,7 +369,6 @@ fn execute(
     } else {
         "sage_attention_tail"
     })?;
-    let mut output = stream.alloc_zeros::<u16>(mp * channels)?;
     let stamp = || stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT));
     let bench = mode == Mode::Profile;
     let phases: &[&str] = if mode == Mode::Compare {
@@ -386,7 +403,8 @@ fn execute(
                 // SAFETY: module, stream and disjoint device allocations belong to this
                 // context. Driver allocations satisfy 2/4-byte scalar alignment. Every
                 // mean CTA owns 32 columns. Masked Q/K loads and the mean
-                // stop at the true length. INT8 storage uses padded pitches.
+                // stop at the true length. Neither production kernel
+                // dereferences the unused centered-K slot. INT8 storage uses padded pitches.
                 // Vector V reads aligned groups of eight BF16 channels from
                 // whole 16-row packets. Padded packets skip reads. One full
                 // warp per 128 padded tokens, at most 32 shared partials
@@ -411,8 +429,8 @@ fn execute(
                         .arg(q)
                         .arg(&mut qi)
                         .arg(&mut qs)
-                        .arg(&km)
-                        .arg(&mut centered)
+                        .arg(&0u64)
+                        .arg(&0u64)
                         .arg(&(m as u32))
                         .arg(&(mp as u32))
                         .launch(config(mp / 4, headed, 1, 128))?;
@@ -427,7 +445,7 @@ fn execute(
                         .arg(&mut ki)
                         .arg(&mut ks)
                         .arg(&km)
-                        .arg(&mut centered)
+                        .arg(&0u64)
                         .arg(&(n as u32))
                         .arg(&(np as u32))
                         .launch(config(np / 16, headed, 1, 128))?;
@@ -520,14 +538,11 @@ fn execute(
         }
         return Ok((output, 0));
     };
-    let mut errors = 0;
-    for (key, t) in [("k_mean", &km), ("k_smooth", &centered)] {
-        errors += check(
-            dir,
-            key,
-            stream.clone_dtoh(t)?.into_iter().map(u16::to_le_bytes),
-        )?;
-    }
+    let mut errors = check(
+        dir,
+        "k_mean",
+        stream.clone_dtoh(&km)?.into_iter().map(u16::to_le_bytes),
+    )?;
     for (key, t) in [("q_scale", &qs), ("k_scale", &ks), ("v_scale", &vs)] {
         errors += check(
             dir,
@@ -552,6 +567,34 @@ fn execute(
         dir,
         "out",
         unpad(stream.clone_dtoh(&output)?, headed, m, mp)
+            .into_iter()
+            .map(u16::to_le_bytes),
+    )?;
+    // Recompute the diagnostic tensor only after checking the production
+    // K bytes, scales and attention. Never feed its outputs into inference.
+    let trace = module.load_function("quant_k_trace")?;
+    let mut centered = stream.alloc_zeros::<u16>(n * channels)?;
+    // SAFETY: identical bounds and stream as quant_k above. Only valid
+    // rows store into the disjoint driver-aligned BF16 buffer. ki and ks
+    // are dead after the checks above. The same stream orders the copy
+    // below and cudarc releases each allocation after its final use.
+    unsafe {
+        stream
+            .launch_builder(&trace)
+            .arg(k)
+            .arg(&mut ki)
+            .arg(&mut ks)
+            .arg(&km)
+            .arg(&mut centered)
+            .arg(&(n as u32))
+            .arg(&(np as u32))
+            .launch(config(np / 16, headed, 1, 128))?;
+    }
+    errors += check(
+        dir,
+        "k_smooth",
+        stream
+            .clone_dtoh(&centered)?
             .into_iter()
             .map(u16::to_le_bytes),
     )?;
