@@ -35,6 +35,40 @@ fn complete(depth: usize, count: usize, mut matches: impl FnMut(&str, &[usize]) 
 }
 
 impl Weights {
+    /// Only the 40-block ConvRot256 layout. Require a complete inventory of
+    /// 16 signed matrices, their descriptors and FP32 scales, and four BF16
+    /// norm weights per block. Non-block tensors stay dense.
+    pub fn convrot256_dit(&self) -> bool {
+        let depth = self.blocks("blocks.");
+        if depth != 40 || self.names().filter(|s| s.starts_with("blocks.")).count() != 40 * 52 {
+            return false;
+        }
+        if !self
+            .names()
+            .filter(|s| !s.starts_with("blocks."))
+            .all(|s| matches!(self.bf16_bytes(s), Ok(Some(_))))
+        {
+            return false;
+        }
+        (0..depth).all(|i| {
+            BLOCK.iter().all(|(name, shape)| {
+                let prefix = format!("blocks.{i}.{name}");
+                let key = format!("{prefix}.weight");
+                if self.shape(&key) != Some(*shape) {
+                    return false;
+                }
+                if shape.len() == 1 {
+                    return matches!(self.bf16_bytes(&key), Ok(Some(_)));
+                }
+                let scale = self.tensors.get(&format!("{prefix}.weight_scale"));
+                scale.is_some_and(|t| t.dtype == Dtype::F32 && t.shape == [shape[0], 1])
+                    && matches!(self.int8(&key), Ok(Some(w))
+                        if w.group == 256 && w.scales.len() == shape[0]
+                            && w.data.len() == shape[0] * shape[1])
+            })
+        })
+    }
+
     /// Only the dense, bias-free 28/40-block DiT. Position tables live outside
     /// blocks and do not contribute to depth. Checking max(index) alone would
     /// accept a gap or a partially loaded last block.

@@ -331,6 +331,7 @@ fn native_models() -> Result<()> {
         let w = Weights::open(&root.join("Stable-diffusion").join(file))?;
         println!("{}", w.inspect());
         assert_eq!(w.blocks("blocks."), depth);
+        assert_eq!(w.convrot256_dit(), file.contains("int8"));
         assert_eq!(w.blocks("llm_adapter.blocks."), 6);
         let name = "blocks.0.self_attn.q_proj.weight";
         assert_eq!(w.shape(name), Some([2048, 2048].as_slice()));
