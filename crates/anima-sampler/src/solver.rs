@@ -69,6 +69,16 @@ fn linspace(start: f32, end: f32, i: usize, count: usize) -> f32 {
 }
 
 pub fn sigmas(scheduler: Scheduler, steps: usize, shift: f32) -> Result<Vec<f32>> {
+    // The public benchmark helper checks full Forge noise and schedules.
+    prediction_grid(scheduler, steps, shift, true)
+}
+
+fn prediction_grid(
+    scheduler: Scheduler,
+    steps: usize,
+    shift: f32,
+    predicts_clean: bool,
+) -> Result<Vec<f32>> {
     ensure!(steps > 0 && steps <= 1 << 24, "steps outside f32 grid");
     ensure!(
         shift > 0. && shift.is_finite(),
@@ -88,8 +98,12 @@ pub fn sigmas(scheduler: Scheduler, steps: usize, shift: f32) -> Result<Vec<f32>
             1.
         } else {
             match scheduler {
-                // Forge includes the zero endpoint in torch.linspace before
-                // the flow shift. Direct rational division changes Euler dt.
+                // The two independent oracles use different FP32 grids.
+                // Full Forge (clean predictions) uses arange / steps.
+                // The Precise velocity reference uses inclusive linspace.
+                Scheduler::Uniform if predicts_clean => {
+                    shifted((steps - i) as f32 / steps as f32, shift)
+                }
                 Scheduler::Uniform => shifted(linspace(1., 0., i, steps + 1), shift),
                 Scheduler::Simple => {
                     let index = (i as f64 * (1000. / steps as f64)) as usize;
@@ -217,7 +231,7 @@ pub fn sample_predictions(
             denoise(x, v, s);
         }
     };
-    let mut times = sigmas(scheduler, steps, shift)?;
+    let mut times = prediction_grid(scheduler, steps, shift, predicts_clean)?;
     let coeff = if sampler == Sampler::Dpm2m && steps > 1 {
         math(&times[..steps])?
     } else {
@@ -401,7 +415,16 @@ mod tests {
                 ][..],
             ),
         ] {
-            let grid = sigmas(Scheduler::Uniform, steps, 1.)?;
+            let grid = prediction_grid(Scheduler::Uniform, steps, 1., false)?;
+            let mixed = sigmas(Scheduler::Uniform, steps, 1.)?;
+            assert_eq!(mixed, prediction_grid(Scheduler::Uniform, steps, 1., true)?);
+            assert_ne!(mixed, grid);
+            for (i, &s) in mixed.iter().enumerate() {
+                assert_eq!(
+                    s.to_bits(),
+                    (((steps - i) as f32) / (steps as f32)).to_bits()
+                );
+            }
             assert_eq!(
                 grid.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
                 expected
