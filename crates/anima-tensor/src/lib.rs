@@ -212,6 +212,12 @@ pub trait SagePipeline<Buffer = ()> {
         t: f32,
         trace: Option<&std::path::Path>,
     ) -> Result<[Vec<f32>; 2]>;
+    /// End a request's predictions, including on cancellation. When releasing
+    /// request storage, return the pre-release resident bytes for peak tracking.
+    /// Idempotent. Further predictions require new conditioning.
+    fn finish_denoise(&mut self) -> Option<u64> {
+        None
+    }
     /// One NCHW FP32 latent to an unclamped HWC FP32 image.
     fn decode(&mut self, z: &[f32]) -> Result<Vec<f32>>;
     /// Decode at an explicit output size, independent of the last request.

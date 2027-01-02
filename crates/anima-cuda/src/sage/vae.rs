@@ -816,20 +816,38 @@ impl Decoder {
             "invalid spatial attention shape"
         );
         let norm = self.norm(&x, "decoder.middle.1.norm", grid, false)?;
-        let qkv = self.conv(&norm, "decoder.middle.1.to_qkv", grid, false)?;
+        let mut qkv = self.conv(&norm, "decoder.middle.1.to_qkv", grid, false)?;
         ensure!(qkv.len() == rows * 1152, "invalid spatial QKV");
         self.capture.stage("sage.vae.attention");
         let mut y = self.stream.alloc_zeros::<u16>(x.len())?;
-        let kernel = self.ops.load_function(if rows == 4096 {
-            "spatial_b"
-        } else {
-            "spatial_hw_b"
-        })?;
+        let kernel = self
+            .ops
+            .load_function(if cfg!(feature = "experimental-wan-layout") {
+                let pack = self.ops.load_function("wan_pack_qkv_b")?;
+                let _event = self.capture.begin(&self.stream, "sage.vae.pack_qkv")?;
+                // SAFETY: qkv is the sole owner of rows*1152 aligned BF16s.
+                // Each CTA snapshots its disjoint 16 rows before overwriting
+                // them with three 16x384 planes. All vectors are aligned, and
+                // trace copies, packing, attention and free share this stream.
+                unsafe {
+                    self.stream
+                        .launch_builder(&pack)
+                        .arg(&mut qkv)
+                        .launch(config(rows / 16, 1, 1, 256))?;
+                }
+                "spatial_packed_b"
+            } else if rows == 4096 {
+                "spatial_b"
+            } else {
+                "spatial_hw_b"
+            })?;
         // SAFETY: each CTA has four full warps of 16 queries and owns one
         // of three disjoint groups of 128 output columns. The x grid gives
         // the exact row count divided by 64. A trailing half tile skips the
         // missing K/V loads and masks those scores before normalization.
         // QKV is 4-byte aligned, packed loads start at even BF16 channels.
+        // Packed K/V use 8-byte loads at multiples of four BF16s within
+        // each complete 16-row plane, including a trailing 64-key group.
         // The same stream orders projection, attention and release.
         unsafe {
             let _event = self.capture.begin(&self.stream, "sage.vae.sdpa")?;
@@ -1014,6 +1032,60 @@ mod tests {
                         "fused trace mismatch {width}"
                     );
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires SM89"]
+    fn wan_packed_spatial_matches_original() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        ensure!(ctx.compute_capability()? == (8, 9), "expected SM89");
+        let stream = ctx.default_stream();
+        let module = ctx.load_module(super::super::aux_ptx(true)?)?;
+        let pack = module.load_function("wan_pack_qkv_b")?;
+        let packed = module.load_function("spatial_packed_b")?;
+        for rows in [64usize, 128, 192, 4096, 9216, 15808, 16384] {
+            let original = module.load_function(if rows == 4096 {
+                "spatial_b"
+            } else {
+                "spatial_hw_b"
+            })?;
+            let inputs: Vec<u16> = (0..rows * 1152)
+                .map(|i| {
+                    let v = (i as u32).wrapping_mul(2654435761).rotate_left(13);
+                    bf16::from_f32(((v >> 19) as f32 - 4096.0) / 2048.0).to_bits()
+                })
+                .collect();
+            let mut qkv = stream.clone_htod(&inputs)?;
+            let mut reference = stream.alloc_zeros::<u16>(rows * 384)?;
+            let mut output = stream.alloc_zeros::<u16>(rows * 384)?;
+            // SAFETY: full aligned allocations with exact complete tiles.
+            // Each 16-row pack snapshots its input after the reference
+            // read. The 64-row grids write disjoint 128-channel thirds.
+            // Launches, host copies and releases all use the same stream.
+            unsafe {
+                stream
+                    .launch_builder(&original)
+                    .arg(&qkv)
+                    .arg(&mut reference)
+                    .launch(config(rows / 64, 3, 1, 128))?;
+                stream
+                    .launch_builder(&pack)
+                    .arg(&mut qkv)
+                    .launch(config(rows / 16, 1, 1, 256))?;
+                stream
+                    .launch_builder(&packed)
+                    .arg(&qkv)
+                    .arg(&mut output)
+                    .launch(config(rows / 64, 3, 1, 128))?;
+            }
+            let expected = stream.clone_dtoh(&reference)?;
+            let actual = stream.clone_dtoh(&output)?;
+            ensure!(expected.iter().any(|v| *v != 0), "empty reference");
+            if let Some(i) = expected.iter().zip(&actual).position(|(a, b)| a != b) {
+                anyhow::bail!("{rows} rows, word {i}: {} vs {}", expected[i], actual[i]);
             }
         }
         Ok(())

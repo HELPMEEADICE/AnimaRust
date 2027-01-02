@@ -208,11 +208,39 @@ extern "C" __global__ void rgb_hw_b(const B *x, const B *w, const B *bias, B *ou
     rgb(x, w, bias, out, gridDim.x * 16, gridDim.y * 8);
 }
 
+// Reuse the consumed QKV allocation. Every CTA first snapshots 16 complete
+// rows, then packs K and V in the lane order of the two MMA right operands.
+// Each warp can subsequently read its full 16x8 BF16 operand as 32 uint2s.
+extern "C" __global__ void wan_pack_qkv_b(B *qkv) {
+    constexpr int pitch = 1152 + 8;
+    __shared__ __align__(16) B src[16 * pitch];
+    B *base = qkv + blockIdx.x * (16 * 1152);
+    for (int i = threadIdx.x; i < 16 * 1152 / 8; i += blockDim.x) {
+        int row = i / 144, col = (i % 144) * 8;
+        *reinterpret_cast<uint4 *>(src + row * pitch + col) =
+            *reinterpret_cast<const uint4 *>(base + i * 8);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 16 * 384 / 8; i += blockDim.x) {
+        *reinterpret_cast<uint4 *>(base + i * 8) =
+            *reinterpret_cast<const uint4 *>(src + (i / 48) * pitch + (i % 48) * 8);
+    }
+    for (int i = threadIdx.x; i < 16 * 384 / 4; i += blockDim.x) {
+        int group = i / 32, r = (i % 32) / 4, t = (i % 4) * 2;
+        const B *k = src + (group / 24 * 8 + r) * pitch + 384 + group % 24 * 16 + t;
+        const B *v = src + t * pitch + 768 + group * 8 + r;
+        reinterpret_cast<uint2 *>(base + 16 * 384)[i] =
+            make_uint2(load2(k), load2(k + 8));
+        reinterpret_cast<uint2 *>(base + 32 * 384)[i] =
+            make_uint2(pair(v[0], v[pitch]), pair(v[8*pitch], v[9*pitch]));
+    }
+}
+
 // One warp produces 16 queries x 128 output channels. Recompute QK for
 // each third of D to avoid a full score matrix or FP32 partials in DRAM.
 // K blocks follow the observed 128-key BF16 CUTLASS path, with FP32
 // online maxima, denominator and output, and BF16 P for the PV product.
-template<bool Dynamic>
+template<bool Dynamic, bool Packed = false>
 __device__ __forceinline__ void spatial(const B *qkv, B *out) {
     const int rows = Dynamic ? gridDim.x * 64 : 4096;
     constexpr int stride = 3 * 384;
@@ -220,7 +248,8 @@ __device__ __forceinline__ void spatial(const B *qkv, B *out) {
     int r = lane / 4, t = 2 * (lane % 4);
     int row = 64 * blockIdx.x + 16 * (threadIdx.x / 32) + r;
     int col = blockIdx.y * 128;
-    const B *q = qkv + row * stride + t;
+    constexpr int q_stride = Packed ? 384 : stride;
+    const B *q = qkv + (row - r) * stride + r * q_stride + t;
     float acc[16][4] = {};
     float peak[2] = {-1.e30f, -1.e30f}, denom[2] = {};
     constexpr float scale = 0.05103103630798288f;  // 1/sqrt(384)
@@ -234,13 +263,20 @@ __device__ __forceinline__ void spatial(const B *qkv, B *out) {
         float p[16][4] = {};
         #pragma unroll 1
         for (int d = 0; d < 384; d += 16) {
-            unsigned a = load2(q+d), b = load2(q+d+8*stride);
-            unsigned c = load2(q+d+8), e = load2(q+d+8*stride+8);
+            unsigned a = load2(q+d), b = load2(q+d+8*q_stride);
+            unsigned c = load2(q+d+8), e = load2(q+d+8*q_stride+8);
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
                 if (j < 8 || !short_tile) {
-                    const B *s = k + j * 8 * stride + d;
-                    mma(p[j], a, b, c, e, load2(s), load2(s+8));
+                    if (Packed) {
+                        const B *s = qkv + (tile + (j / 2) * 16) * stride
+                                     + (16 + (j % 2) * 8) * 384 + d * 8;
+                        uint2 kv = reinterpret_cast<const uint2 *>(s)[lane];
+                        mma(p[j], a, b, c, e, kv.x, kv.y);
+                    } else {
+                        const B *s = k + j * 8 * stride + d;
+                        mma(p[j], a, b, c, e, load2(s), load2(s+8));
+                    }
                 }
             }
         }
@@ -296,8 +332,14 @@ __device__ __forceinline__ void spatial(const B *qkv, B *out) {
                 unsigned b = pair(bits(p[j][2]),bits(p[j][3]));
                 unsigned c = pair(bits(p[j+1][0]),bits(p[j+1][1]));
                 unsigned e = pair(bits(p[j+1][2]),bits(p[j+1][3]));
-                const B *s = qkv + (tile + 8*j + t) * stride + 768 + col + r + 8*d;
-                mma(partial, a, b, c, e, pair(s[0],s[stride]), pair(s[8*stride],s[9*stride]));
+                if (Packed) {
+                    const B *s = qkv + (tile + 8*j) * stride + 32*384 + (col + 8*d)*16;
+                    uint2 vv = reinterpret_cast<const uint2 *>(s)[lane];
+                    mma(partial, a, b, c, e, vv.x, vv.y);
+                } else {
+                    const B *s = qkv + (tile + 8*j + t) * stride + 768 + col + r + 8*d;
+                    mma(partial, a, b, c, e, pair(s[0],s[stride]), pair(s[8*stride],s[9*stride]));
+                }
             }
             #pragma unroll
             for (int i = 0; i < 4; ++i)
@@ -319,4 +361,7 @@ extern "C" __global__ void spatial_b(const B *qkv, B *out) {
 }
 extern "C" __global__ void spatial_hw_b(const B *qkv, B *out) {
     spatial<true>(qkv, out);
+}
+extern "C" __global__ void spatial_packed_b(const B *qkv, B *out) {
+    spatial<true, true>(qkv, out);
 }

@@ -2,6 +2,8 @@
 
 ## 0.1.0-dev
 
+- [A100](docs/cuda-a100.md) 沿用显式开关 `experimental-sage-memory`，增加 Wan 空间注意力 QKV 原位重排和稠密 Sage 请求缓冲提前释放。默认构建不变。
+
 - 合入可选 [A97](docs/sage-text-memory.md)。CUDA Sage 可紧凑存放文本权重，在设备上准备双路条件，复用投影计划并优化 Wan 解码。附带换词和缓存命中配对测试。
 
 - 新增 `check_sage --bench-vae` 与 `tools/sage_vae_pair.py`，固定独立 Forge 的末步 latent，分别记录冷、预热、热解码，复核每次浮点输出和保存的 PNG。

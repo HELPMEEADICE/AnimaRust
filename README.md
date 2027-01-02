@@ -1,6 +1,6 @@
 # AnimaRust
 
-主线可用 `cargo build --release -p anima-cli --features experimental-sage-memory` 试用 [A97](docs/sage-text-memory.md)。在 SM89 上按原有条件选择 Sage。1024² 实测整卡峰值降低 931 至 961 MiB，512² 换词到 RGB 略慢。常规构建保持原路径。
+主线可用 `cargo build --release -p anima-cli --features experimental-sage-memory` 试用 [A100](docs/cuda-a100.md)。该开关包含 [A97](docs/sage-text-memory.md) 的优化，并在稠密 Sage 去噪后释放本图 KV 和条件缓冲，优化 Wan 解码。默认构建不启用。
 
 [A88 Windows 开发包](docs/release-a88.md)含显式 W8A8。通过十组解压实卡检查、65 条完整回归轨迹和 3 条显式 W8A8 独立轨迹。
 
