@@ -2,6 +2,8 @@
 
 [A88 Windows 开发包](docs/release-a88.md)含显式 W8A8。通过十组解压实卡检查、65 条完整回归轨迹和 3 条显式 W8A8 独立轨迹。
 
+开发验证可用 [BF16 固定解码配对工具](docs/benchmark.md)比较两版 CUDA 解码器。显存与速度实验分列[换词及缓存命中](docs/sage-text-memory.md)和 [Wan 解码](docs/vae-tiles.md)，默认推理策略保持不变。
+
 [A87 独立开发包](docs/release-a87.md)已通过解压和设备检查。实测 1024²、12 步 DPM++ 2M 的热请求中位耗时为 Forge 3.292 秒、CUDA 3.166 秒，原生整卡采样峰值更高。[同机对照](docs/sage-stores.md)列出计时与显存范围。
 
 源码支持显式 [SM89 ConvRot256 W8A8](docs/convrot-block.md)，仅限 2.9B INT8、512²、合批 CFG、无 LoRA，需指定 `--precision auto --attention sage-int8 --memory high`。三组整网共 225 个节点逐字节一致。默认 INT8 仍走 W8A16。A87 开发包不含此实验。

@@ -1,5 +1,15 @@
 # AnimaRust 开发接续记录
 
+## 2027-01-02 20:36 固定解码配对与 GPU 队列
+
+主线 `b42fe67` 新增[配对工具](docs/benchmark.md)，通过 fmt、clippy、80 项工作区测试、1 项示例位比较测试与 3 项离线工具测试，五组独立参考来源检查通过。历史 A95 的两组固定解码文件经新工具逐字核验。A94 的计划复用实卡和冷热结果见 [VAE 记录](docs/vae-tiles.md)，三种条件在反序时都未证明端到端保速。
+
+主线不启用实验。分支 `experiment/a95-sage-memory` 位于 `.local/a95`，提交 `3c15ff7`，目标目录 `target/a95`。原始与组合编译、196 项工具测试、三项实卡算子、两组 88+29 固定解码已通过。768²、1024² 独立剖析中热请求跟踪常驻量均少 1034 MiB。标准版九条及大图四条轨迹通过。PID 45304 运行 `artifacts/a81/vae95.py`，正在 40 层自由采样，随后是 LoRA、缓存、换词和大图冷热。
+
+分支 `experiment/a96-wan-layout` 位于 `.local/a96`，目标目录 `target/a96`，`ab421ae` 同步配对示例。另有三份未提交的 CUDA 改动，利用共享内存原位排布 16 行 QKV。见 `compile96.log` 与 `extra96.log`。默认及实验编译、工作区和 196 项工具测试通过。PID 30556 等待前一进程成功退出后独占 GPU。先对 7 种行数进行实卡比较。随后两组固定解码、独立事件、`decode96-isolated-*` 与 `decode96-stock-*` 各测两尺寸双向顺序，再执行整网和冷热。前者对照仅去掉 QKV 重排的 A95 特性组合，后者对照默认实现。
+
+先在 K 盘主目录执行 `$r="$PWD/artifacts/a81"; Get-Process -Id 45304,30556 -ErrorAction SilentlyContinue; Get-Content "$r/check95.log","$r/gpu95.log","$r/check96.log","$r/gpu96.log" -Tail 6 -ErrorAction SilentlyContinue`，禁止重复启动。各组 `audit.json` 和亲和性记录完成后执行 `& $py -I -B "$r/recheck-switch.py" switch95-forward switch95-reverse`，A96 换编号。只核验尚未生成 `-recheck.csv` 的记录。核验五组 metrics.csv 和 A87 字节相等、每个热进程的 0/2 次条件命中、PNG、RGB、整卡峰值、RSS 与时长。全部写入限 K 盘。清理了本轮已完成分支的 Cargo 编译缓存，程序副本与原始记录仍在。足够大的重复成功张量按长度和哈希核对后共用 NTFS 文件，见 `verified-duplicates-*.csv`，均保持只读使用。
+
 ## 2027-01-02 19:57 显存与解码组合实验
 
 队列运行期间另一个进程对主线执行 pull 和 push，主线从 `6265d32` 更新到 `508db74`。保留 `1564dbf` 的 Sage 诊断和测试切片改动。A92 `8c6651b` 和 A93 `c88c001` 的数值、缓存、两种请求及大图正反序已完成。详见[文本显存](docs/sage-text-memory.md)和[原位 VAE](docs/vae-tiles.md)。A92b 的亲和性未生效，A92c 逐进程设定和核对后补测，仍未稳定提速。均未合入默认路径。

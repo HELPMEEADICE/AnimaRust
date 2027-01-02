@@ -4,6 +4,8 @@
 
 ## 混合精度与性能验收
 
+- [ ] CUDA 显存和 VAE 联合复测。保留[换词与命中](docs/sage-text-memory.md)两种同条件请求，要求[解码](docs/vae-tiles.md)改善、整卡峰值降低且完整请求无回退。固定 latent 与整网测试分列。
+
 - [x] [A88 本地开发包](docs/release-a88.md)通过三种 Windows 后端组合、65 条历史矩阵和三条额外 W8A8 整网对照。
 
 - [x] 修正 Uniform 双参考网格并完成 A87 [八组独立包检查和九组回归](docs/release-a87.md)。65 条轨迹、884 个逐步 latent 和 4243 份历史张量通过。

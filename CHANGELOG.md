@@ -2,6 +2,8 @@
 
 ## 0.1.0-dev
 
+- 新增 `check_sage --bench-vae` 与 `tools/sage_vae_pair.py`，固定独立 Forge 的末步 latent，分别记录冷、预热、热解码，复核每次浮点输出和保存的 PNG。
+
 - 新增 Linux x86_64、AArch64 三种后端组合的交叉链接与 ELF 复核。保留 fp16-flow.json 的历史字节哈希，避免新工作树自动转换换行。
 
 ### 混合精度开发版
