@@ -28,6 +28,7 @@ from trace_sage_vae import verify_source
 
 
 ROLES = ("baseline", "candidate")
+COMPACT = "retain aligned BF16 source matrices, widen on GPU before FP32 text GEMM"
 BASE = "TN, first heuristic, 32 MiB shared on the same stream, beta=0 full overwrite"
 PLANS = dict(baseline=BASE, candidate=BASE + ", 8192x2048x8192 uses ID 21 tile 19 split 1")
 TIMES = ("request_rgb_s", "inference_s", "text_s", "denoise_s", "vae_s", "it_s", "image_s",
@@ -63,6 +64,10 @@ def configure(args, *, archived=None):
              gemm_plans=dict.fromkeys(ROLES, BASE) if args.same_plan else PLANS,
              **{k: a[k] for k in ("scheduler", "prompt", "negative", "seed",
                                                    "width", "height", "steps", "cfg", "shift")})
+    if getattr(args, "compact_text", False):
+        if not args.same_plan:
+            raise ValueError("Compact storage requires identical cuBLASLt plans")
+        c["text_weight_cache"] = dict(baseline=None, candidate=COMPACT)
     if archived is None:
         c.update(driver_argv=list(sys.orig_argv), python=sys.version, system=platform.platform())
     else:
@@ -111,11 +116,15 @@ def read_process(c, folder, role, launch, count, previous_end, cwd):
     return proc
 
 
-def validate_job(job, meta, expected_plan, seed, index):
+def validate_job(job, meta, expected_plan, seed, index, text_policy=None):
     sage.check_cli(job, meta, 28, large=True)
     exact("seed", job["seed"], seed)
     exact("condition cache hits", job["condition_cache_hits"], 2 if index else 0)
     exact("cuBLASLt plan", job["precision"]["gemm_plan"], expected_plan)
+    policy = job["precision"].get("text_weight_cache")
+    exact("text weight cache", policy, text_policy)
+    if policy is None and "text_weight_cache" in job["precision"]:
+        raise ValueError("Unexpected null text weight cache")
     exact("no adapters", [job["loras"], job["merge_lora"], job["merged_matrices"]], [[], False, 0])
     if (job["png_s"] is None) != bool(index) or not 0 < job["request_rgb_s"] <= job["inference_s"]:
         raise ValueError("Unexpected PNG or prepared request timing")
@@ -123,10 +132,11 @@ def validate_job(job, meta, expected_plan, seed, index):
         if type(job[k]) not in (int, float) or not math.isfinite(job[k]) or job[k] < 0:
             raise ValueError(f"Invalid {k}")
     # Check every remaining non-measurement field across both binaries and
-    # every process. The only permitted plan difference was verified above.
+    # every process. Permitted plan differences were verified above.
     info = {k: v for k, v in job.items() if not k.endswith(("_s", "_mib"))
             and k not in ("seed", "started_unix_ns", "condition_cache_hits")}
-    info["precision"] = {k: v for k, v in job["precision"].items() if k != "gemm_plan"}
+    info["precision"] = {k: v for k, v in job["precision"].items()
+                         if k not in ("gemm_plan", "text_weight_cache")}
     return info
 
 
@@ -182,7 +192,8 @@ def audit(c, meta, out, errors, *, archived_cwd=None):
             pair = pairs.setdefault((launch, i), dict(key, errors=[]))
             try:
                 job = jobs[i]
-                info = validate_job(job, meta, c["gemm_plans"][role], key["seed"], i)
+                info = validate_job(job, meta, c["gemm_plans"][role], key["seed"], i,
+                                    c.get("text_weight_cache", {}).get(role))
                 if identity is None:
                     identity = info
                 exact("non-timing CLI metadata", info, identity)
@@ -344,7 +355,11 @@ def parse_args(argv=None, *, cwd=None):
                         help="Require the baseline cuBLASLt plan in both binaries for non-GEMM experiments")
     parser.add_argument("--resolution", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
                         help="Exact large reference geometry. Defaults to 1024 1024.")
+    parser.add_argument("--compact-text", action="store_true",
+                        help="Require only the candidate to retain BF16 text matrices")
     args = parser.parse_args(argv)
+    if args.compact_text and not args.same_plan:
+        parser.error("--compact-text requires --same-plan")
     live = (args.baseline, args.candidate, args.reference)
     if args.audit_existing is None and not all(live):
         parser.error("A live run requires --baseline, --candidate and --reference")
