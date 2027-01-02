@@ -9,7 +9,8 @@ experimental-vae-tiles = []
 experimental-vae-skip = ["experimental-vae-tiles"]
 experimental-bf16-text-cache = []
 experimental-sage-plans = []
-experimental-sage-memory = ["experimental-bf16-text-cache", "experimental-sage-plans", "experimental-vae-skip"]
+experimental-device-condition = []
+experimental-sage-memory = ["experimental-bf16-text-cache", "experimental-sage-plans", "experimental-vae-skip", "experimental-device-condition"]
 
 [dependencies]
 anima-loader = { path="../anima-loader" }

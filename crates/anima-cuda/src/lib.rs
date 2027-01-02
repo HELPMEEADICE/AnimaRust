@@ -340,7 +340,7 @@ impl Backend for Cuda {
         &self,
         model: &anima_loader::Weights,
         vae: &anima_loader::Weights,
-    ) -> Result<Box<dyn anima_tensor::SagePipeline>> {
+    ) -> Result<Box<dyn anima_tensor::SagePipeline<Self::Buf>>> {
         sage::open(&self.stream, model, vae, self.profile.clone())
     }
     fn device_name(&self) -> String {

@@ -835,7 +835,7 @@ pub(super) fn open(
     weights: &Weights,
     decoder: &Weights,
     capture: Capture,
-) -> Result<Box<dyn anima_tensor::SagePipeline>> {
+) -> Result<Box<super::DevicePipeline>> {
     ensure!(
         stream.context().compute_capability()? == (8, 9),
         "Sage requires SM89"
@@ -876,7 +876,78 @@ pub(super) fn open(
     }))
 }
 
-impl anima_tensor::SagePipeline for Pipeline {
+fn pack_conditions(
+    stream: &Arc<CudaStream>,
+    module: &Arc<CudaModule>,
+    capture: &Capture,
+    positive: &CudaSlice<f32>,
+    negative: &CudaSlice<f32>,
+) -> Result<Buf> {
+    const WORDS: usize = 512 * 1024;
+    for input in [positive, negative] {
+        ensure!(
+            Arc::ptr_eq(stream, input.stream()),
+            "foreign Sage conditioning stream"
+        );
+        ensure!(input.len() == WORDS, "expected a full 512-row condition");
+    }
+    let kernel = module.load_function("condition_b")?;
+    let mut invalid = stream.alloc_zeros::<u32>(1)?;
+    let mut result = stream.alloc_zeros::<u16>(2 * WORDS)?;
+    {
+        let _event = capture.begin(stream, "sage.condition.pack")?;
+        // SAFETY: both source slices have exactly WORDS aligned FP32s
+        // on the same engine stream. The two y blocks write disjoint
+        // halves of an aligned BF16 allocation, with one thread per word.
+        // A single aligned flag is initialized before atomic updates.
+        // Launch, status readback, subsequent use and frees share the
+        // stream. Failed conversions never publish a condition.
+        unsafe {
+            stream
+                .launch_builder(&kernel)
+                .arg(positive)
+                .arg(negative)
+                .arg(&mut result)
+                .arg(&mut invalid)
+                .launch(config(WORDS / 256, 2, 1, 256))?;
+        }
+    }
+    let _event = capture.copy(stream, "sage.condition.status", size_of::<u32>())?;
+    ensure!(
+        stream.clone_dtoh(&invalid)?[0] == 0,
+        "nonfinite Sage conditioning"
+    );
+    Ok(result)
+}
+
+impl Pipeline {
+    fn begin_image(&mut self, width: usize, height: usize) -> Result<Grid> {
+        self.block.capture.stage("sage.condition");
+        self.block.cross_kv.fill_with(|| None);
+        self.condition = None;
+        self.step = 0;
+        let grid = Grid::checked(width, height)?;
+        ensure!(
+            self.block.int8.is_none() || grid == Grid::REFERENCE,
+            "ConvRot256 requires 512x512"
+        );
+        Ok(grid)
+    }
+
+    fn install(&mut self, grid: Grid, condition: Buf) -> Result<()> {
+        // Orientation matters even when the number of tokens is unchanged.
+        // Keep the previous table and its matching grid if regeneration fails.
+        if grid != self.block.grid {
+            let table = norm::table(&self.block.stream, &self.block.angles, grid)?;
+            self.block.table = table;
+            self.block.grid = grid;
+        }
+        self.condition = Some(condition);
+        Ok(())
+    }
+}
+
+impl anima_tensor::SagePipeline<Rc<crate::Allocation>> for Pipeline {
     fn replace_merged(&mut self, weights: anima_tensor::MergedDit) {
         self.block.cache.get_mut().clear();
         self.block.cross_kv.fill_with(|| None);
@@ -887,6 +958,27 @@ impl anima_tensor::SagePipeline for Pipeline {
     fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()> {
         self.prepare_image(positive, negative, 512, 512)
     }
+    fn prepare_device(
+        &mut self,
+        positive: &Rc<crate::Allocation>,
+        negative: &Rc<crate::Allocation>,
+        width: usize,
+        height: usize,
+    ) -> Result<bool> {
+        if !cfg!(feature = "experimental-device-condition") || self.block.int8.is_some() {
+            return Ok(false);
+        }
+        let grid = self.begin_image(width, height)?;
+        let condition = pack_conditions(
+            &self.block.stream,
+            &self.block.ops,
+            &self.block.capture,
+            positive.float()?,
+            negative.float()?,
+        )?;
+        self.install(grid, condition)?;
+        Ok(true)
+    }
     fn prepare_image(
         &mut self,
         positive: &[f32],
@@ -894,36 +986,20 @@ impl anima_tensor::SagePipeline for Pipeline {
         width: usize,
         height: usize,
     ) -> Result<()> {
-        self.block.capture.stage("sage.condition");
-        self.block.cross_kv.fill_with(|| None);
-        self.condition = None;
-        self.step = 0;
-        let grid = Grid::checked(width, height)?;
-        ensure!(
-            self.block.int8.is_none() || grid == Grid::REFERENCE,
-            "ConvRot256 requires 512x512"
-        );
+        let grid = self.begin_image(width, height)?;
         ensure!(
             positive.len() == 512 * 1024
                 && negative.len() == 512 * 1024
                 && positive.iter().chain(negative).all(|v| v.is_finite()),
             "expected two complete 512-row conditions"
         );
-        // Orientation matters even when the number of tokens is unchanged.
-        // Keep the previous table and its matching grid if regeneration fails.
-        if grid != self.block.grid {
-            let table = norm::table(&self.block.stream, &self.block.angles, grid)?;
-            self.block.table = table;
-            self.block.grid = grid;
-        }
         let mut words = pack(negative);
         words.extend(pack(positive));
-        self.condition = Some(self.block.capture.upload(
-            &self.block.stream,
-            "sage.condition",
-            &words,
-        )?);
-        Ok(())
+        let condition = self
+            .block
+            .capture
+            .upload(&self.block.stream, "sage.condition", &words)?;
+        self.install(grid, condition)
     }
     fn predict(&mut self, latent: &[f32], t: f32, trace: Option<&Path>) -> Result<[Vec<f32>; 2]> {
         ensure!(
@@ -993,6 +1069,52 @@ impl anima_tensor::SagePipeline for Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires SM89"]
+    fn sage_device_condition_rounding() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        ensure!(ctx.compute_capability()? == (8, 9), "expected SM89");
+        let stream = ctx.new_stream()?;
+        let module = ctx.load_module(super::super::aux_ptx(false)?)?;
+        let capture = Capture::default();
+        let convert = |p: &CudaSlice<f32>, n: &CudaSlice<f32>| {
+            pack_conditions(&stream, &module, &capture, p, n)
+        };
+        let tails = [0, 1, 0x7ffe, 0x7fff, 0x8000, 0x8001, 0xfffe, 0xffff];
+        let mut positive = Vec::with_capacity(512 * 1024);
+        for high in 0..=u16::MAX {
+            for low in tails {
+                let x = f32::from_bits((u32::from(high) << 16) | low);
+                positive.push(if x.is_finite() { x } else { 1.0 });
+            }
+        }
+        let negative: Vec<_> = positive.iter().rev().copied().collect();
+        let p = stream.clone_htod(&positive)?;
+        let n = stream.clone_htod(&negative)?;
+        let mut reference = pack(&negative);
+        reference.extend(pack(&positive));
+        let compare = || -> Result<()> {
+            let actual = stream.clone_dtoh(&convert(&p, &n)?)?;
+            if let Some(i) = actual.iter().zip(&reference).position(|(a, b)| a != b) {
+                anyhow::bail!("CFG word {i}: expected {}, got {}", reference[i], actual[i]);
+            }
+            Ok(())
+        };
+        compare()?;
+        let other = ctx.new_stream()?;
+        let foreign = other.clone_htod(&positive)?;
+        ensure!(convert(&p, &foreign).is_err());
+        let short = stream.clone_htod(&positive[1..])?;
+        ensure!(convert(&short, &n).is_err());
+        let mut broken = positive.clone();
+        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            *broken.last_mut().unwrap() = x;
+            let invalid = stream.clone_htod(&broken)?;
+            ensure!(convert(&invalid, &n).is_err() && convert(&p, &invalid).is_err());
+        }
+        compare()
+    }
 
     #[test]
     fn sage_patch_layout_and_bounds() -> Result<()> {

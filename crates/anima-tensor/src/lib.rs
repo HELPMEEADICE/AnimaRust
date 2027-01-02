@@ -173,12 +173,23 @@ fn sage_size_checks_both_dimensions() {
 /// prepare_image(), even when conditioning came from the text cache.
 /// The pipeline owns its device resources and never borrows host inputs
 /// beyond the call that supplied them.
-pub trait SagePipeline {
+pub trait SagePipeline<Buffer = ()> {
     /// Atomically replace all derived projection weights, including on unload.
     /// The next prediction requires prepare() with new conditioning.
     fn replace_merged(&mut self, weights: MergedDit);
     /// Two full row-major FP32 conditioning tensors in positive, negative order.
     fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()>;
+    /// Try binding two device-resident FP32 conditions on the owning stream.
+    /// False requests the original host handoff. Errors must not fall back.
+    fn prepare_device(
+        &mut self,
+        _positive: &Buffer,
+        _negative: &Buffer,
+        _width: usize,
+        _height: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Bind a request geometry in output pixels. Older implementations
     /// support the original square profile only.
     fn prepare_image(
@@ -257,7 +268,7 @@ pub trait Backend {
         &self,
         _model: &anima_loader::Weights,
         _vae: &anima_loader::Weights,
-    ) -> Result<Box<dyn SagePipeline>> {
+    ) -> Result<Box<dyn SagePipeline<Self::Buf>>> {
         anyhow::bail!("this backend does not support the BF16 SageAttention pipeline")
     }
     fn device_name(&self) -> String {
