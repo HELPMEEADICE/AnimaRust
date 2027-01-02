@@ -1,9 +1,9 @@
 """Offline, byte-for-byte *additional* release check after the three numerical suites.
 
 Run with -I -B tools/release_matrix.py <matrix parent> --build 69.
-The digest covers real result.png, trace/*.bin (including unscored dumps),
-and metrics.csv for each group, relative to that group. It excludes machine
-paths, timestamps and logs. It cannot attest to which executable ran.
+The digest covers every result.png and *.bin (including unscored dumps)
+and the root metrics.csv for each group, relative to that group. It excludes
+machine paths, timestamps and logs. It cannot attest to which executable ran.
 """
 
 import argparse
@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import stat
 import sys
 
 
@@ -46,10 +47,31 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def local_mode(path):
+    # A group or tensor linked to a historical run can match every frozen hash.
+    info = path.lstat()
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError(f"Link or reparse point in release group: {path}")
+    return info.st_mode
+
+
 def inventory(root, metrics):
     files = {"metrics.csv": [len(metrics), digest(metrics)]}
-    for pattern in ("**/trace/*.bin", "**/result.png"):
-        for p in root.glob(pattern):
+    # Walk explicitly: glob can suppress scan errors and trace/*.bin misses
+    # stale tensors in nested directories. Keep the original relative keys.
+    pending = [root]
+    while pending:
+        for p in pending.pop().iterdir():
+            mode = local_mode(p)
+            if stat.S_ISDIR(mode):
+                pending.append(p)
+                continue
+            name = p.name.casefold()
+            if not (name.endswith(".bin") or name == "result.png"):
+                continue
+            if not stat.S_ISREG(mode):
+                raise ValueError(f"Not a regular file: {p}")
             with p.open("rb") as stream:
                 h = hashlib.file_digest(stream, "sha256").hexdigest()
             files[p.relative_to(root).as_posix()] = [p.stat().st_size, h]
@@ -61,13 +83,16 @@ def fingerprint(files):
 
 
 def verify_group(root, trajectories, nodes, steps, count, expected):
-    raw = (root / "metrics.csv").read_bytes()
+    metrics = root / "metrics.csv"
+    if not stat.S_ISDIR(local_mode(root)) or not stat.S_ISREG(local_mode(metrics)):
+        raise ValueError(f"Expected a directory with a regular metrics.csv: {root}")
+    raw = metrics.read_bytes()
     rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8"))))
     cases = {(r["case"], r.get("backend"), r.get("sampler")) for r in rows}
     latent = [r for r in rows if r["stage"].startswith("step")]
     files = inventory(root, raw)
     current = fingerprint(files)
-    traces = [f for f in files if f.endswith(".bin")]
+    traces = [f for f in files if f.casefold().endswith(".bin")]
     png = len(files) - len(traces) - 1
     checks = {
         "trajectories": len(cases) == png == trajectories,
