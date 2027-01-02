@@ -1,5 +1,7 @@
 # AnimaRust
 
+源码支持显式 [SM89 ConvRot256 W8A8](docs/convrot-block.md)，仅限 2.9B INT8、512²、合批 CFG、无 LoRA，需指定 `--precision auto --attention sage-int8 --memory high`。三组整网共 225 个节点逐字节一致。默认 INT8 仍走 W8A16。A87 开发包不含此实验。
+
 SM89 的 [SageAttention 减写优化](docs/sage-stores.md)已通过 23 条独立自由采样轨迹。1024² 的两轮原生热测分别缩短 0.93% 和 2.63%，冷启动收益不稳定。
 
 本项目原创代码采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（AGPL-3.0-only）。第三方组件沿用[各自的许可](THIRD_PARTY.md)。
