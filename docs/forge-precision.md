@@ -1,5 +1,7 @@
 # 本机 Forge Neo 的混合精度
 
+A81 的 [23 条轨迹](benchmark/sage-a81-regression.csv)逐条核验实际 BF16 与 Sage 路由，对应独立默认参考。显式 FP16 与 Precise 继续单独计分。
+
 **本机无精度开关时，标准模型的 DiT 和 Wan 解码器实际用 BF16，Qwen 和条件适配器实际用 FP32。** DiT 的 SageAttention 2 在这张 SM89 上进一步将 Q/K 量化为 INT8、V 量化为 E4M3FN。旧性能表强制三组件 FP16 和 PyTorch 注意力，DiT 用 FP16 投影、FP32 块残差与 cuDNN Flash SDPA。两种运行配置的首步预测已经不同，不能共用一套参考。
 
 ## 测量边界

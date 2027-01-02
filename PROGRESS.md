@@ -1,5 +1,11 @@
 # AnimaRust 开发接续记录
 
+## 2027-01-02 A81 CUDA 完成与 A84 开发包准备
+
+主线在 K 盘临时工作树 `.local/a84-main` 合入 `a4e058b`，随后 `e86ec86` 隔离独立包的驱动缓存。固定 612 项和 [23 条自由轨迹](docs/benchmark/sage-a81-regression.csv)的 1481 项全等，396 步 latent 全等，134 次随机数生成经独立检查。闭环见 [A81 报告](docs/sage-stores.md)。正式配对脚本为 `tools/sage_lt_pair.py --same-plan`，反向另加 `--candidate-first`。两轮报告 SHA256 为 `ebda51ff352402733f4a48b8ed2b53841e751075971bca935288fabd9535eacf`、`b9df22dd7592e533205a40df34a212067b65f09b6285697d7e25d4559241fd4e`。
+
+A82 的 `4163481` 增加两种网格的配对测量。开启指定开关后 Vulkan 10 项实卡通过。独立网格候选在关闭大图融合时通过 768²、1024² 共 110 个显式 FP16 节点，性能待测。A83 在 `71f1eb4` 保留首个 W8A8 原生诊断，参考回放通过，原生量化有误，勿启用。
+
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 ## 2027-01-02 A81 接续与反向进程测量

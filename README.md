@@ -1,5 +1,7 @@
 # AnimaRust
 
+SM89 的 [SageAttention 减写优化](docs/sage-stores.md)已通过 23 条独立自由采样轨迹。1024² 的两轮原生热测分别缩短 0.93% 和 2.63%，冷启动收益不稳定。
+
 本项目原创代码采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（AGPL-3.0-only）。第三方组件沿用[各自的许可](THIRD_PARTY.md)。
 
 Anima 系列的 Rust 原生文生图引擎。当前为 **0.1.0-dev**，提供命令行和可嵌入的 Rust 库。两种 GPU 后端共用词元化、条件编码、DiT、采样和解码代码。推理无需 Python、WebUI、模型转换或浏览器。
