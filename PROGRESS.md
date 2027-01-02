@@ -1,5 +1,11 @@
 # AnimaRust 开发接续记录
 
+## 2027-01-02 22:25 主线合并及 A100 构建
+
+合并提交 `cc389fb`，父提交 `d178562` 和 `6385ffd`。默认与显式构建各通过 81 项工作区测试、Clippy，另通过 fmt、两种单后端检查、解码示例位级测试与 199 项工具测试。A98 正反序初测见[报告](docs/cuda-a100.md)。A99 在 `.local/a99` 完成 5 项 GPU 算子、512² 和 768² 固定解码，跟踪常驻量降低 504 MiB。A100 以合并提交建立 `.local/a100`，加入原位 QKV 排列和请求结束时释放条件与 KV，双配置构建与自动化测试已过。
+
+K 盘工作区执行 `$r="$PWD/artifacts/a81"; Get-Process -Id 42720,23540 -ErrorAction SilentlyContinue; Get-Content "$r/gpu99.log","$r/repeat98.log","$r/gpu100.log","$r/extra100.log" -Tail 5 -ErrorAction SilentlyContinue`。PID 42720 依次跑 A99 自由轨迹、缓存和配对，PID 23540 等待它成功退出再复验 A98 异常、执行 A100、补充固定三种大图解码与本机 Forge。两实验工作树有待验证的源码，禁止并行启动第二个 GPU 任务。全部结束后收尾，无后续优化轮次。
+
 ## 2027-01-02 A97 合并与最后一轮范围
 
 按授权将 `6385ffd` 合入主线，启用方式见 [README](README.md)。保留原有默认精度、缓存与解码策略。本次以 A100 为最后一轮，收尾时需区分主线与实验分支，分别报告命中和换词的请求时间。
