@@ -15,6 +15,9 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
+# Windows SciPy probes the OS version on import. Load SSIM's dependency
+# before the tests forbid subprocesses in the benchmark driver.
+import scipy.ndimage
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vk_epilogue_pair as vk
@@ -40,7 +43,7 @@ class VulkanPairTests(unittest.TestCase):
                               attention="FP16 cooperative", fallback=None,
                               gemm="round128 for dense 2048^3", packed_mlp_kernel="GELU [1536|2048,8192,2048]")
         self.calls = []
-        self.bad_routes = self.bad_images = False
+        self.bad_routes = self.bad_images = self.repeat = False
 
     @staticmethod
     def pixels(index):
@@ -107,7 +110,7 @@ class VulkanPairTests(unittest.TestCase):
                        live_mib=.5, peak_mib=1., steps_s=[duration/15]*12, png_s=None if i else .1,
                        image_s=duration+.2, inference_s=duration+.01, denoise_s=.8*duration, text_s=.1*duration,
                        it_s=15/duration, vae_s=.1*duration)
-            rgb = self.pixels(i)
+            rgb = self.pixels(4 if self.repeat and i == 5 else i)
             if self.bad_routes and enabled and i == 8:
                 job["condition_cache_hits"] = 0
             if self.bad_images and enabled and count > 1:
@@ -166,6 +169,66 @@ class VulkanPairTests(unittest.TestCase):
         for key in ("opt-in environment", "opt-in marker", "dispatch counts", "request metadata",
                     "differs from A70", "Forge: rgb psnr_db", "Forge: rgb ssim", "RGB bytes", "reshape"):
             self.assertTrue(any(key in err for err in report["errors"]), key)
+
+    def test_reverse_order_identical_stale_frames_are_ineligible(self):
+        self.args.candidate_first = self.repeat = True
+        report = self.execute(1)
+        self.assertEqual([name for name, _, _ in self.calls],
+                         ["candidate", "baseline", "baseline", "candidate", "candidate", "baseline"])
+        self.assertTrue(all(p["rgb_exact"] for p in report["pairs"]))
+        self.assertEqual(report["pairs"][7]["errors"], [
+            f"{role} repeated RGB for distinct seeds 1238 and 1239" for role in vk.pair.ROLES])
+        self.assertNotIn("deltas", report)
+
+    def test_explicit_a55_archive_locks_report_and_requires_small_round128(self):
+        args = vk.parse_args(["--exe", str(self.args.exe), "--references", str(self.root),
+                              "--a55", str(self.root), "--out", str(self.root / "output")])
+        self.assertIsNone(args.a70)
+        args.references = self.args.references
+        with self.assertRaisesRegex(ValueError, "fresh"):
+            vk.run(args)
+        base = self.root / self.case / "vulkan"
+        base.mkdir(parents=True)
+        vk.bench.write(base / "report.json", {})
+        with self.assertRaisesRegex(ValueError, "locked A55 report"):
+            vk.source(args, 768, {})
+        old = dict(self.precision, gemm="mod2 / FP32 accumulation")
+        a55 = dict(a55=str(base), a55_precision=old, width=768, height=768, steps=12)
+        a70 = dict(a70_precision=dict(old, gemm="mod2 / round128 for dense 2048^3 / FP32 accumulation"),
+                   width=768, height=768, steps=12)
+        for enabled in (True, False):
+            self.assertEqual(vk.plan(a55, enabled), vk.plan(a70, enabled))
+        self.assertEqual(old["gemm"], "mod2 / FP32 accumulation")
+
+    def test_a55_checks_complete_inventory_before_any_launch(self):
+        self.assertEqual(vk.bench.sha256(vk.INVENTORY), vk.INVENTORY_SHA)
+        with vk.INVENTORY.open(encoding="utf-8") as f:
+            rows = [r for r in csv.DictReader(f) if r["phase"] == "trace"]
+        self.assertEqual(len(rows), 130)
+        for size in vk.A70:
+            subset = [r for r in rows if r["width"] == str(size)]
+            trace = self.root / str(size)
+            trace.mkdir()
+            # Reuse the original inventory with tiny fixture payloads.
+            for row in subset:
+                payload = row["metric"].encode()
+                (trace / (row["metric"] + ".bin")).write_bytes(payload)
+                row["trace_bytes"] = str(len(payload))
+                row["sample_01"] = row["sample_02"] = hashlib.sha256(payload).hexdigest()
+            table = self.root / f"{size}.csv"
+            vk.bench.table(table, subset)
+            with (patch.object(vk, "INVENTORY", table),
+                  patch.object(vk, "INVENTORY_SHA", vk.bench.sha256(table))):
+                self.assertEqual(vk.verify_a55_trace(trace, size)["trace_count"], 65)
+                (trace / "step12.bin").write_bytes(b"step11")
+                with self.assertRaisesRegex(ValueError, "step12"):
+                    vk.verify_a55_trace(trace, size)
+                (trace / "extra.bin").write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "trace inventory"):
+                    vk.verify_a55_trace(trace, size)
+                table.write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "CSV SHA256"):
+                    vk.verify_a55_trace(trace, size)
 
     def test_1024_active_counts_and_initial_state(self):
         c = dict(width=1024, height=1024, steps=12, a70_precision=self.precision)

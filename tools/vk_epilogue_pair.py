@@ -1,7 +1,10 @@
 """Compare one Vulkan CLI with its large FP16 epilogues off and on.
 
 Run with the Forge interpreter -I -B. Only Vulkan workers generate images.
-The original FP16 Forge captures and A70 Vulkan outputs are read-only.
+The original FP16 Forge captures and Vulkan outputs are read-only.
+Use --candidate-first to reverse all three launch pairs. If only the
+earlier A55 archive is available, --a55 checks it against the complete
+A70/A70b trace inventory before querying the GPU.
 """
 
 import argparse
@@ -34,6 +37,12 @@ A70 = {
     1024: ("34f70c0eccdb0da12bcbd9dff1bcc8f5fe2516f577a119bf74ef53a480975539",
            "56633d8dfa7f2f257dd8e908db51dae1bd4f105c78c8baf250d1d8c6f257ca2b"),
 }
+A55_REPORT = {
+    768: "b699e953a780884786c81b39a4fcf838e4f1e972289c370b59938c771c259fc4",
+    1024: "86b7f7b84000ba0be0ad9bec4be7e4cb64965bc05a6177851ae3b94d166f97f7",
+}
+INVENTORY = Path(__file__).resolve().parents[1] / "docs/benchmark/vk-large-epilogues-a70b.csv"
+INVENTORY_SHA = "b9fe71a65dfba5b7712271162a00bdc1bf7ea3c4ded2b773a54d38a0cb07b65a"
 FAILURES = (ValueError, TypeError, KeyError, OSError, IndexError, RuntimeError, StopIteration)
 
 
@@ -41,16 +50,35 @@ def case_name(size):
     return f"fp16-{size}x{size}-12-dpmpp-2m-01"
 
 
+def verify_a55_trace(folder, size):
+    exact("A70b CSV SHA256", bench.sha256(INVENTORY), INVENTORY_SHA)
+    with INVENTORY.open(encoding="utf-8", newline="") as f:
+        rows = [r for r in csv.DictReader(f) if r["role"] == "a70_vs_a70b" and r["phase"] == "trace"
+                and r["width"] == r["height"] == str(size)]
+    exact("A70b inventory size", [len(rows), len({r["metric"] for r in rows})], [65, 65])
+    exact("A55 trace inventory", sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*.bin")),
+          sorted(r["metric"] + ".bin" for r in rows))
+    for row in rows:
+        path = folder / (row["metric"] + ".bin")
+        digest = bench.sha256(path)
+        exact(f"A55 vs A70 and A70b {path.name}", [path.stat().st_size, digest, digest],
+              [int(row["trace_bytes"]), row["sample_01"], row["sample_02"]])
+    return dict(inventory_sha256=INVENTORY_SHA, trace_count=len(rows),
+                trace_bytes=sum(int(r["trace_bytes"]) for r in rows))
+
+
 def source(args, size, cache):
     case = case_name(size)
-    ref, base = args.references / case, args.a70 / case / "vulkan"
+    archive = "A55" if args.a55 else "A70"
+    root = args.a55 or args.a70
+    ref, base = args.references / case, root / case / "vulkan"
     old, digest = read(base / "report.json")
-    exact("locked A70 report", digest, A70[size][0])
-    exact("A70 acceptance", [old["case"], old["backend"], old["profile"], old["passed"], old["nodes"]],
+    exact(f"locked {archive} report", digest, A55_REPORT[size] if args.a55 else A70[size][0])
+    exact(f"{archive} acceptance", [old["case"], old["backend"], old["profile"], old["passed"], old["nodes"]],
           [case, "vulkan", "fp16", True, 55])
     limits, limits_sha = read(matrix.LIMITS)
-    original, _ = read(args.a70 / "config.json")
-    exact("A70 thresholds", [limits, limits_sha], [original["limits"], original["limits_sha256"]])
+    original, _ = read(root / "config.json")
+    exact(f"{archive} thresholds", [limits, limits_sha], [original["limits"], original["limits_sha256"]])
     meta, manifest_sha = read(ref / "manifest.json")
     exact("independent Forge FP16 manifest", manifest_sha, old["checks"]["manifest_sha256"])
     a = meta["args"]
@@ -71,15 +99,19 @@ def source(args, size, cache):
     model_checks(meta, dict(files=files, sha256=weights), cache)
     with Image.open(base / "result.png") as png:
         if png.format != "PNG" or png.size != (size, size):
-            raise ValueError("Unexpected A70 PNG")
+            raise ValueError(f"Unexpected {archive} PNG")
         baseline = np.asarray(png.convert("RGB"))
     rgb_sha = hashlib.sha256(baseline.tobytes()).hexdigest()
     exact("A70 decoded RGB", rgb_sha, A70[size][1])
     forge = compare.raw(ref, "rgb", baseline.shape)
     metrics = compare.metrics(forge, baseline, image=True)
     exact("A70 vs Forge", compare.check("rgb", metrics, limits), [])
-    return dict(case=case, reference=str(ref), a70=str(base), a70_report_sha256=digest,
-                a70_rgb_sha256=rgb_sha, a70_forge_metrics=metrics, a70_precision=old["stats"]["precision"],
+    details = {archive.lower(): str(base), archive.lower() + "_report_sha256": digest,
+               archive.lower() + "_precision": old["stats"]["precision"]}
+    if args.a55:
+        details["a55_vs_a70"] = verify_a55_trace(base / "trace", size)
+    return dict(case=case, reference=str(ref), **details,
+                a70_rgb_sha256=rgb_sha, a70_forge_metrics=metrics,
                 manifest_sha256=manifest_sha, forge_checks=checks, limits=limits, limits_sha256=limits_sha,
                 files=files, sha256=weights, device=meta["gpu"], **opts), forge
 
@@ -92,8 +124,14 @@ def plan(c, enabled, *, initial=False):
     active = enabled and not initial
     counts = [dict(kernel="round128", mnk=[m, 2048, 2048], count=6 * blocks),
               dict(kernel="gelu128", mnk=[m, 8192, 2048], count=blocks)] if active else []
-    expected = dict(c["a70_precision"], vulkan_large_epilogues_enabled=enabled, vulkan_large_epilogues=active,
+    expected = dict(c["a55_precision" if "a55" in c else "a70_precision"],
+                    vulkan_large_epilogues_enabled=enabled, vulkan_large_epilogues=active,
                     vulkan_large_epilogue_dispatches=counts)
+    if "a55" in c:
+        # A58 made the pre-existing small round128 path the default on
+        # 10de:2702. Require it on BOTH sides, without editing the A55 plan.
+        expected["gemm"] = expected["gemm"].replace(
+            " / FP32 accumulation", " / round128 for dense 2048^3 / FP32 accumulation")
     if enabled:
         # Only the two kernel shape lists change in the pre-existing plan.
         rows = "2048|2304|4096|4608|8192"
@@ -150,6 +188,8 @@ def worker(c, out, role, launch, count, previous_end):
     images, steps, proc = bench.run(c, root, "vulkan", launch, count, vk_large_epilogues=enabled)
     check_process(c, folder, proc, count, enabled, previous_end)
     jobs, _ = read(folder / "results.json")
+    lines = (folder / "stdout.log").read_text("utf-8").splitlines()
+    exact("worker results vs stdout", jobs, [json.loads(line, object_pairs_hook=unique) for line in lines])
     for i, (row, job) in enumerate(zip(images, jobs, strict=True)):
         exact(f"dispatch counts and precision index {i}", job["precision"], plan(c, enabled))
         expected = dict(memory="High", device_name=c["device"], condition_cache_hits=2 if i else 0,
@@ -167,6 +207,7 @@ def worker(c, out, role, launch, count, previous_end):
 
 def compare_pairs(c, out, images, forge, errors):
     timings = {(r["launch"], r["index"], r["engine"]): r for r in images}
+    seeds = {role: {} for role in pair.ROLES}
     for first, launch, count in bench.runs(c):
         if first != "baseline":
             continue
@@ -184,6 +225,9 @@ def compare_pairs(c, out, images, forge, errors):
                     png = folder / bench.image_name("vulkan", 0, count)
                     rgb[role], digest = pair.image(c, folder, i, png)
                     result[role + "_rgb_sha256"] = digest
+                    prior = seeds[role].setdefault(digest, result["seed"])
+                    if prior != result["seed"]:
+                        result["errors"].append(f"{role} repeated RGB for distinct seeds {prior} and {result['seed']}")
                     if not i:
                         if digest != c["a70_rgb_sha256"]:
                             result["errors"].append(f"{role} first image differs from A70")
@@ -248,7 +292,7 @@ def run_case(c, out, forge):
 
 
 def run(args):
-    if args.out.exists() or any(args.out.is_relative_to(p) for p in (args.a70, args.references)):
+    if args.out.exists() or any(args.out.is_relative_to(p) for p in (args.a55 or args.a70, args.references)):
         raise ValueError("Use a fresh output outside the original captures")
     if not args.sizes or len(args.sizes) != len(set(args.sizes)):
         raise ValueError("Expected unique image sizes")
@@ -284,12 +328,16 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, required=True, help="A single Vulkan-only CLI with the opt-in experiment")
     parser.add_argument("--references", type=Path, default=Path("artifacts/mp/large/highres-forge"))
-    parser.add_argument("--a70", type=Path, default=Path("artifacts/mp/nvme/highres-a70-vk"))
+    archive = parser.add_mutually_exclusive_group()
+    archive.add_argument("--a70", type=Path, help="Original A70 Vulkan matrix directory (default)")
+    archive.add_argument("--a55", type=Path, help="Explicit A55 archive with both A70 and A70b tensor checks")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--sizes", type=int, nargs="+", choices=tuple(A70), default=list(A70))
     parser.add_argument("--candidate-first", action="store_true")
     args = parser.parse_args(argv)
-    for key in ("exe", "references", "a70", "out"):
+    if not args.a55 and not args.a70:
+        args.a70 = Path("artifacts/mp/nvme/highres-a70-vk")
+    for key in ("exe", "references", "a55" if args.a55 else "a70", "out"):
         setattr(args, key, getattr(args, key).resolve(strict=key != "out"))
     return args
 
