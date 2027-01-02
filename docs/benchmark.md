@@ -1,5 +1,7 @@
 # 性能与资源
 
+[A81 原生双向测试](sage-stores.md)使用相同的 cuBLASLt 计划，32 对 RGB 全等。正向冷启动首图变慢，两个方向均未观察到整卡峰值下降。
+
 ## 混合精度实测
 
 [A81 Vulkan 复测](vulkan-epilogues.md)记录开关顺序反转后的 64 张图和 768 步，计时截至主机 RGB。CUDA 内核配对另可为 `tools/sage_lt_pair.py` 指定 `--same-plan`，要求两侧均报告相同的默认 Lt 计划。原 tile 19 对照及离线复审仍按原命令验证。

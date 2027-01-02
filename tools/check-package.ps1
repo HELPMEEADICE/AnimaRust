@@ -106,7 +106,11 @@ function New-IsolatedPackageProcess([string]$Path, [string]$LibraryPath) {
         }
     }
     $info.Environment["PATH"] = "$env:SystemRoot/System32;$env:SystemRoot"
-    if ($LibraryPath) { $info.Environment["PATH"] += ";$LibraryPath" }
+    if ($LibraryPath) {
+        $info.Environment["PATH"] += ";$LibraryPath"
+        # Keep driver JIT output local to this run, outside the extracted ZIP.
+        $info.Environment["CUDA_CACHE_PATH"] = $driverCache
+    }
     return $info
 }
 
@@ -178,6 +182,7 @@ $sageCases = [ordered]@{}
 if ($SageReference) { $sageCases["cuda-sage"] = Get-SagePackageReference $SageReference 28 }
 if ($Sage40Reference) { $sageCases["cuda-sage40"] = Get-SagePackageReference $Sage40Reference 40 }
 $root = (New-Item -ItemType Directory $Out).FullName
+$driverCache = (New-Item -ItemType Directory "$root/driver-cache").FullName
 $libs = (New-Item -ItemType Directory "$root/cublas").FullName
 foreach ($dll in "cublas64_12.dll","cublasLt64_12.dll") {
     $source = (Resolve-Path -LiteralPath "$CudaBin/$dll").Path

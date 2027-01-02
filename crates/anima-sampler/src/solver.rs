@@ -88,7 +88,9 @@ pub fn sigmas(scheduler: Scheduler, steps: usize, shift: f32) -> Result<Vec<f32>
             1.
         } else {
             match scheduler {
-                Scheduler::Uniform => shifted((steps - i) as f32 / steps as f32, shift),
+                // Forge includes the zero endpoint in torch.linspace before
+                // the flow shift. Direct rational division changes Euler dt.
+                Scheduler::Uniform => shifted(linspace(1., 0., i, steps + 1), shift),
                 Scheduler::Simple => {
                     let index = (i as f64 * (1000. / steps as f64)) as usize;
                     shifted((1000 - index) as f32 / 1000., shift)
@@ -365,6 +367,47 @@ mod tests {
         ] {
             assert_eq!(dpm_weight(f32::from_bits(input)).to_bits(), expected);
         }
+    }
+
+    #[test]
+    fn uniform_matches_host_grid_before_flow_shift() -> Result<()> {
+        // Independent CPU float32 torch.linspace(1, 0, steps + 1).
+        // Check both halves, including every point changed by direct division.
+        for (steps, expected) in [
+            (
+                12,
+                &[
+                    0x3f800000, 0x3f6aaaab, 0x3f555555, 0x3f400000, 0x3f2aaaaa, 0x3f155555,
+                    0x3f000000, 0x3ed55556, 0x3eaaaaab, 0x3e800000, 0x3e2aaaab, 0x3daaaaab, 0,
+                ][..],
+            ),
+            (
+                20,
+                &[
+                    0x3f800000, 0x3f733333, 0x3f666666, 0x3f59999a, 0x3f4ccccd, 0x3f400000,
+                    0x3f333333, 0x3f266666, 0x3f19999a, 0x3f0ccccc, 0x3f000000, 0x3ee66667,
+                    0x3ecccccd, 0x3eb33333, 0x3e99999a, 0x3e800000, 0x3e4ccccd, 0x3e19999a,
+                    0x3dcccccd, 0x3d4ccccd, 0,
+                ][..],
+            ),
+            (
+                28,
+                &[
+                    0x3f800000, 0x3f76db6e, 0x3f6db6db, 0x3f649249, 0x3f5b6db7, 0x3f524924,
+                    0x3f492492, 0x3f400000, 0x3f36db6e, 0x3f2db6db, 0x3f249249, 0x3f1b6db6,
+                    0x3f124924, 0x3f092492, 0x3f000000, 0x3eedb6dc, 0x3edb6db8, 0x3ec92493,
+                    0x3eb6db6e, 0x3ea4924a, 0x3e924925, 0x3e800000, 0x3e5b6db8, 0x3e36db6e,
+                    0x3e124925, 0x3ddb6db8, 0x3d924925, 0x3d124925, 0,
+                ][..],
+            ),
+        ] {
+            let grid = sigmas(Scheduler::Uniform, steps, 1.)?;
+            assert_eq!(
+                grid.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]
