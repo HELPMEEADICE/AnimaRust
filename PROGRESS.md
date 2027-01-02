@@ -1,5 +1,11 @@
 # AnimaRust 开发接续记录
 
+## 2027-01-02 19:57 显存与解码组合实验
+
+队列运行期间另一个进程对主线执行 pull 和 push，主线从 `6265d32` 更新到 `508db74`。保留 `1564dbf` 的 Sage 诊断和测试切片改动。A92 `8c6651b` 和 A93 `c88c001` 的数值、缓存、两种请求及大图正反序已完成。详见[文本显存](docs/sage-text-memory.md)和[原位 VAE](docs/vae-tiles.md)。A92b 的亲和性未生效，A92c 逐进程设定和核对后补测，仍未稳定提速。均未合入默认路径。
+
+先执行 `$r="$PWD/artifacts/a81"; Get-Process -Id 39216 -ErrorAction SilentlyContinue; Get-Content "$r/check94.log","$r/gpu94.log","$r/compile95.log","$r/gpu95.log" -Tail 6 -ErrorAction SilentlyContinue`。A94 的 `vae94p.py` 已通过计划复用实卡测试与 512² 固定解码，后续与 A91 比较。A95 工作树从 `508db74` 创建，独立分支 `experiment/a95-sage-memory` 截至 `b103a86` 已接入 A91、A93、A92 实验，另有 A94 计划复用和组合开关的未提交改动。用 `compile95.ps1` 构建同版原始与组合程序。GPU 队列空闲后再用 `check95.ps1` 检查 3 项算子、两组独立固定解码、剖析、自由采样、缓存和冷热基准。硬件独占和 K 盘路径约束不变。
+
 ## 2027-01-02 19:12 VAE 热测与当前队列
 
 主线 `cb671b4` 上新增 [A91 全量实测](docs/vae-tiles.md)。1024² 两次解码中位数下降，热请求仍慢 0.29% 和 0.50%。四轮 512² 交替实测中 59/80 对解码更快，36/80 对请求更快。A91 暂不启用。A92 的 BF16 65536 种位模式、两种 FP32 投影与同卡重用检查通过。1024² CUDA Event 首图上传 257 个 BF16 矩阵、展开 514 次，次图均为零。跟踪量减少 1034 MiB，待换词时长和实际峰值。
