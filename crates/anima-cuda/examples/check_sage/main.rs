@@ -14,7 +14,28 @@ fn save(dir: &Path, key: &str, values: &[f32]) -> Result<()> {
     Ok(())
 }
 
-fn generate(path: &Path, out: &Path, replay: bool) -> Result<()> {
+fn check_repeat(expected: &[f32], actual: &[f32]) -> Result<()> {
+    ensure!(expected.len() == actual.len(), "decoder length changed");
+    if let Some(i) = expected
+        .iter()
+        .zip(actual)
+        .position(|(a, b)| a.to_bits() != b.to_bits())
+    {
+        anyhow::bail!("repeated decoder first differs at HWC element {i}");
+    }
+    Ok(())
+}
+
+fn generate(path: &Path, out: &Path, replay: bool, benchmark: bool) -> Result<()> {
+    if benchmark {
+        ensure!(
+            replay
+                && ["ANIMA_PROFILE", "ANIMA_SAGE_VAE_TRACE"]
+                    .iter()
+                    .all(|k| std::env::var_os(k).is_none()),
+            "benchmark requires a fixed latent without tracing or profiling"
+        );
+    }
     let request = if replay {
         path.join("manifest.json")
     } else {
@@ -60,6 +81,7 @@ fn generate(path: &Path, out: &Path, replay: bool) -> Result<()> {
             ..Default::default()
         },
     )?;
+    let mut timings = Vec::new();
     let image = if replay {
         let raw = fs::read(path.join(format!("step{steps}.bin")))?;
         ensure!(raw.len() == width * height, "invalid reference size");
@@ -73,6 +95,18 @@ fn generate(path: &Path, out: &Path, replay: bool) -> Result<()> {
         let start = Instant::now();
         let y = engine.decode_latent(&z, width, height)?;
         let decode = start.elapsed();
+        if benchmark {
+            ensure!(engine.precision().sage, "expected Sage decoding");
+            timings.push(decode.as_secs_f64());
+            // The first two launches of the paired benchmark use --vae
+            // for a single cold sample. Only the last process stays warm.
+            for _ in 0..13 {
+                let start = Instant::now();
+                let repeat = engine.decode_latent(&z, width, height)?;
+                timings.push(start.elapsed().as_secs_f64());
+                check_repeat(&y, &repeat)?;
+            }
+        }
         let rgb = engine.quantize_rgb(&y);
         save(out, "vae", &y)?;
         save(
@@ -114,11 +148,14 @@ fn generate(path: &Path, out: &Path, replay: bool) -> Result<()> {
             true
         })?
     };
-    let info = serde_json::json!({
+    let mut info = serde_json::json!({
         "request":a,"fixed_latent":replay,"precision":engine.precision().report(),
         "cfg_batch":image.stats.cfg_batch,"seconds_including_traces":{"text":image.stats.text.as_secs_f64(),
         "denoise":image.stats.denoise.as_secs_f64(),"decode":image.stats.decode.as_secs_f64()}
     });
+    if benchmark {
+        info["fixed_decode_seconds"] = serde_json::json!(timings);
+    }
     image.save(&out.join("result.png"), &info.to_string())?;
     fs::write(out.join("run.json"), serde_json::to_vec_pretty(&info)?)?;
     println!("{info}");
@@ -132,10 +169,23 @@ fn main() -> Result<()> {
         .context("expected a capture directory, request or --ptx")?;
     let mode = args.next();
     match mode {
-        Some(arg) if arg == "--sample" || arg == "--vae" => {
+        Some(arg) if arg == "--sample" || arg == "--vae" || arg == "--bench-vae" => {
             let out = args.next().context("expected a new output directory")?;
-            generate(Path::new(&path), Path::new(&out), arg == "--vae")
+            generate(
+                Path::new(&path),
+                Path::new(&out),
+                arg != "--sample",
+                arg == "--bench-vae",
+            )
         }
         _ => anima_cuda::sage::probe(&path, mode),
     }
+}
+
+#[test]
+fn fixed_decode_repeats_are_bitwise() {
+    assert!(check_repeat(&[1., -0.], &[1., -0.]).is_ok());
+    assert!(check_repeat(&[0.], &[-0.]).is_err());
+    assert!(check_repeat(&[1.], &[]).is_err());
+    assert!(check_repeat(&[1.], &[f32::from_bits(1f32.to_bits() + 1)]).is_err());
 }

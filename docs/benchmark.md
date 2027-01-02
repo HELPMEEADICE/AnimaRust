@@ -1,5 +1,16 @@
 # 性能与资源
 
+## 单独测量 BF16 Wan 解码
+
+在待测的两个版本分别用 `cargo build --locked --release -p anima-cuda --example check_sage` 构建，记录编译特性并分别保存程序。使用下列命令，两个输出目录必须是新目录。参考目录为独立 Forge 的 512² 或四种大图 DPM++ 2M / Normal、12 步、无 LoRA 基线。
+
+```powershell
+& $py -I -B tools/sage_vae_pair.py --reference $capture --baseline $original --candidate $candidate --out "$r/decoder-forward"
+& $py -I -B tools/sage_vae_pair.py --reference $capture --baseline $original --candidate $candidate --out "$r/decoder-reverse" --candidate-first
+```
+
+工具先用 `verify_source` 检查模型、源码和输入，校验独立 RGB 摘要。每方三次独立进程，逐轮轮换启动次序，最后一个进程在首次解码后预热三次、正式重复十次。计时从调用 `decode_latent` 到得到主机 FP32 图像，包括输入校验与回读，排除进程初始化、模型打开、逐字检查、RGB 量化和 PNG。冷样本包含首次使用的解码权重加载。每次重复都与该进程第一张按浮点位模式比较，每个进程的第一张另查 Forge 的 VAE、RGB 原始文件和原生 PNG 像素。输出含配置、进程、逐次计时和分布统计。整卡峰值来自采样。该工具只测原生解码，不能推断整网耗时或 Forge 速度。
+
 [A88 独立 INT8 剖析](release-a88.md)中第二张图 5840 个 ConvRot256 投影区间共 951.83 ms。MLP 两个投影共 448.57 ms。时间包含量化和还原，不能当作纯整数 GEMM 耗时。
 
 [同机 Forge Neo 与 A81](sage-stores.md)的 1024² 热请求中位耗时比为 0.96187，冷请求比值较高，整卡峰值增加 2268 MiB。
