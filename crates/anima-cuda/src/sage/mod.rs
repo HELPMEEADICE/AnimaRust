@@ -3,6 +3,7 @@
 mod attention;
 mod block;
 mod chain;
+pub mod convrot;
 mod lt;
 mod norm;
 mod profile;

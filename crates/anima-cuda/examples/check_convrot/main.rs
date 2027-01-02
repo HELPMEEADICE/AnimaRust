@@ -1,20 +1,11 @@
 //! Fixed-input SM89 diagnostic. The quantizer, dots and BF16 output consume
 //! only the block input and original checkpoint. Reference files are read
 //! for comparison after the corresponding GPU operations have completed.
-mod int_mm;
-mod ptx;
+use anima_cuda::sage::convrot::{Kernel, source};
 use anima_loader::Weights;
 use anyhow::{Context, Result, ensure};
-use cudarc::{driver::*, nvrtc::Ptx};
+use cudarc::driver::*;
 use std::{collections::BTreeSet, fs, path::Path, sync::Arc};
-
-fn grid(x: usize, y: usize, threads: u32) -> LaunchConfig {
-    LaunchConfig {
-        grid_dim: (x as u32, y as u32, 1),
-        block_dim: (threads, 1, 1),
-        shared_mem_bytes: 0,
-    }
-}
 
 fn raw<const N: usize>(path: &Path, count: usize) -> Result<Vec<[u8; N]>> {
     let bytes = count.checked_mul(N).context("byte count overflow")?;
@@ -63,12 +54,12 @@ fn input_output(name: &str) -> Result<(String, String)> {
 
 struct Probe {
     stream: Arc<CudaStream>,
-    module: Arc<CudaModule>,
+    kernel: Kernel,
     weights: Weights,
 }
 impl Probe {
     fn compare(
-        &self,
+        &mut self,
         block: &Path,
         reference: &Path,
         case: &serde_json::Value,
@@ -100,44 +91,7 @@ impl Probe {
         let x = stream.clone_htod(&input)?;
         let weights = stream.clone_htod(w.data)?;
         let ws = stream.clone_htod(&w.scales)?;
-        let mut q = stream.alloc_zeros::<u8>(m * k)?;
-        let mut xs = stream.alloc_zeros::<f32>(m)?;
-        let mut dots = stream.alloc_zeros::<i32>(m * n)?;
-        let mut out = stream.alloc_zeros::<u16>(m * n)?;
-        let width = k as u32;
-        let rotate = self.module.load_function("rotate")?;
-        // SAFETY: one 256-thread CTA per row. K is a positive multiple
-        // of 256 up to 8192. Four radix-four passes address disjoint
-        // quartets per pass, with block barriers. m*k fits u32. Driver
-        // allocations have scalar alignment, no aliases, and stay on the
-        // same stream through all launches, copies and ordered releases.
-        unsafe {
-            stream
-                .launch_builder(&rotate)
-                .arg(&x)
-                .arg(&mut q)
-                .arg(&mut xs)
-                .arg(&width)
-                .launch(grid(m, 1, 256))?;
-        }
-        if m == 2 {
-            let dot = self.module.load_function("two_rows")?;
-            // SAFETY: one warp per dot. K is divisible by 128; both
-            // matrices are four-byte aligned and every packed read stays
-            // in its row. Each warp writes one unique i32 bounded by
-            // K*128*128. Same live stream and guarded releases as above.
-            unsafe {
-                stream
-                    .launch_builder(&dot)
-                    .arg(&q)
-                    .arg(&weights)
-                    .arg(&mut dots)
-                    .arg(&width)
-                    .launch(grid(n, 2, 32))?;
-            }
-        } else {
-            int_mm::product(&q, &weights, &mut dots, [m, n, k])?;
-        }
+        let (q, xs, dots) = self.kernel.dot(&x, &weights, [m, n, k])?;
         let dir = reference.join(name);
         let mut bad = [0; 6];
         bad[0] = diff(
@@ -153,21 +107,7 @@ impl Probe {
             stream.clone_dtoh(&dots)?.into_iter().map(i32::to_le_bytes),
         )?;
         for (i, order) in ["xw", "wx", "scales"].iter().enumerate() {
-            let dequant = self.module.load_function(&format!("scale_{order}"))?;
-            // SAFETY: N%256=0. Exactly m*n distinct BF16 outputs, with
-            // row/column scale indices <m and <n. Inputs are immutable,
-            // naturally aligned driver allocations. All transfers and
-            // releases are ordered after this launch on the owning stream.
-            unsafe {
-                stream
-                    .launch_builder(&dequant)
-                    .arg(&dots)
-                    .arg(&xs)
-                    .arg(&ws)
-                    .arg(&mut out)
-                    .arg(&(n as u32))
-                    .launch(grid(n / 256, m, 256))?;
-            }
+            let out = self.kernel.dequant(&dots, &xs, &ws, order)?;
             bad[i + 3] = diff(
                 &block.join(format!("{dst}.bin")),
                 stream.clone_dtoh(&out)?.into_iter().map(u16::to_le_bytes),
@@ -182,9 +122,9 @@ impl Probe {
 }
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let source = ptx::source() + &ptx::scale_kernels();
+
     if args.len() == 1 && args[0] == "--ptx" {
-        print!("{source}");
+        print!("{}", source());
         return Ok(());
     }
     ensure!(args.len() == 3, "expected CHECKPOINT FORGE_CAPTURE REPLAY");
@@ -196,9 +136,10 @@ fn main() -> Result<()> {
     ensure!(cases.len() == 16);
     let ctx = CudaContext::new(0)?;
     ensure!(ctx.compute_capability()? == (8, 9));
-    let probe = Probe {
-        stream: ctx.default_stream(),
-        module: ctx.load_module(Ptx::from_src(source))?,
+    let stream = ctx.default_stream();
+    let mut probe = Probe {
+        kernel: Kernel::new(&stream)?,
+        stream,
         weights: Weights::open(Path::new(&args[0]))?,
     };
     let mut names = BTreeSet::new();

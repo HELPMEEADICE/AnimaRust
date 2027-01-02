@@ -325,10 +325,13 @@ impl<B: Backend> Engine<B> {
                 "SageAttention requires high memory mode"
             );
             ensure!(
-                net.dit.dense_bf16_dit_blocks().is_some()
-                    && net.dit.bf16_bytes("x_embedder.proj.1.weight")?.is_some()
+                (if net.plan.quantized {
+                    net.dit.convrot256_dit()
+                } else {
+                    net.dit.dense_bf16_dit_blocks().is_some()
+                }) && net.dit.bf16_bytes("x_embedder.proj.1.weight")?.is_some()
                     && net.decoder().bf16_bytes("conv2.weight")?.is_some(),
-                "SageAttention requires 28 or 40 complete BF16 Anima blocks and a BF16 VAE"
+                "expected complete dense BF16 (sage) or 40 ConvRot256 blocks (sage-int8) and a BF16 VAE"
             );
             ensure!(
                 !net.te().is_quantized() && !net.decoder().is_quantized(),
@@ -391,6 +394,10 @@ impl<B: Backend> Engine<B> {
     }
     fn bind_sage_size(&mut self, width: usize, height: usize) -> Result<()> {
         if self.sage.is_some() {
+            ensure!(
+                !self.net.plan.quantized || [width, height] == [512, 512],
+                "sage-int8 requires 512x512"
+            );
             ensure!(
                 anima_tensor::supported_sage_size(width, height),
                 "unsupported Sage image size {width}x{height}"
@@ -534,7 +541,10 @@ impl<B: Backend> Engine<B> {
                 .flat_map(|l| &l.layers)
                 .all(|l| sage_lora_target(&l.name));
         ensure!(
-            self.sage.is_none() || self.adaptive.is_some() || adapters.is_empty() || share_dit,
+            self.sage.is_none()
+                || self.adaptive.is_some()
+                || adapters.is_empty()
+                || (share_dit && !self.net.plan.quantized),
             "SageAttention LoRA requires fully matched dense DiT projections"
         );
         // A failed switch leaves the old adapters and precision untouched.
