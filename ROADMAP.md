@@ -49,7 +49,7 @@
 
 - [ ] 解决 Vulkan 快速模式长提示 DPM++ 2M 误差，在更多 GPU 架构和超过 1024 词元时重跑自由采样，分别报告默认模式与精确模式的数值误差和整图耗时。
 - [ ] 扩大 FP8 缩放方式和社区文件覆盖。核对真实三合一 SafeTensors 和适配器本体 LoRA。
-- [ ] 检查 Turing 22 GB、6 至 24 GB 独显、AMD GPU、Linux x86_64 和 ARM64 实机。两种 Linux 目标已通过交叉类型检查。保留 Intel 的独立 Vulkan 路径。
+- [ ] 检查 Turing 22 GB、6 至 24 GB 独显、AMD GPU、Linux x86_64 和 ARM64 实机。两种 Linux 目标已通过交叉类型检查和[六种 ELF 链接检查](docs/compatibility.md)。保留 Intel 的独立 Vulkan 路径。
 - [ ] 缩小相对 Forge 的热推理差距。验证 Vulkan 精确模式更高吞吐量的方案，继续优化量化乘法与 VAE，并评估固定显存地址的完整去噪图。
 - [ ] 固化库接口和发行依赖说明，验证无开发环境的干净系统安装，完成可重复打包和发布审查。
 

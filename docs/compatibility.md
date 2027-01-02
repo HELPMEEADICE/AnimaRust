@@ -97,3 +97,16 @@ A50 解压快照之后，SM89 上的 40 层稠密 BF16 模型也可在 512²、�
 
 独立 CPU 随机源、Shift 1、CFG 4。所有单元格均为逐字节一致项数，保留全部 40 层、两路预测、每步 latent、VAE 与 RGB。合计 450 项，其中 120 项为去噪步。[逐项结果](benchmark/sage-40-a53.csv)与 `artifacts/mp/large/sage-matrix-a53-40` 对应。另在同一程序上复验标准 28 层的三种 12 步求解器，165 项全部逐字节一致，见 `sage-matrix-a53-28`。
 A61 的联合 DiT、Qwen 秩 8 LoRA 在标准版显式 FP16 上已通过双端自由采样，CUDA Auto 确认选择与显式 FP16 一致的基础计划，见[文本分支验收](text-lora.md)。默认 BF16 Sage 对含文本矩阵的合并继续回退。旧版长提示诊断开关仅用于[分项复验](vulkan.md)。
+
+## Linux 交叉链接与离线检查
+
+2027-01-02 在 Windows x64 用稳定 Rust、GNU readelf 和 Zig 0.14.1 对 A87 同版推理代码做了六次 release 链接。目标是 Linux GNU x86_64 和 AArch64，各自构建 Vulkan-only、CUDA-only 和双端。Zig 目标指定 glibc 2.31。交叉链接时出现忽略旧链接优化选项 1 的警告。输出在 `artifacts/a81/linux-qa87`，包含每次构建日志、二进制和审计清单。
+
+在已安装 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu` 目标的构建机上，使用全新的输出目录。CUDA 组合在构建时需要可用的 NVRTC。Zig 路径由本机安装决定。
+
+```powershell
+& $py -I -B tools/cross_linux.py --zig $zig --out $new --jobs 6
+& $py -I -B tools/cross_linux.py --out $new --verify-only
+```
+
+两次检查均通过。ELF64 小端 PIE 的目标机器、解释器、依赖库及无额外搜索路径符合预期。两个 Vulkan-only 程序都没有 CUDA 驱动与 Lt 符号标记或三类嵌入 PTX 标记。四个含 CUDA 的程序分别找到 SM75、SM80、SM89 的 PTX 目标标记 1、2、3 次。运行时动态库按需加载，离线扫描无法验证驱动、设备或着色器。未在 Linux 实机执行，未做 Linux 发行或系统最低版本承诺。
