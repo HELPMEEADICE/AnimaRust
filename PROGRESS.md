@@ -1,5 +1,14 @@
 # AnimaRust 开发接续记录
 
+## 2027-01-02 18:14 显存和 VAE 优先
+
+主线起点 `99ccd92`。A88 已通过 `lock88.json` 的九组 65 条、3823 个节点、884 步和历史文件核对，另有手动 W8A8 的 225 项独立比较。见[开发包检查](docs/release-a88.md)。A82 两轮 64 对 RGB 均相同，反序后两尺寸的收益方向均翻转，保留在分支。见[网格报告](docs/vulkan-epilogues.md)。
+
+- `.local/a89` 为 `de0fa5c`。Gate 与 AdaLN 合并在五组 Sage 回归的 23 条轨迹、1481 项、396 步均相同。1024² 热中位耗时比为 1.00352、0.96376。18:16 两轮 768² 实测和独立复核通过，比值 0.98052、1.00203，保留分支。详见[计时报告](docs/performance-optimization.md)。
+- `.local/a90` 为 `71b7ad9` 加测试修改。首次 `cache90.log` 有四项通过，独立文本显存断言失败，实测多出 1 MiB。先以独立偏置运算验证惰性分配的 cuBLASLt 工作区，再检验两份条件仍恰为 4 MiB。保留首次失败。后续为 `cache90b`、`large90`、`evict90-*`、`switch90b-*`。
+- `.local/a91`、`.local/a92` 均从 `99ccd92` 创建。A91 在 CUDA VAE 中按八个 BF16 向量化偏置和残差，整块写满时省去预清零。A92 为未验证的 BF16 原始文本矩阵常驻缓存，SGEMM 前在 GPU 上展开为 FP32。二者均未默认启用。各树用独立的 `target/a编号`，勿共用。
+- 先执行 `$r="$PWD/artifacts/a81"; Get-Process -Id 4900,39248 -ErrorAction SilentlyContinue; Get-Content "$r/geometry89.log","$r/qa90b.log","$r/run91.log","$r/gpu91.log" -Tail 4 -ErrorAction SilentlyContinue`。4900 负责 768²，39248 等待前者退出，顺序执行 A90 复验和 A91 构建、数值与计时。不要重复启动。A92 尚无运行任务。全部新文件和临时目录在 K 盘。主线构建用 `target/a86-isolated`。
+
 ## 2027-01-02 17:39 串行实卡队列
 
 K 盘根仓库为 main `1181f65`，无推送。A88 解压后的十组检查通过，见[独立包检查](docs/release-a88.md)。768² BF16 同一 latent 另以方图规则复核 88 项解码及 29 项归一化回放，全等。A82 1024² 首轮候选 8.7585 秒，基准 8.5790 秒，10 次均退化。两种尺寸总计 32 对 RGB 一致。等待反序结果再判断。
