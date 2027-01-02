@@ -1,5 +1,11 @@
 # AnimaRust 开发接续记录
 
+## 2027-01-02 18:31 A90 换词回退
+
+主线在 `5395e55` 上补充[显存对照](docs/sage-text-memory.md)。A90 分支 `c81e285` 已复核独立工作区、5 项 GPU 测试与 1024² 全部 55 个节点。两次 1024² 同词热请求中位耗时降低 1.13% 和 3.06%，常驻跟踪量降低 2068.45 MiB。512² 换词生成耗时两次都增加至原版的 2.03 倍，20 对全部变慢。两轮交替试验 64 对 RGB 均一致。保留默认缓存，不合并 A90。
+
+在 K 盘新建的 A91 / A92 独立构建目录分别通过开启和关闭特性的 Clippy 及工作区 Rust 测试（每次 81 / 80 项）。工具测试和嵌入 PTX 的发布构建继续运行。检查 `$r="$PWD/artifacts/a81"; Get-Process -Id 39248,21072 -ErrorAction SilentlyContinue; Get-Content "$r/run91.log","$r/gpu91.log","$r/compile92.log" -Tail 4 -ErrorAction SilentlyContinue`。39248 独占 GPU 队列执行 A91 的 `vae91.py`，21072 只编译 A92。A92 未排实卡任务，待 A91 结束且无其他实卡任务后再检查 `$r/compact92.py` 并从 `.local/a92` 执行。后续构建均使用 `CARGO_INCREMENTAL=0`、`CARGO_PROFILE_DEV_DEBUG=0`。旧运行进程均已退出，以下为历史记录。
+
 ## 2027-01-02 18:14 显存和 VAE 优先
 
 主线起点 `99ccd92`。A88 已通过 `lock88.json` 的九组 65 条、3823 个节点、884 步和历史文件核对，另有手动 W8A8 的 225 项独立比较。见[开发包检查](docs/release-a88.md)。A82 两轮 64 对 RGB 均相同，反序后两尺寸的收益方向均翻转，保留在分支。见[网格报告](docs/vulkan-epilogues.md)。
