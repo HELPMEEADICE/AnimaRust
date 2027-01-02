@@ -9,7 +9,8 @@ param([Parameter(Mandatory)][string]$Packages,
       [string]$CudaBin="$env:CUDA_PATH/bin",
       [switch]$ExactSteps,
       [string]$SageReference,
-      [string]$Sage40Reference)
+      [string]$Sage40Reference,
+      [string]$SageInt8Reference)
 $ErrorActionPreference = "Stop"
 if (Test-Path -LiteralPath $Out) { throw "Choose a new output directory" }
 $ref = (Resolve-Path -LiteralPath $Reference).Path
@@ -29,7 +30,8 @@ for ($i = 0; $i -lt $depth; $i++) { $required += "block$i" }
 for ($i = 1; $i -le $params.steps; $i++) { $required += "step$i" }
 if (Compare-Object $required $expected -CaseSensitive) { throw "Missing or unexpected reference nodes" }
 
-function Get-SagePackageReference([string]$Directory, [ValidateSet("28","40")][int]$Blocks = 28) {
+function Get-SagePackageReference([string]$Directory, [ValidateSet("28","40")][int]$Blocks = 28,
+                                  [switch]$ConvRot) {
     $path = (Resolve-Path -LiteralPath $Directory).ProviderPath
     $meta = Get-Content -LiteralPath "$path/manifest.json" -Raw | ConvertFrom-Json
     $a = $meta.args
@@ -44,8 +46,24 @@ function Get-SagePackageReference([string]$Directory, [ValidateSet("28","40")][i
         $types = $meta.precision.$part
         $packed = $meta.packed_parameters.$part
         if (($types.PSObject.Properties.Name -join ",") -cne "torch.bfloat16" -or
-                $types.'torch.bfloat16' -le 0 -or $null -eq $packed -or $packed.PSObject.Properties.Name) {
-            throw "Expected unpacked BF16 Forge $part weights"
+                $types.'torch.bfloat16' -le 0 -or $null -eq $packed) {
+            throw "Expected BF16 Forge $part metadata"
+        }
+        if ($ConvRot -and $part -eq "dit") {
+            $count = $packed.TensorWiseINT8Layout
+            if ($Blocks -ne 40 -or ($packed.PSObject.Properties.Name -join ",") -cne "TensorWiseINT8Layout" -or
+                    ($count -isnot [long] -and $count -isnot [int]) -or $count -ne 640 -or
+                    $a.sampler -cne "dpmpp-2m" -or $a.scheduler -cne "normal" -or
+                    $a.seed -ne 1234 -or $a.cfg -ne 4 -or $a.shift -ne 1) {
+                throw "Expected a 40-block ConvRot256 DPM++ 2M reference"
+            }
+            # The manifest hashes packed RGB8. The trace stores HWC float32.
+            if ($meta.rgb_sha256 -cne "03ac308d8c78a5a111a3350d340fe23d17900a866a7860df128df9d466559f5e" -or
+                    (Get-FileHash -LiteralPath "$path/rgb.bin").Hash -ne "98da09bd728d0e9aba382a939cfdbd4057f67b2a3a707216c5ead920cf3d53a9") {
+                throw "Expected the original A86 Forge RGB"
+            }
+        } elseif ($packed.PSObject.Properties.Name) {
+            throw "Unexpected packed Forge $part weights"
         }
     }
     # Forge counts the adapter with text and excludes the position buffers.
@@ -90,7 +108,8 @@ function Get-SagePackageReference([string]$Directory, [ValidateSet("28","40")][i
         if ($size -ne $file.Length) { throw "Invalid Sage reference length for $name" }
         $digests[$name] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
     }
-    return [pscustomobject]@{ Manifest = $meta; Stages = $stages; Digests = $digests; DitBlocks = $Blocks }
+    return [pscustomobject]@{ Manifest = $meta; Stages = $stages; Digests = $digests; DitBlocks = $Blocks
+                            ConvRot = [bool]$ConvRot }
 }
 
 function New-IsolatedPackageProcess([string]$Path, [string]$LibraryPath) {
@@ -126,12 +145,20 @@ function Assert-SagePackageReport([string]$Directory, $Case) {
             $plan.sampler -cne "fp32" -or ($plan.resolution -join "x") -ne "512x512" -or
             $plan.condition_rows -ne 512 -or "fallback" -notin $plan.PSObject.Properties.Name -or
             $null -ne $plan.fallback -or $plan.attention -cnotmatch "SageAttention.*SM89.*INT8.*E4M3FN" -or
-            $plan.gemm -cnotmatch "cuBLASLt.*BF16.*FP32" -or $plan.vae -cnotmatch "BF16.*FP32" -or
+            $plan.vae -cnotmatch "BF16.*FP32" -or
             $plan.vae_attention -cnotmatch "BF16.*FP32") {
-        throw "Unexpected Auto Sage execution plan in $Directory"
+        throw "Unexpected Sage execution plan in $Directory"
+    }
+    if ($Case.ConvRot) {
+        if ($plan.quantization -cnotmatch "^ConvRot256 W8A8" -or $plan.gemm -cnotmatch "40 blocks with INT32 accumulation" -or
+                $plan.gemm_plan -cnotmatch "dp4a.*cuBLASLt INT8 TN" -or $plan.experimental -isnot [bool] -or !$plan.experimental) {
+            throw "Unexpected W8A8 execution plan in $Directory"
+        }
+    } elseif ($plan.gemm -cnotmatch "cuBLASLt.*BF16.*FP32") {
+        throw "Unexpected dense Sage GEMM in $Directory"
     }
     foreach ($key in "sage","accelerated_bf16","source_text_weights","quantized") {
-        if ($plan.$key -isnot [bool] -or $plan.$key -ne ($key -ne "quantized")) {
+        if ($plan.$key -isnot [bool] -or $plan.$key -ne ($key -ne "quantized" -or $Case.ConvRot)) {
             throw "Unexpected Auto Sage field $key in $Directory"
         }
     }
@@ -181,6 +208,7 @@ function Assert-PrecisePackageReport([string]$Directory, [string]$Backend) {
 $sageCases = [ordered]@{}
 if ($SageReference) { $sageCases["cuda-sage"] = Get-SagePackageReference $SageReference 28 }
 if ($Sage40Reference) { $sageCases["cuda-sage40"] = Get-SagePackageReference $Sage40Reference 40 }
+if ($SageInt8Reference) { $sageCases["cuda-sage-int8"] = Get-SagePackageReference $SageInt8Reference 40 -ConvRot }
 $root = (New-Item -ItemType Directory $Out).FullName
 $driverCache = (New-Item -ItemType Directory "$root/driver-cache").FullName
 $libs = (New-Item -ItemType Directory "$root/cublas").FullName
@@ -248,9 +276,10 @@ foreach ($flavor in "dual","cuda","vulkan") {
         $flags = @("validate","--backend",$backend,"--dump","$d/trace","--output","$d/result.png")
         if ($sage) {
             # The executable gets only the original seed and request. Exercise
-            # both CLI defaults and compare to Forge outside the process.
+            # dense CLI defaults and opt into W8A8 only for its own capture.
             $settings = $sageCase.Manifest.args
             $flags += @("--memory","high")
+            if ($sageCase.ConvRot) { $flags += @("--precision","auto","--attention","sage-int8") }
         } else {
             $settings = $params
             $flags += @("--reference",$ref)

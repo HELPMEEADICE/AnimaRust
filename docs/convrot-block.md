@@ -67,3 +67,7 @@ RTX 4080 SUPER，模型 SHA256 为 `cfb6ee2dde085de2b1c52b3fbe098dbc8c9ebd24f290
 & $py -I -B tools/mixed_matrix.py --references $run --cases int8 int8-euler-20 int8-euler-a-28 --devices cuda --sage-int8 --exe $exe --inputs $inputs --out $fresh
 cargo test --release --locked -p anima-cli --test sage_cache convrot_cache -- --ignored --test-threads 1
 ```
+
+### 独立包附加检查
+
+构建包含 W8A8 的开发包后，对 `tools/check-package.ps1` 另传 `-SageInt8Reference "$run/int8"`，保留原来的 `-ExactSteps`、`-SageReference` 和 `-Sage40Reference`。检查器单独核对 A86 的 RGB8 和 HWC FP32 哈希，拒绝两种 40 层参考互换。双端包和 CUDA-only 各须通过全部 67 个节点和实际执行计划检查。A87 早于该功能。
