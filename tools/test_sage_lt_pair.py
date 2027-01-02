@@ -26,7 +26,7 @@ class LtPairTests(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.args = Namespace(reference=self.root / "ref", out=self.root / "run",
                               baseline=self.root / "base.exe", candidate=self.root / "other.exe",
-                              candidate_first=False)
+                              candidate_first=False, same_plan=False)
         self.args.baseline.write_bytes(b"initial")
         self.args.candidate.write_bytes(b"candidate")
         self.args.reference.mkdir()
@@ -121,6 +121,8 @@ class LtPairTests(unittest.TestCase):
                 "--out", str(self.args.out)]
         if self.args.candidate_first:
             argv.append("--candidate-first")
+        if self.args.same_plan:
+            argv.append("--same-plan")
         with (patch.object(pair, "verify_source", return_value=(self.meta, self.source)),
               patch.object(sys, "orig_argv", argv),
               patch.object(pair.platform, "platform", return_value="Windows"),
@@ -140,6 +142,18 @@ class LtPairTests(unittest.TestCase):
               redirect_stdout(StringIO())):
             self.assertEqual(pair.run(args), code)
         return json.loads((out / "report.json").read_bytes())
+
+    def test_same_plan_rejects_tile_change(self):
+        self.args.same_plan = True
+        report = self.execute(1)
+        self.assertIn("cuBLASLt plan", str(report["errors"]))
+
+    def test_same_plan_reaudit(self):
+        self.args.same_plan = True
+        with patch.object(pair, "PLANS", dict.fromkeys(pair.ROLES, pair.BASE)):
+            self.execute(0)
+        report = self.replay(self.root / "offline")
+        self.assertEqual(report["config"]["gemm_plans"], dict.fromkeys(pair.ROLES, pair.BASE))
 
     def test_offline_reaudit_reconstructs_two_first_rows_without_writes(self):
         self.args.candidate_first = True

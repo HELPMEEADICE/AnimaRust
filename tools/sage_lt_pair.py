@@ -1,4 +1,4 @@
-"""Serial CUDA vs CUDA comparison for the SM89 cuBLASLt MLP experiment.
+"""Serial CUDA comparison for SM89, with tile 19 or unchanged cuBLASLt plans.
 
 Run with the Forge interpreter -I -B. The Forge capture is authenticated on
 CPU. Only the native CLIs generate images, each from its own seeded RNG.
@@ -56,7 +56,8 @@ def configure(args, *, archived=None):
              cold=3, warmup=3, hot=10, files=meta["models"], attention="sage", memory="high",
              precision="auto", dit_precision=None, text_precision=None, vae_precision=None,
              rng="CPU", noise=None, lora=[], serial_cfg=False, solver=a["sampler"], paired_requests=True,
-             gemm_plans=PLANS, **{k: a[k] for k in ("scheduler", "prompt", "negative", "seed",
+             gemm_plans=dict.fromkeys(ROLES, BASE) if args.same_plan else PLANS,
+             **{k: a[k] for k in ("scheduler", "prompt", "negative", "seed",
                                                    "width", "height", "steps", "cfg", "shift")})
     if archived is None:
         c.update(driver_argv=list(sys.orig_argv), python=sys.version, system=platform.platform())
@@ -106,11 +107,11 @@ def read_process(c, folder, role, launch, count, previous_end, cwd):
     return proc
 
 
-def validate_job(job, meta, role, seed, index):
+def validate_job(job, meta, expected_plan, seed, index):
     sage.check_cli(job, meta, 28, large=True)
     exact("seed", job["seed"], seed)
     exact("condition cache hits", job["condition_cache_hits"], 2 if index else 0)
-    exact("cuBLASLt plan", job["precision"]["gemm_plan"], PLANS[role])
+    exact("cuBLASLt plan", job["precision"]["gemm_plan"], expected_plan)
     exact("no adapters", [job["loras"], job["merge_lora"], job["merged_matrices"]], [[], False, 0])
     if (job["png_s"] is None) != bool(index) or not 0 < job["request_rgb_s"] <= job["inference_s"]:
         raise ValueError("Unexpected PNG or prepared request timing")
@@ -177,7 +178,7 @@ def audit(c, meta, out, errors, *, archived_cwd=None):
             pair = pairs.setdefault((launch, i), dict(key, errors=[]))
             try:
                 job = jobs[i]
-                info = validate_job(job, meta, role, key["seed"], i)
+                info = validate_job(job, meta, c["gemm_plans"][role], key["seed"], i)
                 if identity is None:
                     identity = info
                 exact("non-timing CLI metadata", info, identity)
@@ -335,11 +336,13 @@ def parse_args(argv=None, *, cwd=None):
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--audit-existing", type=Path, help="Read-only CPU re-audit of a previous run in place")
     parser.add_argument("--candidate-first", action="store_true", help="Reverse the initial order for a second run")
+    parser.add_argument("--same-plan", action="store_true",
+                        help="Require the baseline cuBLASLt plan in both binaries for non-GEMM experiments")
     args = parser.parse_args(argv)
     live = (args.baseline, args.candidate, args.reference)
     if args.audit_existing is None and not all(live):
         parser.error("A live run requires --baseline, --candidate and --reference")
-    if args.audit_existing is not None and (any(live) or args.candidate_first):
+    if args.audit_existing is not None and (any(live) or args.candidate_first or args.same_plan):
         parser.error("--audit-existing accepts only --out and reads the original settings")
     cwd = cwd or Path.cwd()
     for key in (*ROLES, "reference", "out", "audit_existing"):
