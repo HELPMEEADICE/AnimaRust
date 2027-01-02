@@ -1,5 +1,17 @@
 # AnimaRust 开发接续记录
 
+## 2027-01-02 17:39 串行实卡队列
+
+K 盘根仓库为 main `1181f65`，无推送。A88 解压后的十组检查通过，见[独立包检查](docs/release-a88.md)。768² BF16 同一 latent 另以方图规则复核 88 项解码及 29 项归一化回放，全等。A82 1024² 首轮候选 8.7585 秒，基准 8.5790 秒，10 次均退化。两种尺寸总计 32 对 RGB 一致。等待反序结果再判断。
+
+以下进程按顺序等前一个退出，不可重复启动。工作目录固定在 K 盘。先用 `$r="$PWD/artifacts/a81"; Get-Process -Id 27624,1256,33436,23628 -ErrorAction SilentlyContinue` 检查进程，再用 `Get-Content "$r/run88.log","$r/gate89.log","$r/recheck88.log","$r/reverse82.log","$r/qa90.log" -Tail 5 -ErrorAction SilentlyContinue`。
+
+1. 27624 在分离工作树 `.local/a84-main` 的 `2c5ef84` 上运行 `run88.py`。FP16 二十条、Precise 二十条、四个大尺寸全部通过。40 层稠密矩阵运行中，随后是 LoRA、28 层和文本 LoRA。最后用 `tools/release_matrix.py $r --build 88` 核对，结果看 `lock88.json`。
+2. 1256 等待上一步，以 `.local/a89` 的 `de0fa5c` 和 `target/a89` 运行 `gate89.py`。先用 `recheck88.ps1` 补跑 A88 的 INT8 三求解器和独立剖析，再验证 A89 的算子、固定首块及预测、剖析、五组 Sage 整网和正反序计时。不能以编译通过代替实卡。A89 的编译、fmt、Clippy、80 项非忽略测试通过。
+3. 33436 等待 A89 完成后调用 `reverse82.ps1`，从 `.local/vk-a82` 的 `2d07751` 反向执行 Vulkan 1024²、768² 对照，输出 `pair82c`。首次有效记录为 `pair82b`。
+4. 23628 等待反序测试，再调用 `qa90.ps1` 验证 `.local/a90` 的 `71b7ad9`，独立 `target/a90`。新实验仅在 Sage 编码结束后驱逐文本权重，保留两个条件。80 项非忽略 Rust 和 194 项 Python 测试通过。实卡要求换词、重载、取消、LoRA、显存、1024² 和正反序计时，另有 `switch90b-forward`、`switch90b-reverse` 测量真实换词成本。
+5. 17:39 时 K 盘余约 22 GiB，监控后续写入。不得将临时文件转移到其他盘。若容量不足，先核实已结束编译的独立 scratch 目录，保留原始轨迹、失败日志、参考、二进制、打包文件和已登记工作树。A89、A90 均为非默认实验分支。
+
 ## 2027-01-02 17:20 A87 矩阵与 A88 本地打包
 
 主线已返回 K 盘根目录，`6c441a0` 合入 A86 显式 W8A8，`2c5ef84` 增加解压时的独立 W8A8 核验。四份 A88 ZIP 位于 `artifacts/a81/packages-a88`。只完成构建期离线检查，待独立实卡和完整矩阵。合入时 fmt、Clippy、Rust 80 项及 Python 189 项通过。主线工作目录用 `$env:CARGO_TARGET_DIR="$PWD/target/a86-isolated"`。原工作树 `.local/a84-main` 已干净地分离并固定在 `2c5ef84`，供 A88 调用冻结脚本。
