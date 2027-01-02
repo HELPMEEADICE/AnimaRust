@@ -7,3 +7,5 @@
 *.py text eol=lf
 *.toml text eol=lf
 *.csv text eol=lf
+# Historical acceptance pins the byte digest including the final CRLF.
+tools/fp16-flow.json -text whitespace=cr-at-eol
