@@ -1,5 +1,7 @@
 # AnimaRust
 
+[A88 Windows 开发包](docs/release-a88.md)含显式 W8A8。已通过解压审计与十组实卡检查，包括原有四组 Precise、四组稠密 Auto 和两组独立 INT8。
+
 [A87 独立开发包](docs/release-a87.md)已通过解压和设备检查。实测 1024²、12 步 DPM++ 2M 的热请求中位耗时为 Forge 3.292 秒、CUDA 3.166 秒，原生整卡采样峰值更高。[同机对照](docs/sage-stores.md)列出计时与显存范围。
 
 源码支持显式 [SM89 ConvRot256 W8A8](docs/convrot-block.md)，仅限 2.9B INT8、512²、合批 CFG、无 LoRA，需指定 `--precision auto --attention sage-int8 --memory high`。三组整网共 225 个节点逐字节一致。默认 INT8 仍走 W8A16。A87 开发包不含此实验。

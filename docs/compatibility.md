@@ -1,5 +1,7 @@
 # v0.1.0 验收矩阵
 
+[A88](release-a88.md) 在 SM89 上通过双端、CUDA-only、Vulkan-only 解压检查。仅两个含 CUDA 的程序支持显式 Sage INT8。
+
 A81 在 SM89 验证了标准版、2.9B、社区 40 层、单个与多个 LoRA、四种大图的原有 Auto 范围。Linux x86_64 与 AArch64 完成工作区 cargo check，运行与驱动兼容性仍未验证。
 
 2027-01-02，`native_models` 复核 2.9B INT8 实模的全部 40 块，每块 16 个矩阵的组长为 256，原始数据和行比例长度符合形状。该项只验证加载。默认整网 INT8 使用 W8A16。显式 [W8A8](convrot-block.md) 通过 SM89、512²、合批 CFG、无 LoRA 的三种整网对照。该路线不适用于 Vulkan、SM75 或任意 INT8 文件。

@@ -1,5 +1,7 @@
 # AnimaRust 开发约定
 
+- 从 A88 起，使用 `tools/check-package.ps1` 时在原有四组 Precise 和四组稠密 Auto 检查之外，另传 `-SageInt8Reference` 指向独立的 A86 40 层 W8A8 参考，核对双端与 CUDA-only 两组各 67 项。新工作树保留 `tools/fp16-flow.json` 的历史字节，不做换行格式化。
+
 - 显式 `--precision auto --attention sage-int8 --memory high` 只覆盖 SM89 的 40 层 ConvRot256、512²、合批 CFG、无 LoRA。保持默认 W8A16 回退。固定双分支用 `check_convrot`，整网用 `mixed_matrix.py --devices cuda --sage-int8`，生成期间禁止回填诊断输入。单独复验 `convrot_cache` 和 `precision_bench.py --paired-requests --attention sage-int8 --memory high`。
 
 - 本机开发文件、临时目录、编译与实验缓存均放 K 盘，外盘已有 Forge、权重和参考只读。旧 X 盘工作树缺失时保留 Git 登记。发行矩阵各组内拒绝链接、重解析点及额外张量。大图 Vulkan 反向复验用 `tools/vk_epilogue_pair.py --candidate-first`，仅有 A55 时显式提供 `--a55`，仍校验 A70 与 A70b 的全部对应摘要。
