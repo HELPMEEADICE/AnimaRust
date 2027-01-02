@@ -1,5 +1,13 @@
 # AnimaRust 开发接续记录
 
+## 2027-01-02 21:08 显存、条件转换与 Wan 解码
+
+主线 `6429104`，实验都未并入主线。A95 在 1024² 的两轮热解码分别快 9.62% 和 8.43%，连续进程整卡峰值少 961、962 MiB，热请求略快。512² 换词慢 0.56% 和 1.00%，故不启用。见[精度和时长](docs/sage-text-memory.md)及配对统计。A96 `2b24ed5` 原位排布七项行数、两种固定逐层对照和八轮共 256 次固定解码全等。相对默认实现，1024² 热解码快 17.23% 和 18.68%，相对仅关闭重排的对照快 9.76% 和 10.18%，见[完整报告](docs/vae-tiles.md)。九条标准与四条大图逐项通过。尚待 40 层及 LoRA、缓存和完整请求配对。
+
+先执行 `$r="$PWD/artifacts/a81"; Get-Process -Id 30556,32056,34272 -ErrorAction SilentlyContinue; Get-Content "$r/check96.log","$r/gpu96.log","$r/check97.log","$r/gpu97.log","$r/check98.log","$r/gpu98.log" -Tail 6 -ErrorAction SilentlyContinue`。上述三个进程严格串行，下一组等待前组完成且末项计时明确成功。对应 GPU 脚本是 `$r/vae96.py`、`$r/vae97.py`、`$r/vae98.py`。下一步按下节的 recheck-switch 命令复核未生成额外 CSV 的已完成组，另读 `vae编号-timing-{forward,reverse}/deltas.csv` 和 `report.json`。主工作树 K 盘下的 `.local/a编号` 分别使用根目录 `target/a编号`。禁止在 GPU 配对期间构建，禁止并发启动其他 GPU 实验。
+
+A97 分支 `experiment/a97-device-condition` 基于 A95 的 `3c15ff7`，未提交七份改动。保留原版 VAE 空间注意力，改为同一 CUDA 流在设备上检查并按负、正顺序打包两路 FP32 条件，回读一个状态字。A98 分支 `experiment/a98-wan-only` 基于 `3f381df`，未提交仅 VAE 的 `experimental-wan` 实验和配对工具。仅在 VAE 会话缓存 BF16 计划，组合向量化、原位残差和 QKV 重排，保留文本与 DiT 原路径。两组最初编译分别发现新测试闭包生命周期、诊断卷积调用漏传可选残差，已修复并保留失败日志。两个配置的编译、格式、静态检查、常规测试及工具测试已通过，查 `compile97b.log`、`compile98b.log`。分别待实卡验证后提交。
+
 ## 2027-01-02 20:36 固定解码配对与 GPU 队列
 
 主线 `b42fe67` 新增[配对工具](docs/benchmark.md)，通过 fmt、clippy、80 项工作区测试、1 项示例位比较测试与 3 项离线工具测试，五组独立参考来源检查通过。历史 A95 的两组固定解码文件经新工具逐字核验。A94 的计划复用实卡和冷热结果见 [VAE 记录](docs/vae-tiles.md)，三种条件在反序时都未证明端到端保速。
