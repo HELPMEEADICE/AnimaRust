@@ -1,5 +1,7 @@
 # 性能与资源
 
+[A88 独立 INT8 剖析](release-a88.md)中第二张图 5840 个 ConvRot256 投影区间共 951.83 ms。MLP 两个投影共 448.57 ms。时间包含量化和还原，不能当作纯整数 GEMM 耗时。
+
 [同机 Forge Neo 与 A81](sage-stores.md)的 1024² 热请求中位耗时比为 0.96187，冷请求比值较高，整卡峰值增加 2268 MiB。
 
 [A86 INT8 配对](convrot-block.md) 在 512²、12 步 DPM++ 2M 下热请求中位数为 Forge 1.420 秒、CUDA 1.211 秒。连续进程整卡峰值增加 946 MiB。
