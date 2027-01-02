@@ -921,11 +921,15 @@ fn pack_conditions(
 }
 
 impl Pipeline {
-    fn begin_image(&mut self, width: usize, height: usize) -> Result<Grid> {
-        self.block.capture.stage("sage.condition");
+    fn clear_request(&mut self) {
         self.block.cross_kv.fill_with(|| None);
         self.condition = None;
         self.step = 0;
+    }
+
+    fn begin_image(&mut self, width: usize, height: usize) -> Result<Grid> {
+        self.block.capture.stage("sage.condition");
+        self.clear_request();
         let grid = Grid::checked(width, height)?;
         ensure!(
             self.block.int8.is_none() || grid == Grid::REFERENCE,
@@ -950,10 +954,22 @@ impl Pipeline {
 impl anima_tensor::SagePipeline<Rc<crate::Allocation>> for Pipeline {
     fn replace_merged(&mut self, weights: anima_tensor::MergedDit) {
         self.block.cache.get_mut().clear();
-        self.block.cross_kv.fill_with(|| None);
-        self.condition = None;
-        self.step = 0;
+        self.clear_request();
         self.block.merged = weights;
+    }
+    fn finish_denoise(&mut self) -> Option<u64> {
+        if !cfg!(feature = "experimental-sage-memory")
+            || self.block.int8.is_some()
+            || self.condition.is_none()
+        {
+            return None;
+        }
+        // Cross KV and packed BF16 conditions belong to this request only.
+        // On error the owning stream also orders drops after pending kernels.
+        // The engine retains both FP32 prompt entries for the next request.
+        let prior = self.resident_bytes();
+        self.clear_request();
+        Some(prior)
     }
     fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()> {
         self.prepare_image(positive, negative, 512, 512)

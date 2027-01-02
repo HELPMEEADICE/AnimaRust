@@ -208,6 +208,20 @@ fn sage_cache() -> Result<()> {
     ensure!(switched.1 == first.1, "resident bytes changed after B");
     ensure!(draw(&mut engine, &a)? == first, "A drifted after B");
 
+    #[cfg(feature = "experimental-sage-memory")]
+    {
+        // A warm image has decoder weights resident throughout sampling.
+        // Two packed branches, plus one INT8 K, FP8 V and both FP32 scale
+        // tensors per layer must count at the peak but not after decoding.
+        let warm = engine.generate(&a, |_, _| true)?;
+        let kv = 2 * 32 * 512 * 128 + 4 * (32 * 512 / 16 + 32 * 128);
+        let released = 2 * 512 * 1024 * 2 + 28 * kv;
+        ensure!(warm.stats.peak >= warm.stats.live + released);
+        ensure!(warm.rgb == first.0 && engine.condition_cache_hits() == 2);
+        engine.trim()?;
+        ensure!(engine.memory().0 == first.1);
+    }
+
     // Cancel only after all cross-attention layers have seen B.
     let mut steps = Vec::new();
     let cancelled = engine.generate(&b, |done, total| {

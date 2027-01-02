@@ -703,6 +703,11 @@ impl<B: Backend> Engine<B> {
         progress: impl FnMut(usize, usize) -> bool,
     ) -> Result<Image> {
         let result = self.generate_image(req, progress);
+        if result.is_err()
+            && let Some(sage) = &mut self.sage
+        {
+            sage.finish_denoise();
+        }
         // Close the hint on every Result path. Counts from a partial image
         // (including a failed final trace write) never enter the report.
         self.vulkan_image
@@ -907,6 +912,11 @@ impl<B: Backend> Engine<B> {
             clean,
         )?;
         drop(standard);
+        let denoise_peak = self
+            .sage
+            .as_deref_mut()
+            .and_then(SagePipeline::finish_denoise)
+            .map_or(0, |prior| net.gpu.memory().1.saturating_add(prior));
         let denoise = start.elapsed();
         if self.memory == Memory::Normal {
             net.clear_cache();
@@ -938,7 +948,7 @@ impl<B: Backend> Engine<B> {
                 denoise,
                 decode,
                 live,
-                peak,
+                peak: peak.max(denoise_peak),
             },
         })
     }
