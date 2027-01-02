@@ -1,8 +1,16 @@
 # AnimaRust 开发接续记录
 
+## 2027-01-02 17:20 A87 矩阵与 A88 本地打包
+
+主线已返回 K 盘根目录，`6c441a0` 合入 A86 显式 W8A8，`2c5ef84` 增加解压时的独立 W8A8 核验。四份 A88 ZIP 位于 `artifacts/a81/packages-a88`。只完成构建期离线检查，待独立实卡和完整矩阵。合入时 fmt、Clippy、Rust 80 项及 Python 189 项通过。主线工作目录用 `$env:CARGO_TARGET_DIR="$PWD/target/a86-isolated"`。原工作树 `.local/a84-main` 已干净地分离并固定在 `2c5ef84`，供 A88 调用冻结脚本。
+
+- [A87](docs/release-a87.md) 的 `lock87b.json` 通过，65 条、3823 节点、884 步、4243 份历史张量、65 份 PNG、9 份 CSV。FP16、Precise 的独立 VAE 完成。默认 BF16 512² 解码 88 项与归一化回放 29 项全等。768² 首次误用矩形专用参数被拒，使用保留的方图原生轨迹复核，不覆盖原日志。
+- `.local/vk-a82` 保留 `2d07751`。A82 768² 同卡配对通过，热请求 3.86830 对 3.86468 秒，6/10 次候选更快。1024² 尚在运行。A89 在 `.local/a89` 的 `experiment/a89-gate-ada`，起点 `2c5ef84`，未提交试验仅以 Cargo feature `anima-cuda/experimental-gate-ada` 启用。待实卡，不作默认修改。
+- 以下是当时的串行队列，勿重启。先执行 `$r="$PWD/artifacts/a81"; Get-Process -Id 21008,41864,27624,37520 -ErrorAction SilentlyContinue` 和 `Get-Content "$r/next82.log","$r/check88.log","$r/run88.log","$r/vae87-square.log","$r/build89.log" -Tail 4 -ErrorAction SilentlyContinue`。21008 负责 A82，41864 接手 A88 解压及 INT8，27624 随后从分离工作树运行 `run88.py`，不重新采集参考。37520 在 A82 退出后执行 CPU 端方图核验和 A89 的独立 target 编译及常规测试。等所有 GPU 进程退出后，才可在 A89 工作树开始 `cargo test -p anima-cuda --features experimental-gate-ada gate_ada_rounding_and_cfg_offsets -- --ignored --test-threads 1` 和 `& "$r/probe89.exe" "$ref/bf16-block-01" --block`。
+
 ## 2027-01-02 A88 集成检查点
 
-根目录从主线 `10033ac` 建立 `integration/a88-convrot`，待合入 `experiment/a86-w8a8` 的 `2f13ab7`。主线在 `.local/a84-main`，Vulkan 网格在 `.local/vk-a82` 的 `2d07751`。仅使用 K 盘写入，缺失的十个登记工作树保持原样。根目录 target 为 `target/a86-isolated`。原参考与 Forge 只读。
+根目录从主线 `10033ac` 建立 `integration/a88-convrot`，准备合入 `experiment/a86-w8a8` 的 `2f13ab7`。主线在 `.local/a84-main`，Vulkan 网格在 `.local/vk-a82` 的 `2d07751`。仅使用 K 盘写入，缺失的十个登记工作树保持原样。根目录 target 为 `target/a86-isolated`。原参考与 Forge 只读。
 
 - [A86](docs/convrot-block.md) 的原生探针复现全部 16 个投影，CUDA 全网核对 225 个节点、60 份 latent 和 30 次独立抽取。连续生成和拒绝后的缓存恢复通过。16 对 Forge 同条件计时和 RGB 核对无误，热中位比 0.85290，连续进程整卡多 946 MiB。仅显式 W8A8，无默认更改。
 - A87 的独立参考首轮 FP16 采集命令多传了固定的 CFG 参数。失败输出保留为 `mp-matrix-a87-zip-failed-cfg`。改为核对历史 CFG 等于 4，按原值重新独立生成全部十份参考。原始九组复核在 `lock87.json`。新结果核对 `lock87b.json`。A82 首次配对同样因 Git 自动换行破坏阈值文件哈希而在计时前退出。主线 `870c080` 将原始字节直接入库，八项清单单测通过。阈值未变。
