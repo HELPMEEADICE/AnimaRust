@@ -44,16 +44,15 @@ class LtPairTests(unittest.TestCase):
         self.launches = []
         self.corrupt = False
 
-    @staticmethod
-    def picture(i):
-        image = Image.new("RGB", (1024, 1024))
+    def picture(self, i):
+        image = Image.new("RGB", (self.meta["args"]["width"], self.meta["args"]["height"]))
         image.putpixel((2, 3), (57, 21, i))
         return image
 
     def job(self, role, i, started):
         plan = dict(mode="auto", sage=True, accelerated_bf16=True, dit_blocks=28, dit="bf16", residual="bf16",
                     source_text_weights=True, text="fp32-dense", sampler="fp32", quantized=False,
-                    resolution=[1024, 1024], condition_rows=512, fallback=None, gemm_plan=pair.PLANS[role],
+                    resolution=self.source["resolution"], condition_rows=512, fallback=None, gemm_plan=pair.PLANS[role],
                     attention="SageAttention SM89 INT8 E4M3FN", gemm="cuBLASLt BF16 FP32",
                     vae="BF16 FP32", vae_attention="BF16 FP32")
         t = (4 if i == 0 else 1) * (1.0 if role == "baseline" else .9)
@@ -70,7 +69,8 @@ class LtPairTests(unittest.TestCase):
         self.assertEqual(argv[:2], [str(getattr(self.args, role)), "benchmark"])
         self.assertFalse({"--noise", "--reference", "--nv-rng", "--lora"} & set(argv))
         flags = dict(zip(argv[2::2], argv[3::2], strict=True))
-        for key, value in dict(backend="cuda", device=0, width=1024, height=1024, seed=1234, cfg=4.,
+        w, h = self.source["resolution"]
+        for key, value in dict(backend="cuda", device=0, width=w, height=h, seed=1234, cfg=4.,
                                shift=1., steps=12, precision="auto", sampler="dpmpp-2m", scheduler="normal",
                                memory="high", attention="sage", prompt="lake", negative="rain").items():
             self.assertEqual(flags["--" + key], str(value))
@@ -123,6 +123,8 @@ class LtPairTests(unittest.TestCase):
             argv.append("--candidate-first")
         if self.args.same_plan:
             argv.append("--same-plan")
+        if getattr(self.args, "resolution", None):
+            argv.extend(["--resolution", *map(str, self.args.resolution)])
         with (patch.object(pair, "verify_source", return_value=(self.meta, self.source)),
               patch.object(sys, "orig_argv", argv),
               patch.object(pair.platform, "platform", return_value="Windows"),
@@ -142,6 +144,30 @@ class LtPairTests(unittest.TestCase):
               redirect_stdout(StringIO())):
             self.assertEqual(pair.run(args), code)
         return json.loads((out / "report.json").read_bytes())
+
+    def test_same_plan_rectangle_reaudit(self):
+        self.args.same_plan = True
+        self.args.resolution = [832, 1216]
+        self.meta["args"].update(width=832, height=1216)
+        self.source.update(resolution=[832, 1216],
+                           rgb_sha256=hashlib.sha256(self.picture(0).tobytes()).hexdigest())
+        with patch.object(pair, "PLANS", dict.fromkeys(pair.ROLES, pair.BASE)):
+            self.execute(0)
+        report = self.replay(self.root / "offline")
+        self.assertEqual(report["config"]["source"]["resolution"], [832, 1216])
+
+    def test_wrong_orientation_and_shape_specific_tile(self):
+        self.args.resolution = [1216, 832]
+        self.source.update(resolution=[832, 1216])
+        with patch.object(pair, "verify_source", return_value=(self.meta, self.source)):
+            with self.assertRaisesRegex(ValueError, "identical Lt plans"):
+                pair.configure(self.args)
+            self.args.same_plan = True
+            with self.assertRaisesRegex(ValueError, "1216x832"):
+                pair.configure(self.args)
+            self.source.update(resolution=self.args.resolution)
+            with self.assertRaisesRegex(ValueError, "request geometry"):
+                pair.configure(self.args)
 
     def test_same_plan_rejects_tile_change(self):
         self.args.same_plan = True

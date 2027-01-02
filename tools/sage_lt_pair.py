@@ -46,8 +46,12 @@ def configure(args, *, archived=None):
     if hashes["baseline"] == hashes["candidate"]:
         raise ValueError("Expected two distinct executables")
     meta, source = verify_source(ref, forge, large=True)
-    exact("1024x1024 source", source["resolution"], [1024, 1024])
+    size = tuple(getattr(args, "resolution", None) or (1024, 1024))
+    if size not in sage.LARGE_RESOLUTIONS or (size != (1024, 1024) and not args.same_plan):
+        raise ValueError("Additional large Sage sizes require identical Lt plans")
+    exact(f"{size[0]}x{size[1]} source", source["resolution"], list(size))
     a = meta["args"]
+    exact("Forge request geometry", [a["width"], a["height"]], list(size))
     gpu = bench.gpu_sample(capability=True) if archived is None else archived["gpu"]
     exact("SM89 device", [gpu["name"], gpu["compute_cap"]], [meta["gpu"], "8.9"])
     c = dict(reference=str(ref), source=source, forge=str(forge), out=str(out),
@@ -338,11 +342,13 @@ def parse_args(argv=None, *, cwd=None):
     parser.add_argument("--candidate-first", action="store_true", help="Reverse the initial order for a second run")
     parser.add_argument("--same-plan", action="store_true",
                         help="Require the baseline cuBLASLt plan in both binaries for non-GEMM experiments")
+    parser.add_argument("--resolution", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
+                        help="Exact large reference geometry. Defaults to 1024 1024.")
     args = parser.parse_args(argv)
     live = (args.baseline, args.candidate, args.reference)
     if args.audit_existing is None and not all(live):
         parser.error("A live run requires --baseline, --candidate and --reference")
-    if args.audit_existing is not None and (any(live) or args.candidate_first or args.same_plan):
+    if args.audit_existing is not None and (any(live) or args.candidate_first or args.same_plan or args.resolution):
         parser.error("--audit-existing accepts only --out and reads the original settings")
     cwd = cwd or Path.cwd()
     for key in (*ROLES, "reference", "out", "audit_existing"):

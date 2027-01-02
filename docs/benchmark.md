@@ -167,3 +167,14 @@ Vulkan 独立构建按相同的 256²、4 步和 seed 序列连续生成了 100 
 在配对命令加 `--paired-large --width 768 --height 768 --memory high --attention auto`。要求标准版 28 层、原始默认提示、首张 seed 1234、12 步 DPM++ 2M Normal、CFG 4、shift 1、无 LoRA、原生 CPU 随机流。仅接受大图参考中锁定的四种尺寸。每次首图 RGB 要额外通过独立 Forge 采样哈希，所有图按序验证随机流、时间网格、实际精度与缓存状态。默认 512² 门槛未变。
 
 A68s 在 `artifacts/mp/nvme/sage-requests-a68s-768x768` 的 16 对请求均逐字节一致。独立冷启动三次的进程至首张 PNG 墙钟中位数分别为 CUDA 7.656 秒、Forge 13.621 秒。各三张预热后十张热图从请求准备完毕至主机 RGB 的中位数分别为 1772.468、1759.071 ms，CUDA / Forge 为 1.00762。去噪各 1691.994、1687.429 ms，VAE 各 69.537、49.522 ms。连续进程整卡峰值 8692、7034 MiB。两边缓存检查和请求边界与 512² 相同，内部管理与显存策略仍有差异。
+
+## 非 GEMM 实验的尺寸配对
+
+`tools/sage_lt_pair.py` 的默认参考尺寸仍是 1024×1024。对于两边 cuBLASLt 计划相同的实验，可以显式选择 768×768、832×1216 或 1216×832。参考目录必须来自对应尺寸的默认 Forge 大图采集，工具核对受信摘要、宽高方向、实际请求与两套原生执行计划。每个输出目录必须为空且尚未创建。归档复核从原始 argv 恢复尺寸，不接受人为覆盖。
+
+```powershell
+& $py -I -B tools/sage_lt_pair.py --same-plan --resolution 768 768 --baseline $base --candidate $candidate --reference "$ref/bf16-768x768-01" --out $fresh
+& $py -I -B tools/sage_lt_pair.py --audit-existing $fresh --out $audit
+```
+
+两边各三次独立启动、三次预热和十次热请求。反向另加 `--candidate-first` 并更换输出目录。这里只计原生程序间差异，独立 Forge 用于首个种子的 RGB 对照。不能据此推断相对 Forge 的性能。
