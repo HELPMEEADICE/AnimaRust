@@ -11,6 +11,7 @@ pub struct Capabilities {
     pub packed_gemm: bool,
     pub compensated: bool,
     pub native_bf16: bool,
+    pub compact_text_bf16: bool,
     pub gemm: &'static str,
     pub dense_text: &'static str,
     pub packed_mlp: &'static str,
@@ -269,6 +270,11 @@ pub trait Backend {
         None
     }
     fn upload(&self, data: &[f32]) -> Result<Self::Buf>;
+    /// Exact BF16 source bytes for the weight operand of TextGemm or
+    /// TextBiasGemm. The backend must widen to FP32 before multiplication.
+    fn cache_text_bf16(&self, _bytes: &[u8]) -> Result<Self::Buf> {
+        anyhow::bail!("compact BF16 text cache unavailable")
+    }
     /// Static text rotary table, row-major [length, dim], cosine then sine.
     /// Devices can replace host table construction with their native math.
     fn text_rope(&self, length: usize, dim: usize, theta: f32) -> Result<Self::Buf> {

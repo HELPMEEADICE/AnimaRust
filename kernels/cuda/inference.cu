@@ -147,6 +147,16 @@ extern "C" __global__ void convrot(const float* x,float* out){
     __syncthreads();
     for(int j=i;j<256;j+=64)out[base+j]=a[j]*0.0625f;
 }
+// Preserve BF16 payloads as the most significant bits of FP32. Four
+// weights per thread, including signed zero and subnormal values.
+extern "C" __global__ void text_bf16_f32(const uint2 *src, uint4 *dst, unsigned groups) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < groups) {
+        uint2 a = src[i];
+        dst[i] = make_uint4(a.x << 16, a.x & 0xffff0000u,
+                            a.y << 16, a.y & 0xffff0000u);
+    }
+}
 // Bit-exact staged BF16 -> FP32 -> FP16 on all supported architectures.
 extern "C" __global__ void bf16_to_half(const unsigned short* x,unsigned short* y,unsigned n) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;

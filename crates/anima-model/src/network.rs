@@ -527,6 +527,13 @@ impl<B: Backend> Network<B> {
                     return self.gpu.upload(&data.to_f32_vec());
                 }
                 if self.plan.source_text_weights {
+                    if self.plan.sage
+                        && self.plan.caps.compact_text_bf16
+                        && let Some(bytes) = src.bf16_bytes(&name)?
+                        && bytes.len().is_multiple_of(8)
+                    {
+                        return self.gpu.cache_text_bf16(bytes);
+                    }
                     return self.gpu.upload(&src.f32(&name)?);
                 }
                 let mut stored = self.scratch.borrow_mut();

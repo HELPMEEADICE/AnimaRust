@@ -42,6 +42,72 @@ impl Cuda {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "experimental-bf16-text-cache")]
+    #[test]
+    #[ignore = "requires SM89 and cuBLASLt"]
+    fn compact_text_payload_and_projection() -> Result<()> {
+        let gpu = Cuda::new(0)?;
+        ensure!(gpu.capabilities().compact_text_bf16);
+        let other = Cuda::new(0)?;
+        let start = gpu.memory().0;
+        ensure!(gpu.cache_text_bf16(&[0; 6]).is_err());
+        let all: Vec<_> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        {
+            let cached = gpu.cache_text_bf16(&all)?;
+            ensure!(gpu.memory().0 == start + all.len() as u64);
+            let Data::TextBf16(src) = &cached.data else {
+                anyhow::bail!("not compact")
+            };
+            ensure!(other.expand_text(src).is_err());
+            let expanded = gpu.expand_text(src)?;
+            let host = gpu.read(&expanded, 65536)?;
+            ensure!(
+                host.iter()
+                    .enumerate()
+                    .all(|(i, v)| v.to_bits() == (i as u32) << 16)
+            );
+            ensure!(gpu.read(&cached, 1).is_err());
+            ensure!(gpu.run(Op::Silu, &[&cached], 65536).is_err());
+        }
+        ensure!(gpu.memory().0 == start);
+        let (m, n, k) = (9, 1024, 1024);
+        let data = |size: usize| -> Vec<f32> {
+            (0..size)
+                .map(|i| ((i * 79 % 2039) as f32 - 1019.0) / 503.0)
+                .collect()
+        };
+        let x = gpu.upload(&data(m * k))?;
+        let bias = gpu.upload(&data(n))?;
+        let values: Vec<_> = data(n * k).into_iter().map(half::bf16::from_f32).collect();
+        let raw: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cache = gpu.cache_text_bf16(&raw)?;
+        let wide = gpu.upload(&values.iter().map(|v| v.to_f32()).collect::<Vec<_>>())?;
+        ensure!(
+            gpu.run(Op::TextGemm { m, n: n / 2, k }, &[&x, &cache], m * n / 2)
+                .is_err()
+        );
+        for op in [Op::TextGemm { m, n, k }, Op::TextBiasGemm { m, n, k }] {
+            let project = |w: &Rc<Allocation>| -> Result<Vec<u32>> {
+                let mut args = vec![&x, w];
+                if matches!(op, Op::TextBiasGemm { .. }) {
+                    args.push(&bias);
+                }
+                let out = gpu.run(op, &args, m * n)?;
+                Ok(gpu
+                    .read(&out, m * n)?
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect())
+            };
+            let expected = project(&wide)?;
+            let live = gpu.memory().0;
+            for _ in 0..2 {
+                ensure!(project(&cache)? == expected && gpu.memory().0 == live);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires CUDA"]
     fn confined_buffers_and_projection_reuse() -> Result<()> {

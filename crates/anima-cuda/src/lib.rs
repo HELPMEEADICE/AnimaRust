@@ -42,12 +42,14 @@ pub fn devices() -> Result<Vec<String>> {
 enum Data {
     Float(CudaSlice<f32>),
     Half(CudaSlice<f16>),
+    TextBf16(CudaSlice<u8>),
 }
 impl Data {
     fn spec(&self) -> (usize, bool) {
         match self {
             Self::Float(x) => (x.len(), false),
             Self::Half(x) => (x.len(), true),
+            Self::TextBf16(x) => (x.len() / 2, true),
         }
     }
     fn bytes(&self) -> u64 {
@@ -188,6 +190,32 @@ impl Cuda {
         );
         Ok(())
     }
+    fn expand_text(&self, raw: &CudaSlice<u8>) -> Result<Rc<Allocation>> {
+        let groups = raw.len() / 8;
+        ensure!(
+            Arc::ptr_eq(raw.stream(), &self.stream)
+                && raw.len().is_multiple_of(8)
+                && (1..=u32::MAX as usize / 8).contains(&groups),
+            "invalid compact text allocation"
+        );
+        let kernel = self.module.load_function("text_bf16_f32")?;
+        let _event = self.measure("text.bf16_to_f32", None, 0)?;
+        // SAFETY: full CUDA allocations align to uint2 and uint4. A guarded
+        // thread reads eight bytes and writes all four FP32 words per group.
+        // The byte bound keeps group and element counts in range. No consumer
+        // can read the output before launch success. Expansion, BLAS and both
+        // allocation releases are ordered on this engine's private stream.
+        unsafe {
+            let mut dst = self.stream_alloc::<f32>(groups * 4)?;
+            self.stream
+                .launch_builder(&kernel)
+                .arg(raw)
+                .arg(&mut dst)
+                .arg(&(groups as u32))
+                .launch(LaunchConfig::for_num_elems(groups as u32))?;
+            Ok(self.track(Data::Float(dst)))
+        }
+    }
     fn gemm(
         &self,
         x: &CudaSlice<f32>,
@@ -285,6 +313,8 @@ impl Backend for Cuda {
             packed_gemm: true,
             compensated: mma,
             native_bf16: self.stream.context().compute_capability().ok() == Some((8, 9)),
+            compact_text_bf16: cfg!(feature = "experimental-bf16-text-cache")
+                && self.stream.context().compute_capability().ok() == Some((8, 9)),
             gemm: "cuBLAS GemmEx FP16 x FP16 -> FP32, mixed 2048x2048 at M=384/768/1536 uses cuBLASLt without split workspace",
             dense_text: if mma {
                 "cuBLAS SGEMM and cuBLASLt FP32 bias epilogue (1 MiB), compensated causal GQA at >=131072 query elements (D=128)"
@@ -470,6 +500,17 @@ impl Backend for Cuda {
         let _event = self.measure("upload", None, size_of_val(data) as u64)?;
         Ok(self.track(Data::Float(self.stream.clone_htod(data)?)))
     }
+    fn cache_text_bf16(&self, bytes: &[u8]) -> Result<Self::Buf> {
+        ensure!(
+            cfg!(feature = "experimental-bf16-text-cache")
+                && !bytes.is_empty()
+                && bytes.len().is_multiple_of(8)
+                && bytes.len() <= u32::MAX as usize,
+            "invalid BF16 text cache request"
+        );
+        let _event = self.measure("text.bf16_upload", None, bytes.len() as u64)?;
+        Ok(self.track(Data::TextBf16(self.stream.clone_htod(bytes)?)))
+    }
     fn weight(&self, data: &[f16]) -> Result<Self::Buf> {
         let _event = self.measure("weight", None, size_of_val(data) as u64)?;
         Ok(self.track(Data::Half(self.stream.clone_htod(data)?)))
@@ -524,9 +565,32 @@ impl Backend for Cuda {
     }
     fn run(&self, op: Op, args: &[&Self::Buf], len: usize) -> Result<Self::Buf> {
         use Op::*;
-        for b in args {
+        for (index, b) in args.iter().enumerate() {
             self.check(b)?;
+            if matches!(&b.data, Data::TextBf16(_)) {
+                ensure!(
+                    index == 1 && matches!(op, TextGemm { .. } | TextBiasGemm { .. }),
+                    "BF16 source is only a text matrix"
+                );
+            }
         }
+        let expanded;
+        let mut operands;
+        let args = if let Some(Data::TextBf16(raw)) = args.get(1).map(|a| &a.data) {
+            let (TextGemm { n, k, .. } | TextBiasGemm { n, k, .. }) = op else {
+                unreachable!()
+            };
+            ensure!(
+                n.checked_mul(k) == Some(raw.len() / 2),
+                "wrong BF16 text shape"
+            );
+            expanded = self.expand_text(raw)?;
+            operands = args.to_vec();
+            operands[1] = &expanded;
+            operands.as_slice()
+        } else {
+            args
+        };
         op.validate(&args.iter().map(|b| b.data.spec()).collect::<Vec<_>>(), len)?;
         // Measured split-K changes Q, K, V and output projection rounding
         // at these heights. Other dense shapes keep GemmEx and its cache.

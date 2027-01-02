@@ -167,6 +167,11 @@ impl Plan {
                 "memory_accounting": "Backend tracked live and peak plus current Sage resident bytes. Includes one 32 MiB Lt workspace shared by DiT and VAE. Excludes transient Sage activations and kernel allocation peaks.",
                 "differences": "SM89 BF16. Convolution and SDPA equivalence verified only for the tested driver, weights, shapes and requests."
             });
+            if c.compact_text_bf16 {
+                report["text_weight_cache"] =
+                    "retain aligned BF16 source matrices, widen on GPU before FP32 text GEMM"
+                        .into();
+            }
             if self.quantized {
                 report["quantized"] = true.into();
                 report["quantization"] =
