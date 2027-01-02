@@ -20,6 +20,17 @@ use std::{
     sync::Arc,
 };
 
+fn tile_lanes(words: usize, width: usize) -> usize {
+    if cfg!(feature = "experimental-vae-tiles")
+        && words.is_multiple_of(256 * 8)
+        && width.is_multiple_of(8)
+    {
+        8
+    } else {
+        1
+    }
+}
+
 const MEAN: [f32; 16] = [
     -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134, -0.0715, 0.5517,
     -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
@@ -334,7 +345,7 @@ impl Decoder {
     }
 
     fn conv(&mut self, x: &Buf, prefix: &str, grid: Grid, up: bool) -> Result<Buf> {
-        self.conv_with_stripe(x, prefix, grid, up, None)
+        self.conv_with_stripe(x, prefix, grid, up, None, None)
     }
 
     // Only the fixed-input probe supplies a channel order. Its spatial
@@ -346,6 +357,7 @@ impl Decoder {
         grid: Grid,
         up: bool,
         override_stripe: Option<usize>,
+        skip: Option<Buf>,
     ) -> Result<Buf> {
         ensure!(
             (1..=1216).contains(&grid.width)
@@ -443,7 +455,29 @@ impl Decoder {
             None
         };
         let bias = self.vector(&format!("{prefix}.bias"), n)?;
-        let mut y = self.stream.alloc_zeros::<u16>(pixels * n)?;
+        let fused = skip.is_some();
+        let mut y = if let Some(skip) = skip {
+            ensure!(
+                cfg!(feature = "experimental-vae-skip")
+                    && !up
+                    && r == 3
+                    && prefix.ends_with(".residual.6")
+                    && matches!(n, 96 | 192 | 384)
+                    && c == n
+                    && skip.len() == pixels * n
+                    && Arc::ptr_eq(skip.stream(), &self.stream),
+                "invalid in-place Wan shortcut"
+            );
+            skip
+        } else if cfg!(feature = "experimental-vae-tiles") && c != 16 && n != 3 {
+            // SAFETY: only the tiled path uses this allocation. Disjoint bias
+            // launches initialize [0,pixels*n) on this stream before any dump
+            // or consumer. On failure the unwritten suffix is dropped unread.
+            // CUDA owns the aligned buffer and orders its release after writes.
+            unsafe { self.stream.alloc::<u16>(pixels * n)? }
+        } else {
+            self.stream.alloc_zeros::<u16>(pixels * n)?
+        };
         if !up && (c, r, n) == (16, 3, 384) {
             let fixed = (grid.width, grid.height) == (64, 64);
             let kernel = self.ops.load_function(if fixed {
@@ -507,8 +541,19 @@ impl Decoder {
             self.dump(prefix, output, &y, false)?;
             return Ok(y);
         }
+        let mut post = if fused && self.trace.as_ref().is_some_and(|t| t.selected(prefix)) {
+            Some(self.stream.alloc_zeros::<u16>(pixels * n)?)
+        } else {
+            None
+        };
         let column = self.ops.load_function("col_b")?;
         let finish = self.ops.load_function("bias_b")?;
+        let wide = cfg!(feature = "experimental-vae-tiles")
+            .then(|| {
+                self.ops
+                    .load_function(if fused { "bias_skip8_b" } else { "bias8_b" })
+            })
+            .transpose()?;
         let mut col: Option<Buf> = None;
         let mut first = 0;
         while first < pixels {
@@ -530,7 +575,14 @@ impl Decoder {
             };
             ensure!((rows * n).is_multiple_of(256), "unaligned Wan bias tile");
             if r == 3 && col.as_ref().is_none_or(|buf| buf.len() != m * k) {
-                col = Some(self.stream.alloc_zeros(m * k)?);
+                col = Some(if cfg!(feature = "experimental-vae-tiles") && rows == m {
+                    // SAFETY: col_b writes all m*k words including zero taps
+                    // before Lt reads this aligned allocation on the same
+                    // stream. Failure drops it unread in stream order.
+                    unsafe { self.stream.alloc::<u16>(m * k)? }
+                } else {
+                    self.stream.alloc_zeros(m * k)?
+                });
             }
             let slice;
             let a = if let Some(ref mut dst) = col {
@@ -579,25 +631,56 @@ impl Decoder {
                 let _event = self.capture.begin(&self.stream, "cublaslt.sage.vae")?;
                 self.lt.project(a, weight, [m, n, k], Dtype::BF16, None)?
             };
-            let _event = self.capture.begin(&self.stream, "sage.vae.bias")?;
+            let _event = self.capture.begin(
+                &self.stream,
+                if fused {
+                    "sage.vae.bias_skip"
+                } else {
+                    "sage.vae.bias"
+                },
+            )?;
+            let lanes = tile_lanes(rows * n, n);
+            ensure!(!fused || lanes == 8, "unaligned fused Wan tile");
+            let kernel = if lanes == 8 {
+                wide.as_ref().context("missing vector bias")?
+            } else {
+                &finish
+            };
             // SAFETY: rows*n is a multiple of 256. The exact grid consumes
             // the first rows*n words and a length-n bias, writing the disjoint tile
             // [first,first+rows) of y. All naturally aligned buffers are
             // stream ordered through the product's last read and release.
+            // CUDA base addresses are 16-byte aligned. For eight lanes n
+            // and the store offset are multiples of eight, with no partial CTA.
+            // When fused, y owns the initialized skip. Each thread reads its
+            // own vector before replacing it. Only this ABI accepts an extra
+            // device pointer, either a disjoint full-sized stream-ordered
+            // trace buffer or a null CUdeviceptr guarded by the kernel.
             unsafe {
-                self.stream
-                    .launch_builder(&finish)
-                    .arg(&product)
+                let width = (n / lanes) as i32;
+                let offset = (first * n / lanes) as i32;
+                let mut args = self.stream.launch_builder(kernel);
+                args.arg(&product)
                     .arg(bias.as_ref())
                     .arg(&mut y)
-                    .arg(&(n as i32))
-                    .arg(&((first * n) as i32))
-                    .launch(config(rows * n / 256, 1, 1, 256))?;
+                    .arg(&width)
+                    .arg(&offset);
+                if fused {
+                    if let Some(trace) = post.as_mut() {
+                        args.arg(trace);
+                    } else {
+                        args.arg(&0u64);
+                    }
+                }
+                args.launch(config(rows * n / lanes / 256, 1, 1, 256))?;
             }
             first += rows;
         }
-        // Save the entire post-bias tensor before any subsequent in-place add.
-        self.dump(prefix, output, &y, false)?;
+        if let Some(trace) = post.as_ref() {
+            self.dump(prefix, output, trace, false)?;
+        } else if !fused {
+            self.dump(prefix, output, &y, false)?;
+        }
         Ok(y)
     }
 
@@ -673,17 +756,23 @@ impl Decoder {
                 && Arc::ptr_eq(y.stream(), &self.stream),
             "invalid VAE residual"
         );
-        let add = self.ops.load_function("residual_b")?;
+        let lanes = tile_lanes(x.len(), x.len());
+        let add = self.ops.load_function(if lanes == 8 {
+            "residual8_b"
+        } else {
+            "residual_b"
+        })?;
         let _event = self.capture.begin(&self.stream, "sage.vae.residual")?;
-        // SAFETY: one thread per aligned BF16 pair of inputs. The output
-        // overwrites the unique y element after reading it, x is distinct.
+        // SAFETY: one thread per 1 or 8 BF16 words. Both full allocations
+        // are 16-byte aligned and exactly tiled. Each thread reads its
+        // unique y segment before overwriting it, x is distinct.
         // Both allocations remain live on this stream until their last use.
         unsafe {
             self.stream
                 .launch_builder(&add)
                 .arg(x)
                 .arg(&mut y)
-                .launch(config(x.len() / 256, 1, 1, 256))?;
+                .launch(config(x.len() / lanes / 256, 1, 1, 256))?;
         }
         Ok(y)
     }
@@ -697,7 +786,19 @@ impl Decoder {
             grid.intermediate(),
             true,
         )?;
-        y = self.conv(&y, &format!("{prefix}.residual.6"), grid, false)?;
+        let last = format!("{prefix}.residual.6");
+        if cfg!(feature = "experimental-vae-skip")
+            && self
+                .model
+                .shape(&format!("{last}.weight"))
+                .and_then(|s| s.first())
+                .is_some_and(|&n| n.checked_mul(grid.pixels()) == Some(x.len()))
+        {
+            let out = self.conv_with_stripe(&y, &last, grid, false, None, Some(x))?;
+            self.dump(prefix, grid, &out, false)?;
+            return Ok(out);
+        }
+        y = self.conv(&y, &last, grid, false)?;
         let out = if x.len() != y.len() {
             let skip = self.conv(&x, &format!("{prefix}.shortcut"), grid, false)?;
             self.add(&skip, y)?
@@ -808,6 +909,115 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wan_tile_alignment() {
+        assert_eq!(tile_lanes(256, 16), 1);
+        assert_eq!(tile_lanes(6144, 3), 1);
+        assert_eq!(
+            tile_lanes(6144, 96),
+            if cfg!(feature = "experimental-vae-tiles") {
+                8
+            } else {
+                1
+            }
+        );
+    }
+
+    #[test]
+    #[ignore = "requires SM89"]
+    fn wan_vector_rounding() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        ensure!(ctx.compute_capability()? == (8, 9), "expected SM89");
+        let stream = ctx.default_stream();
+        let module = ctx.load_module(super::super::aux_ptx(true)?)?;
+        let make = |len, seed: usize| -> Result<_> {
+            let data: Vec<_> = (0..len)
+                .map(|i: usize| {
+                    bf16::from_f32(((i * seed % 1021) as f32 - 510.0) / 233.0).to_bits()
+                })
+                .collect();
+            Ok(stream.clone_htod(&data)?)
+        };
+        for width in [16, 96, 192, 384, 1152] {
+            let words = 128 * width;
+            let offset = 16 * width;
+            let size = words + 2 * offset;
+            let product = make(words, 173)?;
+            let bias = make(width, 47)?;
+            let residual = make(size, 97)?;
+            let run = |lanes, post: &str, add: &str| -> Result<_> {
+                let post = module.load_function(post)?;
+                let add = module.load_function(add)?;
+                let mut y = stream.alloc_zeros::<u16>(size)?;
+                // SAFETY: all four buffers start on CUDA allocation boundaries,
+                // both guards and the inner rows are whole vectors. The two
+                // exact grids touch only the inner region and then the whole
+                // output respectively. Copies and frees use the same stream.
+                unsafe {
+                    stream
+                        .launch_builder(&post)
+                        .arg(&product)
+                        .arg(&bias)
+                        .arg(&mut y)
+                        .arg(&((width / lanes) as i32))
+                        .arg(&((offset / lanes) as i32))
+                        .launch(config(words / lanes / 256, 1, 1, 256))?;
+                }
+                let intermediate = stream.clone_dtoh(&y)?;
+                // SAFETY: same alignment, allocation and lifetime as above.
+                // The guards together span 32*width words. Process the full
+                // buffer with 64 threads per block, without a partial block.
+                unsafe {
+                    stream
+                        .launch_builder(&add)
+                        .arg(&residual)
+                        .arg(&mut y)
+                        .launch(config(size / lanes / 64, 1, 1, 64))?;
+                }
+                Ok((intermediate, stream.clone_dtoh(&y)?))
+            };
+            let scalar = run(1, "bias_b", "residual_b")?;
+            let wide = run(8, "bias8_b", "residual8_b")?;
+            ensure!(scalar.0 == wide.0, "bias difference at width {width}");
+            ensure!(scalar.1 == wide.1, "residual difference at width {width}");
+            let fused = module.load_function("bias_skip8_b")?;
+            for record in [false, true] {
+                let mut skip = stream.clone_dtod(&residual)?;
+                let mut trace = stream.alloc_zeros::<u16>(size)?;
+                // SAFETY: aligned complete vectors, disjoint input, skip and
+                // optional trace on one stream. The offset and exact grid
+                // exclude both guards. Null suppresses all trace stores.
+                unsafe {
+                    let w = (width / 8) as i32;
+                    let pos = (offset / 8) as i32;
+                    let mut args = stream.launch_builder(&fused);
+                    args.arg(&product)
+                        .arg(&bias)
+                        .arg(&mut skip)
+                        .arg(&w)
+                        .arg(&pos);
+                    if record {
+                        args.arg(&mut trace);
+                    } else {
+                        args.arg(&0u64);
+                    }
+                    args.launch(config(words / 8 / 256, 1, 1, 256))?;
+                }
+                ensure!(
+                    stream.clone_dtoh(&skip)? == scalar.1,
+                    "fused residual mismatch {width}"
+                );
+                if record {
+                    ensure!(
+                        stream.clone_dtoh(&trace)? == scalar.0,
+                        "fused trace mismatch {width}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn wan_dynamic_tiles_and_offsets() -> Result<()> {

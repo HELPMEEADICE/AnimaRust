@@ -1,5 +1,7 @@
 # AnimaRust 开发约定
 
+- A97 使用 `anima-cli/experimental-sage-memory` 显式构建。调整显存生命周期时分别构建同一提交的基线和候选，运行 `tools/sage_text_switch.py` 正反序复核 0/2 次命中，再测 1024²。分别记录请求到 RGB、PNG、跟踪常驻量和整卡采样峰值，不能用解码收益代替整网计时。
+
 - 从 A88 起，使用 `tools/check-package.ps1` 时在原有四组 Precise 和四组稠密 Auto 检查之外，另传 `-SageInt8Reference` 指向独立的 A86 40 层 W8A8 参考，核对双端与 CUDA-only 两组各 67 项。新工作树保留 `tools/fp16-flow.json` 的历史字节，不做换行格式化。
 
 - 显式 `--precision auto --attention sage-int8 --memory high` 只覆盖 SM89 的 40 层 ConvRot256、512²、合批 CFG、无 LoRA。保持默认 W8A16 回退。固定双分支用 `check_convrot`，整网用 `mixed_matrix.py --devices cuda --sage-int8`，生成期间禁止回填诊断输入。单独复验 `convrot_cache` 和 `precision_bench.py --paired-requests --attention sage-int8 --memory high`。

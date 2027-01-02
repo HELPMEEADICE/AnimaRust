@@ -11,6 +11,7 @@ pub struct Capabilities {
     pub packed_gemm: bool,
     pub compensated: bool,
     pub native_bf16: bool,
+    pub compact_text_bf16: bool,
     pub gemm: &'static str,
     pub dense_text: &'static str,
     pub packed_mlp: &'static str,
@@ -172,12 +173,23 @@ fn sage_size_checks_both_dimensions() {
 /// prepare_image(), even when conditioning came from the text cache.
 /// The pipeline owns its device resources and never borrows host inputs
 /// beyond the call that supplied them.
-pub trait SagePipeline {
+pub trait SagePipeline<Buffer = ()> {
     /// Atomically replace all derived projection weights, including on unload.
     /// The next prediction requires prepare() with new conditioning.
     fn replace_merged(&mut self, weights: MergedDit);
     /// Two full row-major FP32 conditioning tensors in positive, negative order.
     fn prepare(&mut self, positive: &[f32], negative: &[f32]) -> Result<()>;
+    /// Try binding two device-resident FP32 conditions on the owning stream.
+    /// False requests the original host handoff. Errors must not fall back.
+    fn prepare_device(
+        &mut self,
+        _positive: &Buffer,
+        _negative: &Buffer,
+        _width: usize,
+        _height: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Bind a request geometry in output pixels. Older implementations
     /// support the original square profile only.
     fn prepare_image(
@@ -256,7 +268,7 @@ pub trait Backend {
         &self,
         _model: &anima_loader::Weights,
         _vae: &anima_loader::Weights,
-    ) -> Result<Box<dyn SagePipeline>> {
+    ) -> Result<Box<dyn SagePipeline<Self::Buf>>> {
         anyhow::bail!("this backend does not support the BF16 SageAttention pipeline")
     }
     fn device_name(&self) -> String {
@@ -269,6 +281,11 @@ pub trait Backend {
         None
     }
     fn upload(&self, data: &[f32]) -> Result<Self::Buf>;
+    /// Exact BF16 source bytes for the weight operand of TextGemm or
+    /// TextBiasGemm. The backend must widen to FP32 before multiplication.
+    fn cache_text_bf16(&self, _bytes: &[u8]) -> Result<Self::Buf> {
+        anyhow::bail!("compact BF16 text cache unavailable")
+    }
     /// Static text rotary table, row-major [length, dim], cosine then sine.
     /// Devices can replace host table construction with their native math.
     fn text_rope(&self, length: usize, dim: usize, theta: f32) -> Result<Self::Buf> {

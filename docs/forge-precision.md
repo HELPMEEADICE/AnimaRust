@@ -1,5 +1,7 @@
 # 本机 Forge Neo 的混合精度
 
+[A97](sage-text-memory.md) 沿用 BF16 Sage 参考。压缩的是原生 BF16 文本权重的常驻副本，展开后仍做 FP32 投影。双路条件在设备端执行最近偶数舍入，非有限输入失败。
+
 完整 Forge 的 Euler Uniform 由 CPU arange 先生成整数再除以步数。独立 Precise 的速度预测使用主机 linspace。两条路径不能按实数代数等价合并。
 
 [ConvRot256](convrot-block.md) 对照只取默认 Forge 的 640 个 TensorWiseINT8Layout、SM89 Sage 和合批 CFG。以原始 BF16 输入检验逐行 FP32 峰值、BF16 除法与舍入，整数累加结束依次乘激活与权重比例。显式 FP16 数据不能替代此参考。

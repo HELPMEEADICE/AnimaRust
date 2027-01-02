@@ -1,5 +1,7 @@
 # v0.1.0 验收矩阵
 
+[A97](sage-text-memory.md) 是显式 CUDA 构建特性。实卡验证覆盖 Windows SM89 稠密 Sage。ConvRot256 保留主机条件交接，Vulkan 和 Precise 不走同流转换。旧包验收范围不变。
+
 [A88](release-a88.md) 在 SM89 上通过双端、CUDA-only、Vulkan-only 解压检查。仅两个含 CUDA 的程序支持显式 Sage INT8。
 
 A81 在 SM89 验证了标准版、2.9B、社区 40 层、单个与多个 LoRA、四种大图的原有 Auto 范围。Linux x86_64 与 AArch64 完成工作区 cargo check，运行与驱动兼容性仍未验证。

@@ -6,6 +6,8 @@ edition="2024"
 
 [features]
 default=["cuda","vulkan"]
+experimental-bf16-text-cache=["cuda","anima-cuda/experimental-bf16-text-cache"]
+experimental-sage-memory=["cuda","anima-cuda/experimental-sage-memory"]
 cuda=["dep:anima-cuda"]
 vulkan=["dep:anima-vulkan"]
 
@@ -24,3 +26,6 @@ ctrlc="3"
 half="2"
 libm="0.2"
 
+[[example]]
+name = "sage_text_switch"
+required-features = ["cuda"]

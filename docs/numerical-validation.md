@@ -1,5 +1,7 @@
 # 数值验证
 
+[A97](sage-text-memory.md) 在独立 BF16 Sage 参考上通过 23 条自由轨迹、1481 项比较和其中 396 步 latent。固定 latent 的 512² 和 768² 各有 88 个实际节点和 29 个回放节点全等。
+
 [A88](release-a88.md) 在解压后的双端程序上核对 65 条轨迹、3823 个计分节点，另核对三种采样器的 INT8 整网 225 项。后者不进入原有九组摘要。
 
 Uniform 的 Precise 和混合路径分别复现 linspace 与 arange。A84、A85 两轮失败见 [A87 复验](release-a87.md)，阈值、噪声与输入均未改动。

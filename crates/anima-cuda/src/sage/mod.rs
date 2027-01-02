@@ -15,12 +15,14 @@ mod v;
 mod vae;
 use std::sync::Arc;
 
+type DevicePipeline = dyn anima_tensor::SagePipeline<std::rc::Rc<crate::Allocation>>;
+
 pub(super) fn open(
     stream: &Arc<CudaStream>,
     model: &anima_loader::Weights,
     vae: &anima_loader::Weights,
     capture: Option<std::rc::Rc<crate::profile::Profile>>,
-) -> Result<Box<dyn anima_tensor::SagePipeline>> {
+) -> Result<Box<DevicePipeline>> {
     block::open(stream, model, vae, profile::Capture(capture))
 }
 

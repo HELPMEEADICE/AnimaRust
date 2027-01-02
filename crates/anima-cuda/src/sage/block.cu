@@ -12,6 +12,16 @@ __device__ __forceinline__ B round_b(float v) {
     return h;
 }
 
+// Preserve the host packer's finite FP32 -> BF16 rounding, including
+// subnormals, ties and signed zero. Negative CFG precedes positive CFG.
+extern "C" __global__ void condition_b(const float *positive, const float *negative,
+                                      B *out, unsigned *invalid) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned u = __float_as_uint((blockIdx.y ? positive : negative)[i]);
+    if ((u & 0x7f800000u) == 0x7f800000u) atomicOr(invalid, 1u);
+    out[blockIdx.y * (512 * 1024) + i] = B((u + 0x7fffu + ((u >> 16) & 1)) >> 16);
+}
+
 extern "C" __global__ void unary_b(B *x, int gelu) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     float a=expand_b(x[i]);

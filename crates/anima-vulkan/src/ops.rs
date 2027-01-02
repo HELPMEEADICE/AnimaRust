@@ -687,6 +687,7 @@ impl Backend for Vulkan {
             packed_gemm: true,
             compensated,
             native_bf16: false,
+            compact_text_bf16: false,
             dense_text: if self.device.text_sdpa {
                 "FP32 GEMV / segmented FP32 GEMM, compensated causal GQA at >=131072 query elements (D=128)"
             } else if self.device.shuffle {

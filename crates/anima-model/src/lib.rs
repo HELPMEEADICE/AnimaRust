@@ -219,7 +219,7 @@ pub struct Engine<B: Backend> {
     vulkan_image: precision::VulkanImage,
     adaptive: Option<AdaptiveSage>,
     // Drop backend-specific resources before releasing their owning backend.
-    sage: Option<Box<dyn SagePipeline>>,
+    sage: Option<Box<dyn SagePipeline<B::Buf>>>,
     net: Network<B>,
     tokenizers: Tokenizers,
     memory: Memory,
@@ -756,7 +756,13 @@ impl<B: Backend> Engine<B> {
             let n = negative
                 .as_ref()
                 .context("missing Sage negative condition")?;
-            sage.prepare_image(&self.net.read(&positive)?, &self.net.read(n)?, w, h)?;
+            ensure!(
+                (positive.rows, positive.cols, n.rows, n.cols) == (512, 1024, 512, 1024),
+                "expected padded Sage conditioning"
+            );
+            if !sage.prepare_device(&positive.data, &n.data, w, h)? {
+                sage.prepare_image(&self.net.read(&positive)?, &self.net.read(n)?, w, h)?;
+            }
             self.net.cfg_batch = 2;
         }
         self.net.gpu.sync()?;

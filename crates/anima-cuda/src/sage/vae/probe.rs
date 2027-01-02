@@ -270,7 +270,7 @@ fn replay(
         }
         ensure!(stripe.is_multiple_of(8), "unaligned channel stripe");
         tried.push(stripe);
-        let y = decoder.conv_with_stripe(&x, &layer.prefix, launch, false, Some(stripe))?;
+        let y = decoder.conv_with_stripe(&x, &layer.prefix, launch, false, Some(stripe), None)?;
         ensure!(
             y.len() == launch.pixels() * n,
             "unexpected convolution length"

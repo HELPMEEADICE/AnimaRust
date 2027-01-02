@@ -93,6 +93,8 @@ class LtPairTests(unittest.TestCase):
         jobs = []
         for i in range(count):
             job = self.job(role, i, started + 100_000)
+            if role == getattr(self, "compact_role", None):
+                job["precision"]["text_weight_cache"] = pair.COMPACT
             image = self.picture(i)
             if self.corrupt and folder.name == "candidate-3":
                 if i == 0:
@@ -123,6 +125,8 @@ class LtPairTests(unittest.TestCase):
             argv.append("--candidate-first")
         if self.args.same_plan:
             argv.append("--same-plan")
+        if getattr(self.args, "compact_text", False):
+            argv.append("--compact-text")
         if getattr(self.args, "resolution", None):
             argv.extend(["--resolution", *map(str, self.args.resolution)])
         with (patch.object(pair, "verify_source", return_value=(self.meta, self.source)),
@@ -144,6 +148,20 @@ class LtPairTests(unittest.TestCase):
               redirect_stdout(StringIO())):
             self.assertEqual(pair.run(args), code)
         return json.loads((out / "report.json").read_bytes())
+
+    def test_compact_reaudit(self):
+        self.args.same_plan = self.args.compact_text = True
+        self.compact_role = "candidate"
+        with patch.object(pair, "PLANS", dict.fromkeys(pair.ROLES, pair.BASE)):
+            self.execute(0)
+        report = self.replay(self.root / "offline")
+        self.assertEqual(report["config"]["text_weight_cache"], dict(baseline=None, candidate=pair.COMPACT))
+
+    def test_compact_rejects_swapped_roles(self):
+        self.args.same_plan = self.args.compact_text = True
+        self.compact_role = "baseline"
+        with patch.object(pair, "PLANS", dict.fromkeys(pair.ROLES, pair.BASE)):
+            self.assertIn("text weight cache", str(self.execute(1)["errors"]))
 
     def test_same_plan_rectangle_reaudit(self):
         self.args.same_plan = True

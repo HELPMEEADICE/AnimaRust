@@ -4,6 +4,14 @@ name = "anima-cuda"
 edition = "2024"
 version = "0.1.0-dev"
 
+[features]
+experimental-vae-tiles = []
+experimental-vae-skip = ["experimental-vae-tiles"]
+experimental-bf16-text-cache = []
+experimental-sage-plans = []
+experimental-device-condition = []
+experimental-sage-memory = ["experimental-bf16-text-cache", "experimental-sage-plans", "experimental-vae-skip", "experimental-device-condition"]
+
 [dependencies]
 anima-loader = { path="../anima-loader" }
 serde_json = "1"

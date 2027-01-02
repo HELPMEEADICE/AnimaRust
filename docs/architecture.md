@@ -1,5 +1,7 @@
 # AnimaRust 架构
 
+[A97](sage-text-memory.md) 的 `SagePipeline<Buffer>` 允许同流绑定两路 FP32 条件，按负、正顺序舍入为 BF16。设备不支持时退回主机传递，转换失败直接报错。文本 BF16 源矩阵在使用前按位展开，DiT 与解码器各自持有 Lt 计划。
+
 [A86](convrot-block.md) 复用 Sage 的注意力、KV 缓存与解码。40 个块的 640 个投影保留 INT8 权重和各自比例，输入以 256 通道为组旋转，逐行量化。两行调制走 dp4a，大矩阵走 cuBLASLt INT32。量化路径拒绝 LoRA 与非 512² 请求。
 
 SM89 的 Sage Q/K/V 与输出在首轮完整覆盖各自的有效区和内核会读取的填充区。缓存仅在首轮成功后发布。居中 K 的诊断写入与生产内核分开，详见 [A81](sage-stores.md)。

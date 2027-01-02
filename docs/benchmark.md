@@ -1,5 +1,7 @@
 # 性能与资源
 
+[A97 配对结果](sage-text-memory.md)包含 `tools/sage_text_switch.py` 换词后立即重复同一种子的测试，以及 `tools/sage_lt_pair.py --same-plan --compact-text` 的 1024² 测试。两端都是原生程序，独立 Forge 首种子校验仅用于核对输出。
+
 ## 单独测量 BF16 Wan 解码
 
 在待测的两个版本分别用 `cargo build --locked --release -p anima-cuda --example check_sage` 构建，记录编译特性并分别保存程序。使用下列命令，两个输出目录必须是新目录。参考目录为独立 Forge 的 512² 或四种大图 DPM++ 2M / Normal、12 步、无 LoRA 基线。
