@@ -10,6 +10,8 @@
 - 不要求预转换、合并或生成模型副本。必须以模型头、官方配置和本机 Forge 实现交叉验证。映射期间不得修改或截断文件。新增 unsafe 代码要在调用处说明边界、对齐、生命周期、同步和释放规则。
 - `anima-tensor` 定义命令和尺寸约束。`anima-model` 共享所有网络逻辑。新增算子先检查长度溢出，再实现两端内核及实卡对照。Vulkan-only 编译不能链接 CUDA。GPU 资源属于对应引擎，禁止跨设备混用。
 - 标准与 2.9B 已验证为 28 / 40 块，2048 通道，16×128，输入补零通道，2×2 patch，输出按照 (h,w,c) 解包。RoPE 44/42/42，split-half。时间步使用 flow sigma。Qwen3 0.6B 用 16/8 GQA，adapter 只对 T5 输出加权，短条件补零至 512。VAE 使用 Wan21 逐通道均值和标准差，单帧取因果核的最后一片。不得把 52 层 v2 connector 当作相同架构。
+- Uniform 有两份独立 FP32 网格。Precise 速度预测使用包含零端点的主机 linspace，完整 Forge 的混合路径先 arange 再除以步数。两者分别验证。不同工作树各用独立 Cargo target，避免复用其他分支的同名库。
+
 - 数值回归沿用 `tools/fp16-flow.json`，不得为通过测试改阈值。自由采样只传种子。用 `tools/solver_matrix.py` 完整检验两对求解器与调度器，Vulkan 用 `--vulkan-precise` 报告精确结果，另列默认吞吐量。历史失败数据不得覆盖。逐层导出需要单图模式。
 - Qwen、adapter、DiT 的归约顺序不同。DiT split-half 的 RMS 使用四组 32 通道统计。AdaLN 与 gate 的乘积要先舍入后相加。不能把补零的 512 键条件直接截到有效词元数，softmax 的最大值和分母都受影响。DPM++ 2M 的 log、exp、expm1 每个中间标量均会影响后续去噪。
 - A69 及后续相同矩阵的额外复核用 `tools/release_matrix.py <目录> --build <编号>`。历史文件清单与独立 Forge 数值验证分别记录，不能以新运行输出更新旧基线。

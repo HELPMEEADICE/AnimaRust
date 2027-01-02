@@ -8,6 +8,15 @@ A82 的 `4163481` 增加两种网格的配对测量。开启指定开关后 Vulk
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-02 A87 双参考 Uniform 与独立开发包
+
+主线冻结于 `6dbfe6b`。临时工作树 `.local/a84-main` 负责主线，`.local/vk-a82` 负责网格，根目录为 `experiment/a86-w8a8`。各工作树必须各用独立的 K 盘 Cargo target，避免相同包名、版本和相对路径命中其他工作树的旧库。根目录实验使用 `$env:CARGO_TARGET_DIR="$PWD/target/a86-isolated"`。所有新文件、运行缓存放在 K 盘。参考归档和原安装只读。十个缺失的 X 盘登记项保留。
+
+- A81 [本机 Forge 对照](docs/sage-stores.md)覆盖 1024²、12 步 DPM++ 2M，16 对 RGB 和随机数流全等。热中位数比值 0.96187，原生整卡采样峰值较高。A82 两种尺寸共 130 张量与 A70、A70b 相同，PNG 与 A55 相同。候选性能尚待复测。
+- A84 的 Precise 12 步 Euler 首次不同在第 4 步。A85 修正后通过解压检查，但混合 Euler 20 步出现第 9 步偏差。A87 将两种独立网格分开，见[开发包记录](docs/release-a87.md)。不可将 A84 或 A85 用作发版依据。
+- A83 `709b9f7` 已在固定 16 个投影上核对全部 W8A8 输入、整数点积及 BF16 输出。A86 以 `2ecbbc0` 为集成起点。首次整网 DPM++ 2M 12 步与 Euler A 28 步分别通过 67、83 节点。A86-d 共享 target 链接了主线的稠密 CUDA 实现，三条均在生成前被拒。保留 `artifacts/a86-d`。重建的 `a86-e.exe`、`inputs-e.exe`、`probe86-e.exe` 在独立 target 生成。尚未启用默认 W8A8。
+- 本次队列在根目录的 `artifacts/a81` 下。先查 `Get-Content "$r/run87.log" -Tail 8`、`Get-Content "$r/qa86.log" -Tail 8` 和进程。16:51 时 `run87.py` 的 PID 为 28744，父进程 40356。后继 PowerShell 32872 等待其退出后自动执行 `qa86.ps1`。不得重复启动。A87 旧清单额外核对用 `& $py -I -B tools/release_matrix.py $r --build 87`，全部九组完成后再判断。
+
 ## 2027-01-02 A81 接续与反向进程测量
 
 接手时主线 `e2bfac5` 干净，origin/main 相同，无 stash。K 盘 artifacts 为空。X:/AnimaRust-build 的十个登记工作树目录已缺失，各索引无暂存差异，工作目录中原来的未暂存内容无法核实。未执行 prune 或 reset。只读参考根 `E:/AnimaRust-artifacts/2027-01-01`。本轮文件限于 K 盘，使用 `$r="$PWD/artifacts/a81"`，`$env:CARGO_HOME="$r/cargo"`、`$env:CARGO_TARGET_DIR="$PWD/target"`、`$env:TEMP=$env:TMP=$env:TMPDIR="$PWD/target/tmp"`、`$env:CUDA_CACHE_PATH="$r/cuda-cache"`、`$env:ANIMA_EMBED_PTX='1'`。

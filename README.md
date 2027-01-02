@@ -1,5 +1,7 @@
 # AnimaRust
 
+[A87 独立开发包](docs/release-a87.md)已通过解压和设备检查。实测 1024²、12 步 DPM++ 2M 的热请求中位耗时为 Forge 3.292 秒、CUDA 3.166 秒，原生整卡采样峰值更高。[同机对照](docs/sage-stores.md)列出计时与显存范围。
+
 SM89 的 [SageAttention 减写优化](docs/sage-stores.md)已通过 23 条独立自由采样轨迹。1024² 的两轮原生热测分别缩短 0.93% 和 2.63%，冷启动收益不稳定。
 
 本项目原创代码采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（AGPL-3.0-only）。第三方组件沿用[各自的许可](THIRD_PARTY.md)。
