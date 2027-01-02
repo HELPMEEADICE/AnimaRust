@@ -84,6 +84,87 @@ fn malformed_data_is_rejected() -> Result<()> {
     Ok(())
 }
 
+fn int8_file(descriptor: &str, scales: &[&str]) -> Result<NamedTempFile> {
+    let mut payload = vec![0u8; 512];
+    payload[0] = 1;
+    payload[256] = 255;
+    let mut header = serde_json::json!({
+        "net.a.weight":{"dtype":"I8","shape":[2,256],"data_offsets":[0,512]}
+    });
+    if !descriptor.is_empty() {
+        payload.extend(descriptor.as_bytes());
+        header["net.a.comfy_quant"] = serde_json::json!({
+            "dtype":"U8","shape":[descriptor.len()],"data_offsets":[512,payload.len()]
+        });
+    }
+    for key in scales {
+        let start = payload.len();
+        payload.extend(2f32.to_le_bytes());
+        payload.extend(3f32.to_le_bytes());
+        header[format!("net.a.{key}")] = serde_json::json!({
+            "dtype":"F32","shape":[2,1],"data_offsets":[start,payload.len()]
+        });
+    }
+    let header = header.to_string();
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header.as_bytes());
+    bytes.extend(payload);
+    fixture(&bytes)
+}
+
+#[test]
+fn int8_convrot_defaults_and_nested_parameters() -> Result<()> {
+    for (desc, group) in [
+        ("", 0),
+        (r#"{"format":"int8_tensorwise"}"#, 0),
+        (r#"{"format":"int8_tensorwise","convrot":true}"#, 256),
+        (
+            r#"{"format":"int8_tensorwise","params":{"convrot":true,"convrot_groupsize":16}}"#,
+            16,
+        ),
+        (
+            r#"{"format":"int8_tensorwise","convrot":false,"params":{"convrot":true}}"#,
+            0,
+        ),
+    ] {
+        for scale in ["weight_scale", "scale_weight"] {
+            let file = int8_file(desc, &[scale])?;
+            let w = Weights::open(file.path())?;
+            let packed = w.int8("a.weight")?.unwrap();
+            assert_eq!(packed.group, group);
+            assert_eq!(packed.scales, [2., 3.]);
+            let decoded = w.f32("a.weight")?;
+            let factor = (group.max(1) as f32).sqrt();
+            assert_eq!(decoded[0], 2. / factor);
+            assert_eq!(decoded[256], -3. / factor);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_invalid_int8_metadata() -> Result<()> {
+    for desc in [
+        r#"{"format":"int8_tensorwise","convrot":"true"}"#,
+        r#"{"format":"int8_tensorwise","params":{"convrot":null}}"#,
+        r#"{"format":"int8_tensorwise","params":[]}"#,
+        r#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":"128"}"#,
+        r#"{"format":"int8_tensorwise","convrot":true,"params":{"convrot_groupsize":-1}}"#,
+        r#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":128}"#,
+        r#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":1024}"#,
+    ] {
+        let file = int8_file(desc, &["weight_scale"])?;
+        let w = Weights::open(file.path())?;
+        assert!(w.int8("a.weight").is_err(), "{desc}");
+        assert!(w.f32("a.weight").is_err(), "{desc}");
+    }
+    let file = int8_file("", &["weight_scale", "scale_weight"])?;
+    let w = Weights::open(file.path())?;
+    assert!(w.int8("a.weight").is_err());
+    assert!(w.f32("a.weight").is_err());
+    Ok(())
+}
+
 #[test]
 fn integrated_checkpoint_and_scaled_fp8() -> Result<()> {
     let header = serde_json::json!({
@@ -254,9 +335,20 @@ fn native_models() -> Result<()> {
         let name = "blocks.0.self_attn.q_proj.weight";
         assert_eq!(w.shape(name), Some([2048, 2048].as_slice()));
         if file.contains("int8") {
-            let q = w.int8(name)?.unwrap();
-            assert_eq!(q.group, 256);
-            assert_eq!(q.scales.len(), 2048);
+            let mut counts = [0; 40];
+            for key in w.names() {
+                if let Some(q) = w.int8(key)? {
+                    let suffix = key.strip_prefix("blocks.").unwrap();
+                    let (block, _) = suffix.split_once('.').unwrap();
+                    counts[block.parse::<usize>()?] += 1;
+                    let shape = w.shape(key).unwrap();
+                    assert_eq!(q.group, 256, "{key}");
+                    assert_eq!(q.scales.len(), shape[0], "{key}");
+                    assert_eq!(q.data.len(), shape[0] * shape[1], "{key}");
+                }
+            }
+            assert_eq!(counts, [16; 40]);
+            assert!(w.int8(name)?.is_some());
             let plain =
                 Weights::open(&root.join("Stable-diffusion/Anima-2.9B-preview-v1.safetensors"))?;
             let reference = plain.f32(name)?;

@@ -116,10 +116,15 @@ impl Weights {
             bail!("{name}: expected int8 matrix")
         };
         ensure!(rows > 0 && cols > 0, "{name}: empty int8 matrix");
-        let conf = name
+        let prefix = name
             .strip_suffix(".weight")
             .context("int8 tensor outside a linear layer")?;
-        let conf = format!("{conf}.comfy_quant");
+        ensure!(
+            !(self.tensors.contains_key(&format!("{prefix}.weight_scale"))
+                && self.tensors.contains_key(&format!("{prefix}.scale_weight"))),
+            "{name}: ambiguous INT8 weight scale"
+        );
+        let conf = format!("{prefix}.comfy_quant");
         let mut group = 0usize;
         if self.tensors.contains_key(&conf) {
             let meta = self.raw(&conf)?;
@@ -127,18 +132,33 @@ impl Weights {
                 meta.len() <= 65536 && self.tensor(&conf)?.dtype == Dtype::U8,
                 "{name}: invalid comfy_quant descriptor"
             );
-            let info: Value = serde_json::from_slice(meta)?;
+            let info: Value = serde_json::from_slice(meta)
+                .with_context(|| format!("{name}: malformed comfy_quant descriptor"))?;
             ensure!(
                 info["format"] == "int8_tensorwise",
                 "{name}: unsupported format {}",
                 info["format"]
             );
+            // Forge accepts both flat and nested parameters. A malformed value
+            // must never silently disable rotation or select the default group.
+            ensure!(
+                info.get("params").is_none_or(Value::is_object),
+                "{name}: expected INT8 params object"
+            );
             let param = |key: &str| info.get(key).or_else(|| info["params"].get(key));
-            if param("convrot").and_then(Value::as_bool).unwrap_or(false) {
-                group = param("convrot_groupsize")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(256)
-                    .try_into()?;
+            let rotate = match param("convrot") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                _ => bail!("{name}: expected boolean convrot"),
+            };
+            let size = match param("convrot_groupsize") {
+                None => 256,
+                Some(value) => value
+                    .as_u64()
+                    .with_context(|| format!("{name}: expected integer convrot_groupsize"))?,
+            };
+            if rotate {
+                group = size.try_into()?;
                 ensure!(
                     group >= 4
                         && group.is_power_of_two()
