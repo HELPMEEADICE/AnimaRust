@@ -2,6 +2,8 @@
 
 ## 混合精度实测
 
+[A81 Vulkan 复测](vulkan-epilogues.md)记录开关顺序反转后的 64 张图和 768 步，计时截至主机 RGB。CUDA 内核配对另可为 `tools/sage_lt_pair.py` 指定 `--same-plan`，要求两侧均报告相同的默认 Lt 计划。原 tile 19 对照及离线复审仍按原命令验证。
+
 [Forge 默认 BF16 与 CUDA Auto 的四轮对照](sage-performance.md)使用 3 个独立进程、3 次预热和每组 10 或 20 次正式热运行。标准版 512² 的 DPM++ 2M 复测中位数分别为 864.071 和 789.145 ms。两端相同种子及首图像素通过，计时接口和显存分配仍有差异。A49 另做了[缓冲区复用对照](performance-optimization.md)，不把不同版本的时间合并。
 
 [A68s 大图配对请求](paired-performance.md)逐张核对 32 对 BF16/Sage RGB 与原生随机数流。768² 与 1024² 的 CUDA 热请求中位耗时分别为 1772.468 与 3387.885 ms，同组 Forge 为 1759.071 与 3261.989 ms。此处计到主机 RGB，排除写盘。详表含缓存、计时和显存差异。

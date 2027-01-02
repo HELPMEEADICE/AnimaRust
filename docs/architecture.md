@@ -1,5 +1,7 @@
 # AnimaRust 架构
 
+INT8 线性层由加载器检查每个矩阵的缩放与旋转元数据。`weight_scale` 和 `scale_weight` 只能出现一种。平铺参数优先于 `params` 内的同名参数。缺省不旋转，启用旋转时默认组长 256。加载器拒绝非对象的 `params`、非布尔旋转标志和非整数的组长，防止错误元数据悄悄改变权重语义。
+
 ## 每个引擎的精度策略
 
 `Engine::open` 使用默认 `PrecisionPolicy`。`open_with_precision` 根据组件选项、量化状态与后端能力解析基础 [Plan](../crates/anima-model/src/precision.rs)。模型、设备和用户策略在引擎生命周期内固定。A47 起，符合条件的 CUDA SM89 引擎可按请求在 BF16 Sage 与常规 FP16 两个计划之间切换。模型映射、LoRA 合并副本、设备缓冲和条件缓存都不会跨引擎共享。

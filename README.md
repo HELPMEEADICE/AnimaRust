@@ -14,6 +14,8 @@ Euler A 和 DPM++ 2M 已用原始种子测试标准提示和超过 512 词元的
 
 ## 选择精度
 
+Vulkan 在 RTX 4080 SUPER 上可用环境变量 `ANIMA_VK_LARGE_EPILOGUES=1` 试验大图投影融合。[反向顺序复验](docs/vulkan-epilogues.md)中，显式 FP16 的 768²、1024² 热请求中位耗时分别降低 4.44%、9.07%。仍为显式选项。INT8 ConvRot 的现有生成路径使用 W8A16。
+
 Rust 分步调用时，先用 `prepare_precision(&request)` 选择精度。相同提示对或相同尺寸的组件调用会复用这一选择。若需单独处理同尺寸的无关 latent，可先调用 `clear_prepared_precision()`。详见[请求与组件绑定](docs/architecture.md)。
 
 **Auto 默认按设备、模型和请求选择。** 本机的 RTX 4080 SUPER（SM89）在高显存模式、标准 28 层或 2.9B 的 40 层稠密 BF16 权重、512×512、双分支 CFG 和两支 T5 条件均不超过 512 词元时，优先使用本机 Forge 默认的 BF16 与 SageAttention2。文本权重直接升至 FP32，Sage 使用 INT8 Q/K、FP8 V，Wan 解码使用独立 BF16 SDPA，采样器保留 FP32。单图可用 `--dump` 指定新的空目录。

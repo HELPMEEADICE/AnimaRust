@@ -2,6 +2,16 @@
 
 已在工作区统一声明 AGPL-3.0-only，第三方声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
+## 2027-01-02 A81 接续与反向进程测量
+
+接手时主线 `e2bfac5` 干净，origin/main 相同，无 stash。K 盘 artifacts 为空。X:/AnimaRust-build 的十个登记工作树目录已缺失，各索引无暂存差异，工作目录中原来的未暂存内容无法核实。未执行 prune 或 reset。只读参考根 `E:/AnimaRust-artifacts/2027-01-01`。本轮文件限于 K 盘，使用 `$r="$PWD/artifacts/a81"`，`$env:CARGO_HOME="$r/cargo"`、`$env:CARGO_TARGET_DIR="$PWD/target"`、`$env:TEMP=$env:TMP=$env:TMPDIR="$PWD/target/tmp"`、`$env:CUDA_CACHE_PATH="$r/cuda-cache"`、`$env:ANIMA_EMBED_PTX='1'`。
+
+- A69 是旧发行冻结点，A70c 由 `582c189` 合入，A71 由 `116170f` 合入。A72 文本驱逐、A73 预分块、A74 减写、A75 门控融合、A76 网格、A77/A78 W8A8 均无可直接接续的独立提交。A73 曾记录完整补偿通过。归档有 A79 二进制，未找到对应源码提交或 A80 的整网证据。勿将旧 EXE 视作主线。
+- 主线至 `aecc18c` 增加 INT8 描述检查、发布清单与配对工具。真实 40 块共 640 组权重检查通过。Vulkan-only `vulkan.exe` [反向实测](docs/vulkan-epilogues.md)完成两组 32 对 RGB，768²、1024² 热中位请求分别减少 4.44%、9.07%，VAE 变慢。关闭组未复现旧 17 秒热图异常。
+- `experiment/a81-sage-stores` 的 `0a8408e` 为独立 CUDA 减写实验，基线 `base.exe`，候选 `candidate.exe`。fmt、Clippy、79 项常规 Rust 和 177 项 Python 测试通过。CUDA 库 15 项实卡测试通过，重采的固定 62+6 组共 612 项通过。GPU 队列脚本及运行状态见 `artifacts/a81/series.py` 和 `series.log`。已运行的目录不能重用，先看进程与各组 report.json。
+- K 盘独立工作树 `.local/vk-a82` 的 `b2b420f` 仅改 point 与 packed_point 网格。新增跨行实卡测试通过，首次全组 9/10，大图融合测试未传开关。保留 `vk-ops.log`，用 `ANIMA_VK_LARGE_EPILOGUES=1` 复验。未合入。
+- 独立 INT8 Forge 默认 BF16、Sage、双支首块采集 `artifacts/a81/int8`，67 节点、81 份块张量、8 份 Sage 输入输出，RGB SHA256 为 `03ac308d8c78a5a111a3350d340fe23d17900a866a7860df128df9d466559f5e`。开发回放第一次因 Torch 整数矩阵行数需大于 16 中止，保留 `replay-int8.log`。W8A8 尚未接入整网。
+
 ## 2027-01-01 A71 与 A70c 双端实测
 
 主线 `116170f` 已合入大图八通道量化。4 组 220 项与 Forge 默认 BF16 参考全等，225 个文件与 A68s 完全相同。两组第二张的 V 量化 CUDA Event 合计分别从 101.48、183.00 降到 18.39、36.54 ms。参考采集、合计时间与限制见[设备计时](docs/performance-optimization.md)。A69 开发包为旧冻结点。
