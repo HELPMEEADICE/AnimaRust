@@ -44,6 +44,26 @@ extern "C" __global__ void residual_b(const B *x, B *y) {
     y[i] = bits(value(y[i]) + value(x[i]));
 }
 
+// Width and offset are measured in 16-byte vectors. Keep the BF16
+// convolution result and both post-convolution rounding points intact.
+struct __align__(16) Wan8 { B v[8]; };
+__device__ __forceinline__ Wan8 wan_add8(Wan8 a, Wan8 b) {
+    Wan8 result;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+        result.v[j] = bits(value(a.v[j]) + value(b.v[j]));
+    return result;
+}
+extern "C" __global__ void bias8_b(const Wan8 *x, const Wan8 *bias, Wan8 *y,
+                                  int width, int offset) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    y[offset + i] = wan_add8(x[i], bias[i % width]);
+}
+extern "C" __global__ void residual8_b(const Wan8 *x, Wan8 *y) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    y[i] = wan_add8(y[i], x[i]);
+}
+
 // F.normalize along C, multiply by sqrt(C), multiply by gamma. Each
 // of the four eager operations in the BF16 trace has its own rounding.
 extern "C" __global__ void wan_norm_b(const B *x, const B *gamma, B *y,
