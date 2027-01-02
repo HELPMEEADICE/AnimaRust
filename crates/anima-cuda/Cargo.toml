@@ -6,6 +6,7 @@ version = "0.1.0-dev"
 
 [features]
 experimental-vae-tiles = []
+experimental-vae-skip = ["experimental-vae-tiles"]
 
 [dependencies]
 anima-loader = { path="../anima-loader" }

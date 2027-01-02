@@ -64,6 +64,16 @@ extern "C" __global__ void residual8_b(const Wan8 *x, Wan8 *y) {
     y[i] = wan_add8(y[i], x[i]);
 }
 
+// Consume the owned skip in place. Expose the actual rounded intermediate
+// to the trace without replaying the convolution or changing the sum.
+extern "C" __global__ void bias_skip8_b(const Wan8 *x, const Wan8 *bias, Wan8 *skip,
+                                       int width, int offset, Wan8 *trace) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    Wan8 post = wan_add8(x[i], bias[i % width]);
+    if (trace) trace[offset + i] = post;
+    skip[offset + i] = wan_add8(post, skip[offset + i]);
+}
+
 // F.normalize along C, multiply by sqrt(C), multiply by gamma. Each
 // of the four eager operations in the BF16 trace has its own rounding.
 extern "C" __global__ void wan_norm_b(const B *x, const B *gamma, B *y,
