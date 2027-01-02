@@ -239,7 +239,22 @@ def check_sage_config(c, *, automatic=False):
         raise ValueError("Sage requires 512x512 outside --paired-large")
 
 
-def check_sage_forge(report):
+# Locked to the independently recorded ConvRot256 40-block capture.
+CONVROT_FILES = (
+    "cfb6ee2dde085de2b1c52b3fbe098dbc8c9ebd24f290c59755ab2c5f9291d396",
+    "cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba",
+    "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f",
+)
+CONVROT_RGB = "98da09bd728d0e9aba382a939cfdbd4057f67b2a3a707216c5ead920cf3d53a9"
+
+
+def convrot_reference(c):
+    if tuple(c["sha256"][f] for f in c["files"]) != CONVROT_FILES:
+        raise ValueError("Expected locked ConvRot256, Qwen and Wan files")
+    return CONVROT_RGB
+
+
+def check_sage_forge(report, *, convrot=False):
     if report.get("sm") != [8, 9] or report.get("profile") != "default":
         raise ValueError("Sage requires Forge default on SM89")
     expected = dict(dit="attention_sage", qwen="attention_pytorch", vae="pytorch_attention_vae")
@@ -248,21 +263,33 @@ def check_sage_forge(report):
             raise ValueError(f"Unexpected Forge {name} attention, expected {function}")
     for name in ("dit", "text", "vae"):
         counts = report.get("precision", {}).get(name, {})
+        if convrot and name == "dit":
+            if (counts != {"torch.bfloat16": 2786883584}
+                    or report.get("packed_parameters", {}).get(name) != {"TensorWiseINT8Layout": 640}):
+                raise ValueError("Expected 640 Forge INT8 projections and the 40-block parameter count")
+            continue
         if (set(counts) != {"torch.bfloat16"} or counts["torch.bfloat16"] <= 0
                 or report.get("packed_parameters", {}).get(name) != {}):
             raise ValueError(f"Sage requires unpacked BF16 Forge {name} weights")
 
 
-def check_sage_native(plan, jobs):
+def check_sage_native(plan, jobs, *, convrot=False):
     # A CLI supporting --attention does not by itself guarantee the SM89 pipeline ran.
     expected = dict(mode="auto", sage=True, accelerated_bf16=True, dit="bf16",
                     source_text_weights=True, text="fp32-dense", residual="bf16",
                     sampler="fp32", quantized=False, resolution=[512, 512], condition_rows=512, fallback=None)
+    gemm = ("cuBLASLt", "BF16", "FP32")
+    if convrot:
+        expected.update(quantized=True, dit_blocks=40)
+        if (not (plan.get("quantization") or "").startswith("ConvRot256 W8A8")
+                or any(s not in (plan.get("gemm_plan") or "") for s in ("dp4a", "cuBLASLt INT8 TN", "FP32"))):
+            raise ValueError("Missing native W8A8 projections")
+        gemm = ("40 blocks", "INT32", "BF16")
     for key, value in expected.items():
         if key not in plan or type(plan[key]) is not type(value) or plan[key] != value:
             raise ValueError(f"Unexpected CUDA Sage {key}, expected {value!r}")
     for key, markers in (("attention", ("SageAttention", "SM89", "INT8", "E4M3FN")),
-                         ("gemm", ("cuBLASLt", "BF16", "FP32")),
+                         ("gemm", gemm),
                          ("vae", ("BF16", "FP32")), ("vae_attention", ("BF16", "FP32"))):
         if any(marker not in (plan.get(key) or "") for marker in markers):
             raise ValueError(f"Unexpected CUDA Sage {key} kernel")
@@ -288,12 +315,12 @@ def check_native_route(c, backend, plan, jobs):
         raise ValueError(f"Invalid {backend} Sage flag")
     if requested == "fp16":
         check_fp16_native(plan)
-    if requested == "sage" or plan.get("sage") or c.get("paired_large"):
+    if requested in ("sage", "sage-int8") or plan.get("sage") or c.get("paired_large"):
         if backend != "cuda" or c["gpu"].get("compute_cap") != "8.9":
             raise ValueError("Sage requires CUDA on an NVIDIA SM89 GPU")
-        if requested not in (None, "auto", "sage"):
+        if requested not in (None, "auto", "sage", "sage-int8"):
             raise ValueError(f"Unexpected Sage pipeline for --attention {requested}")
-        check_sage_config(c, automatic=requested != "sage")
+        check_sage_config(c, automatic=requested not in ("sage", "sage-int8"))
         if c.get("paired_large"):
             # Share the full-network validator without relaxing the original
             # 512x512 check. Even Auto must actually select large SM89 Sage.
@@ -304,7 +331,7 @@ def check_native_route(c, backend, plan, jobs):
                     raise ValueError("Unexpected large CLI precision plan")
                 check_cli(job, dict(args=c, gpu=c["gpu"]["name"]), 28, large=True)
         else:
-            check_sage_native(plan, jobs)
+            check_sage_native(plan, jobs, convrot=requested == "sage-int8")
     elif (plan.get("accelerated_bf16") or plan.get("dit") == "bf16"
           or "SageAttention" in (plan.get("attention") or "")):
         raise ValueError("Native components indicate Sage without a confirmed Sage route")
@@ -328,7 +355,7 @@ def verified_routes(c, out, processes):
         root = Path(c["forge_results"] or out)
         for launch in range(1, c["cold"] + 1):
             report = json.loads((root / f"forge-{launch}/results.json").read_bytes())
-            check_sage_forge(report)
+            check_sage_forge(report, convrot=c.get("attention") == "sage-int8")
             if report.get("gpu") != c["gpu"]["name"]:
                 raise ValueError(f"Forge Sage GPU name differs in launch {launch}")
     return routes
@@ -352,8 +379,8 @@ def run(c, out, backend, launch, count, *, vk_large_epilogues=False):
         if (report["models"] != c["files"] or report["rng"] != c["rng"]
                 or report["profile"] != c["forge_precision"]):
             raise ValueError(f"Forge metadata mismatch in {folder}")
-        if c.get("attention") == "sage":
-            check_sage_forge(report)
+        if c.get("attention") in ("sage", "sage-int8"):
+            check_sage_forge(report, convrot=c["attention"] == "sage-int8")
         jobs = report["images"]
         first = dict(started_unix_ns=report["started_unix_ns"], lora_s=report["lora_s"],
                      model_open_s=report["load_seconds"], initialize_s=report["initialize_seconds"])
@@ -531,6 +558,12 @@ def pixel_checks(c, processes):
 def check_request_config(c):
     check_sage_config(c, automatic=True)
     attention = ("sage", "auto") if c.get("paired_large") else (None, "auto")
+    if c["attention"] == "sage-int8":
+        if (c.get("paired_large") or not c.get("paired_requests") or c["memory"] != "high"
+                or (c["solver"], c["steps"], c["prompt"], c["negative"], c["seed"])
+                != ("dpmpp-2m", 12, PROMPT, NEGATIVE, 1234)):
+            raise ValueError("ConvRot256 needs paired High 512 DPM++ 2M, 12 steps, default prompts and seed")
+        attention = ("sage-int8",)
     if (set(c["engines"]) != {"forge", "cuda"} or c["attention"] not in attention
             or c["solver"] not in ("dpmpp-2m", "euler", "euler-a") or c["steps"] not in (12, 20, 28)
             or c["cfg"] != 4 or c["shift"] != 1
@@ -589,7 +622,12 @@ def request_records(c, out, processes, errors, grid_sha256):
             try:
                 if raw.get("models") != c["files"]:
                     raise ValueError("unexpected model paths")
-                depths.add(model_depth(raw))
+                if c.get("attention") == "sage-int8":
+                    convrot_reference(c)
+                    check_sage_forge(raw, convrot=True)
+                    depths.add(40)
+                else:
+                    depths.add(model_depth(raw))
             except (ValueError, KeyError, TypeError, OSError) as exc:
                 errors.append(f"{folder.name}: inconsistent BF16 model inventory: {exc}")
             sigmas = raw.get("sigmas", [])
@@ -644,6 +682,11 @@ def request_report(c, out, processes, checks, inputs):
             errors.append(f"Changed benchmark input: {name}")
     records, commands, depth = request_records(c, out, processes, errors, inputs.get("sigmas_sha256"))
     reference = None
+    if c.get("attention") == "sage-int8":
+        check_request_config(c)
+        reference = convrot_reference(c)
+        if reference != c["first_forge_rgb_f32_sha256"]:
+            errors.append("ConvRot256 reference changed during the run")
     if c.get("paired_large"):
         check_request_config(c)
         reference = large_reference(c)
@@ -720,7 +763,7 @@ def request_report(c, out, processes, checks, inputs):
                       "Native sampler grid and noise were replayed outside timing. Stage and step clocks still differ.",
                   ])
     if reference:
-        result.update(paired_large=True, resolution=[c["width"], c["height"]], attention=c["attention"],
+        result.update(paired_large=bool(c.get("paired_large")), resolution=[c["width"], c["height"]], attention=c["attention"],
                       first_forge_rgb_f32_sha256=reference)
         result["caveats"].append("Only seed 1234 is also checked against an independent Forge capture. "
                                  "All seeds require exact RGB agreement between the timed workers.")
@@ -737,7 +780,9 @@ def configure(args):
     out = args.out.resolve()
     if out.is_relative_to(forge.parent) or out.exists():
         raise ValueError("Use a new directory outside the Forge installation")
-    sage = args.attention == "sage"
+    sage = args.attention in ("sage", "sage-int8")
+    if args.attention == "sage-int8" and not getattr(args, "paired_requests", False):
+        raise ValueError("sage-int8 requires --paired-requests")
     if getattr(args, "paired_large", False) and not getattr(args, "paired_requests", False):
         raise ValueError("--paired-large requires --paired-requests")
     if args.memory is None:
@@ -802,6 +847,8 @@ def configure(args):
     c.update(system=platform.platform(), python=sys.version, sha256={p: sha256(Path(p)) for p in paths})
     if c.get("paired_large"):
         c["first_forge_rgb_f32_sha256"] = large_reference(c)
+    if c["attention"] == "sage-int8":
+        c["first_forge_rgb_f32_sha256"] = convrot_reference(c)
     return c
 
 
@@ -816,7 +863,7 @@ def main():
     parser.add_argument("--precision", choices=["auto", "precise", "fast"], default="auto")
     for component in ("dit", "text", "vae"):
         parser.add_argument(f"--{component}-precision", choices=["auto", "precise", "fast"])
-    parser.add_argument("--attention", choices=["auto", "reference", "fp16", "sage"],
+    parser.add_argument("--attention", choices=["auto", "reference", "fp16", "sage", "sage-int8"],
                         help="Forge default leaves Auto to the CLI. The fp16 profile pins mixed DiT to FP16.")
     parser.add_argument("--forge-precision", choices=["default", "fp16"], default="default")
     parser.add_argument("--memory", choices=["auto", "high", "normal", "low", "cpu-offload"],
@@ -846,7 +893,7 @@ def main():
     c = configure(args)
     if not shutil.which("nvidia-smi"):
         raise RuntimeError("This paired NVIDIA benchmark requires nvidia-smi")
-    explicit_sage = c["attention"] == "sage"
+    explicit_sage = c["attention"] in ("sage", "sage-int8")
     auto_cuda = ("cuda" in c["engines"] and c["attention"] in (None, "auto")
                  and c["forge_precision"] == "default" and c["precision"] == "auto")
     c["gpu"] = gpu_sample(capability=True) if explicit_sage or auto_cuda else gpu_sample()
@@ -896,10 +943,14 @@ def main():
     if routes.get("cuda", {}).get("sage"):
         limits.append("Verified SM89 SageAttention selection on CUDA. Kernel reduction orders, prompt caches "
                       "and memory policies can differ. Timings do not establish arithmetic equivalence.")
-        if "forge" in c["engines"]:
+        if c["attention"] == "sage-int8":
+            limits.append("Forge reports 640 TensorWiseINT8Layout modules and BF16 compute. CUDA uses "
+                          "ConvRot256 W8A8, dp4a or cuBLASLt INT32 products and BF16 residuals. "
+                          "Only the initial seed has an independent untimed Forge RGB anchor.")
+        elif "forge" in c["engines"]:
             limits.append("Forge default: checked loaded BF16 weights and configured attention functions "
                           "at each launch. These records do not trace every activation or kernel.")
-        if "cuda" in c["engines"]:
+        if "cuda" in c["engines"] and c["attention"] != "sage-int8":
             limits.append("CUDA Auto high: checked each CLI plan for source weights with FP32 dense text, "
                           "BF16 DiT and VAE, INT8 QK and E4M3FN PV. See the CLI memory accounting scope.")
     for engine in c["engines"]:
