@@ -29,7 +29,20 @@ owned!(Layout, cublasLtMatrixLayout_t, destroy_matrix_layout);
 owned!(Desc, cublasLtMatmulDesc_t, destroy_matmul_desc);
 owned!(Pref, cublasLtMatmulPreference_t, destroy_matmul_pref);
 
+// A plan owns only host descriptors and algorithm metadata. No tensor,
+// workspace address or stream is captured. The BF16 layout is always TN,
+// FP32 accumulate, beta=0, no bias. Decoder and DiT have separate sessions.
+const PLAN_LIMIT: usize = 64;
+struct ProjectionPlan {
+    a: Layout,
+    b: Layout,
+    c: Layout,
+    d: Desc,
+    algos: [MaybeUninit<Algorithm>; CANDIDATES],
+    count: usize,
+}
 pub struct Session {
+    plans: Vec<([usize; 3], ProjectionPlan)>,
     conv_mask: Option<u32>,
     log_conv: bool,
     handle: Handle,
@@ -91,6 +104,7 @@ impl Session {
         // SAFETY: cudarc probes the platform cuBLASLt library candidates.
         ensure!(unsafe { is_culib_present() }, "cuBLASLt required");
         Ok(Self {
+            plans: Vec::new(),
             conv_mask: None,
             log_conv: false,
             handle: Handle(lt::create_handle()?),
@@ -105,6 +119,7 @@ impl Session {
             "Lt workspace belongs to another stream"
         );
         Ok(Self {
+            plans: Vec::new(),
             // Force full channel reduction before rounding to BF16. The
             // DiT handle must never inherit this restriction from the VAE.
             conv_mask: Some(0),
@@ -115,33 +130,7 @@ impl Session {
         })
     }
 
-    pub fn project(
-        &mut self,
-        x: &CudaSlice<u16>,
-        w: &CudaSlice<u16>,
-        [m, n, k]: [usize; 3],
-        dtype: Dtype,
-        trial: Option<Trial<'_>>,
-    ) -> Result<CudaSlice<u16>> {
-        ensure!(
-            [m, n, k].iter().all(|d| (1..=8192).contains(d))
-                && x.len() == m * k
-                && w.len() == n * k
-                && trial.as_ref().is_none_or(|t| t.expected.len() == m * n),
-            "invalid projection shape"
-        );
-        let stream = &self.stream;
-        ensure!(
-            Arc::ptr_eq(stream, x.stream()) && Arc::ptr_eq(stream, w.stream()),
-            "input must belong to this stream"
-        );
-        // SAFETY: 1..=8192 bounds m*n*2 bytes even on 32-bit hosts.
-        // A new driver-aligned slice has no aliases. C=D is a dense n x m
-        // column-major layout, ld=n. With beta=0 no prior C data is read.
-        // At least one successful matmul writes the entire output before
-        // any use. On error the slice is dropped unread. The same stream
-        // orders all writes, later reads and reclamation via cudarc guards.
-        let mut y = unsafe { stream.alloc::<u16>(m * n)? };
+    fn query(&self, [m, n, k]: [usize; 3], dtype: Dtype, trial: bool) -> Result<ProjectionPlan> {
         let kind = match dtype {
             Dtype::BF16 => cudaDataType_t::CUDA_R_16BF,
             Dtype::FP16 => cudaDataType_t::CUDA_R_16F,
@@ -163,7 +152,7 @@ impl Session {
         let transpose = cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T;
         let limit = LIMIT as u64;
         let mut algos = [MaybeUninit::<Algorithm>::zeroed(); CANDIDATES];
-        let requested = if trial.is_some() { CANDIDATES } else { 1 };
+        let requested = if trial { CANDIDATES } else { 1 };
         let mut count = 0;
         // SAFETY: typed host parameters match cuBLASLt's ABI. The output
         // array has capacity for requested results and all live layouts
@@ -207,12 +196,70 @@ impl Session {
             count > 0 && count as usize <= requested,
             "no usable algorithm"
         );
+        Ok(ProjectionPlan {
+            a,
+            b,
+            c,
+            d,
+            algos,
+            count: count as usize,
+        })
+    }
+
+    pub fn project(
+        &mut self,
+        x: &CudaSlice<u16>,
+        w: &CudaSlice<u16>,
+        [m, n, k]: [usize; 3],
+        dtype: Dtype,
+        trial: Option<Trial<'_>>,
+    ) -> Result<CudaSlice<u16>> {
+        ensure!(
+            [m, n, k].iter().all(|d| (1..=8192).contains(d))
+                && x.len() == m * k
+                && w.len() == n * k
+                && trial.as_ref().is_none_or(|t| t.expected.len() == m * n),
+            "invalid projection shape"
+        );
+        let stream = &self.stream;
+        ensure!(
+            Arc::ptr_eq(stream, x.stream()) && Arc::ptr_eq(stream, w.stream()),
+            "input must belong to this stream"
+        );
+        // SAFETY: 1..=8192 bounds m*n*2 bytes even on 32-bit hosts.
+        // A new driver-aligned slice has no aliases. C=D is a dense n x m
+        // column-major layout, ld=n. With beta=0 no prior C data is read.
+        // At least one successful matmul writes the entire output before
+        // any use. On error the slice is dropped unread. The same stream
+        // orders all writes, later reads and reclamation via cudarc guards.
+        let mut y = unsafe { stream.alloc::<u16>(m * n)? };
+        let shape = [m, n, k];
+        let cacheable = cfg!(feature = "experimental-sage-plans")
+            && matches!(dtype, Dtype::BF16)
+            && trial.is_none();
+        let cached = cacheable
+            .then(|| self.plans.iter().find(|(dims, _)| *dims == shape))
+            .flatten();
+        let mut fresh = None;
+        let plan = if let Some((_, plan)) = cached {
+            plan
+        } else {
+            fresh.insert(self.query(shape, dtype, trial.is_some())?)
+        };
+        let ProjectionPlan {
+            a,
+            b,
+            c,
+            d,
+            algos,
+            count,
+        } = plan;
         let (xp, _x) = x.device_ptr(stream);
         let (wp, _w) = w.device_ptr(stream);
         let mut scratch = self.scratch.try_borrow_mut()?;
         let (work, _work) = scratch.device_ptr_mut(stream);
         let (alpha, beta) = (1f32, 0f32);
-        for (index, algo) in algos[..count as usize].iter().enumerate() {
+        for (index, algo) in algos[..*count].iter().enumerate() {
             // SAFETY: the successful query initialized count entries.
             let algo = unsafe { algo.assume_init_ref() };
             algo.state.result()?;
@@ -303,6 +350,68 @@ impl Session {
                 );
             }
         }
+        // Publish only after all algorithm checks and a successful submit.
+        // All BF16 calls here have full CUDA allocations, identical alignment
+        // requirements, the same handle, workspace limit and reduction mask.
+        if cacheable
+            && self.plans.len() < PLAN_LIMIT
+            && let Some(plan) = fresh
+        {
+            self.plans.push((shape, plan));
+        }
         Ok(y)
+    }
+}
+
+#[cfg(all(test, feature = "experimental-sage-plans"))]
+mod tests {
+    use super::*;
+    use cudarc::driver::CudaContext;
+    use half::bf16;
+
+    #[test]
+    #[ignore = "requires SM89 and cuBLASLt"]
+    fn reuse_vae_and_dit_plans() -> Result<()> {
+        let ctx = CudaContext::new(0)?;
+        ensure!(ctx.compute_capability()? == (8, 9));
+        let stream = ctx.default_stream();
+        let mut dit = Session::new(&stream)?;
+        let mut vae = dit.decoder(&stream)?;
+        let values = |len: usize, seed: usize| -> Vec<_> {
+            (0..len)
+                .map(|i| bf16::from_f32(((i * seed % 1031) as f32 - 515.) / 1024.).to_bits())
+                .collect()
+        };
+        for (session, is_vae, n, k) in [(&mut vae, true, 96, 864), (&mut dit, false, 2048, 2048)] {
+            for (i, m) in [128, 64, 128].into_iter().enumerate() {
+                let dims = [m, n, k];
+                let x = stream.clone_htod(&values(m * k, 19 + i))?;
+                let w = stream.clone_htod(&values(n * k, 47 + i))?;
+                let y = session.project(&x, &w, dims, Dtype::BF16, None)?;
+                ensure!(session.plans.len() == (i + 1).min(2));
+                let mut control = Session::new(&stream)?;
+                if is_vae {
+                    control = control.decoder(&stream)?;
+                }
+                let reference = control.project(&x, &w, dims, Dtype::BF16, None)?;
+                ensure!(stream.clone_dtoh(&y)? == stream.clone_dtoh(&reference)?);
+                let fp16 = session.project(&x, &w, dims, Dtype::FP16, None)?;
+                ensure!(fp16.len() == m * n && session.plans.len() == (i + 1).min(2));
+            }
+            ensure!(
+                session
+                    .project(
+                        &stream.alloc_zeros(3)?,
+                        &stream.alloc_zeros(4)?,
+                        [1, 2, 2],
+                        Dtype::BF16,
+                        None
+                    )
+                    .is_err()
+            );
+            ensure!(session.plans.len() == 2);
+        }
+        ensure!(dit.conv_mask.is_none() && vae.conv_mask == Some(0));
+        Ok(())
     }
 }

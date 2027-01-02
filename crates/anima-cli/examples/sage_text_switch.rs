@@ -74,6 +74,7 @@ fn main() -> Result<()> {
             println!(
                 "{}",
                 json!({
+                    "sage_memory":cfg!(feature="experimental-sage-memory"),
                     "memory":format!("{:?}",engine.memory_mode()),"cfg_batch":stats.cfg_batch,"index":index,"hits":hits,"seed":req.seed,"prompt_index":i%2,
                     "precision":engine.precision().report(),"init_s":init,
                     "request_rgb_s":request,"png_s":png,"text_s":stats.text.as_secs_f64(),

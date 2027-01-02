@@ -8,6 +8,8 @@ version = "0.1.0-dev"
 experimental-vae-tiles = []
 experimental-vae-skip = ["experimental-vae-tiles"]
 experimental-bf16-text-cache = []
+experimental-sage-plans = []
+experimental-sage-memory = ["experimental-bf16-text-cache", "experimental-sage-plans", "experimental-vae-skip"]
 
 [dependencies]
 anima-loader = { path="../anima-loader" }

@@ -1,4 +1,4 @@
-"""Pair SM89 Sage text-cache FP32 and compact BF16 storage across repeated prompt changes."""
+"""Compare stock Sage to compact BF16 storage, cached Lt plans and fused Wan tiles."""
 import argparse
 import hashlib
 import json
@@ -30,6 +30,7 @@ def validate(job, role, index):
     plan = dict(job["precision"])
     bench.check_sage_native(plan, [job])
     exact("depth", plan["dit_blocks"], 28)
+    exact("combined CUDA features", job.get("sage_memory"), role == "candidate")
     if role == "candidate":
         exact("compact storage policy", plan.pop("text_weight_cache", None), COMPACT)
     elif role != "baseline" or "text_weight_cache" in plan:
@@ -105,7 +106,7 @@ def run(args):
     bench.table(out / "processes.csv", processes)
     bench.table(out / "summary.csv", summary)
     bench.write(out / "audit.json", dict(pairs=len(rows)//2, strict_comparison=False, plan=identity,
-                note="Native FP32 vs compact BF16 storage. First seed checked against Forge. Remaining RGB checks are native pairs."))
+                note="Native baseline vs compact BF16 text, cached Lt and fused VAE. First seed checked against Forge. Remaining RGB checks are native pairs."))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import sage_text_switch as audit
 
 
 def record(index=0):
-    return dict(index=index, hits=2 * (index % 2), seed=1234 + index // 2, prompt_index=index // 2 % 2,
+    return dict(sage_memory=False, index=index, hits=2 * (index % 2), seed=1234 + index // 2, prompt_index=index // 2 % 2,
                 cfg_batch=2, memory="High", init_s=0.3, **dict.fromkeys(audit.TIMES, 1),
                 precision=dict(mode="auto", sage=True, accelerated_bf16=True, dit="bf16",
                                source_text_weights=True, text="fp32-dense", residual="bf16",
@@ -24,6 +24,9 @@ class SwitchTests(unittest.TestCase):
             row = record(index)
             base = audit.validate(row, "baseline", index)
             row["precision"]["text_weight_cache"] = audit.COMPACT
+            with self.assertRaises(ValueError):
+                audit.validate(row, "candidate", index)
+            row["sage_memory"] = True
             self.assertEqual(audit.validate(row, "candidate", index), base)
             self.assertIn("text_weight_cache", row["precision"])
 
