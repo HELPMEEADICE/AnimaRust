@@ -9,10 +9,38 @@ pub fn ptx() -> String {
     let mut source = String::from(MEAN);
     source.push_str(&mean_1024());
     source.push_str(&long_mean());
-    for query in [true, false] {
-        source.push_str(&quant(query));
-    }
+    source.push_str(&quant("q", true, false));
+    source.push_str(&quant("k", false, false));
+    source.push_str(&quant("k_trace", false, true));
     source
+}
+
+#[test]
+fn only_diagnostic_k_stores_centered_values() {
+    // The two production launches pass a null centered-K address. Both
+    // the aligned and predicated paths must leave that address untouched.
+    let ptx = ptx();
+    let kernel = |name: &str| {
+        ptx.split_once(&format!(".visible .entry quant_{name}("))
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0
+    };
+    let trace = kernel("k_trace");
+    let store = "st.global.b16 [%p4+";
+    assert_eq!(trace.matches(store).count(), 32);
+    assert_eq!(trace.matches("@%valid st.global.b16 [%p4+").count(), 16);
+    for name in ["q", "k"] {
+        assert!(!kernel(name).contains("[%p4"));
+    }
+    assert!(!kernel("q").contains("[%p3"));
+    assert!(
+        kernel("k")
+            .lines()
+            .eq(trace.lines().filter(|line| !line.contains(store)))
+    );
 }
 
 // Sixteen warps reduce disjoint token stripes of 32 adjacent channels.
@@ -353,14 +381,10 @@ save:
     s
 }
 
-fn quant(query: bool) -> String {
+fn quant(name: &str, query: bool, save_centered: bool) -> String {
     // Each CTA owns a scale. Q picks every eighth row of a 32-row
     // warp tile. K picks adjacent pairs every eight rows of a 64-row tile.
-    let (name, groups, rows, paired) = if query {
-        ("q", 8, 4, 1)
-    } else {
-        ("k", 4, 16, 2)
-    };
+    let (groups, rows, paired) = if query { (8, 4, 1) } else { (4, 16, 2) };
     let mut loads = String::new();
     let mut tail = String::new();
     let mut stores = String::new();
@@ -382,13 +406,13 @@ fn quant(query: bool) -> String {
             if !query {
                 writeln!(
                     code,
-                    r#"  sub.rn.f32 %x{i},%x{i},%km;
-  cvt.rn.bf16.f32 %h,%x{i};
-  {guard}st.global.b16 [%p4+{}],%h;
-  mov.b32 %x{i},{{%zero,%h}};"#,
-                    addr * 2
+                    "  sub.rn.f32 %x{i},%x{i},%km;\n  cvt.rn.bf16.f32 %h,%x{i};"
                 )
                 .unwrap();
+                if save_centered {
+                    writeln!(code, "  {guard}st.global.b16 [%p4+{}],%h;", addr * 2).unwrap();
+                }
+                writeln!(code, "  mov.b32 %x{i},{{%zero,%h}};").unwrap();
                 // Mask after centering. A zero input would otherwise make
                 // the padded row contribute -mean to the shared scale.
                 if !guard.is_empty() {
